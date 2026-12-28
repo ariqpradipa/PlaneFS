@@ -1369,10 +1369,20 @@ function formatGatewayAvailability(proto: GatewayProtocolAvailabilityDTO): strin
   }
 }
 
+const GATEWAY_PROTOCOL_ORDER: Record<GatewayProtocolAvailabilityDTO["protocol"], number> = {
+  fuse: 0,
+  webdav: 1,
+  nfs: 2,
+  smb: 3,
+  iscsi: 4,
+};
+
 function formatProtocolName(protocol: GatewayProtocolAvailabilityDTO["protocol"]): string {
   switch (protocol) {
     case "fuse":
       return `${ansi.bold}FUSE${ansi.reset}`;
+    case "webdav":
+      return `${ansi.bold}WebDAV${ansi.reset}`;
     case "nfs":
       return `${ansi.bold}NFS${ansi.reset}`;
     case "smb":
@@ -1384,6 +1394,8 @@ function formatProtocolName(protocol: GatewayProtocolAvailabilityDTO["protocol"]
 
 function formatCredentialKind(kind: GatewayCredentialKind): string {
   switch (kind) {
+    case "webdav":
+      return `${ansi.green}WebDAV${ansi.reset}`;
     case "smb":
       return `${ansi.cyan}SMB3${ansi.reset}`;
     case "iscsi_chap":
@@ -1393,22 +1405,43 @@ function formatCredentialKind(kind: GatewayCredentialKind): string {
   }
 }
 
+function buildCliWebdavUrl(baseUrl: string, bucket: string): string {
+  const cleaned = baseUrl.trim().replace(/\/+$/, "");
+  let origin = cleaned || "https://planefs.local";
+  if (cleaned) {
+    try {
+      const parsed = new URL(/^https?:\/\//i.test(cleaned) ? cleaned : `https://${cleaned}`);
+      const isLoopback =
+        parsed.hostname === "localhost" ||
+        parsed.hostname === "127.0.0.1" ||
+        parsed.hostname === "::1" ||
+        parsed.hostname === "[::1]";
+      const protocol = !isLoopback && parsed.protocol === "http:" ? "https:" : parsed.protocol;
+      const basePath = parsed.pathname && parsed.pathname !== "/" ? parsed.pathname.replace(/\/+$/, "") : "";
+      origin = `${protocol}//${parsed.host}${basePath}`;
+    } catch {
+      // keep cleaned string
+    }
+  }
+  return `${origin}/_planefs/dav/${encodeURIComponent(bucket)}/`;
+}
+
 function printGatewayHelp(topic?: string): void {
   if (topic === "credentials" || topic === "creds") {
-    console.log(`${ansi.bold}${ansi.cyan}planefs gateway credentials${ansi.reset} — Manage SMB3, iSCSI Mutual CHAP & NFS mTLS credentials
+    console.log(`${ansi.bold}${ansi.cyan}planefs gateway credentials${ansi.reset} — Manage WebDAV, SMB3, iSCSI Mutual CHAP & NFS mTLS credentials
 
 ${ansi.bold}USAGE${ansi.reset}
-  planefs gateway credentials [list] [--kind smb|iscsi_chap|nfs_mtls] [--include-revoked]
+  planefs gateway credentials [list] [--kind webdav|smb|iscsi_chap|nfs_mtls] [--include-revoked]
   planefs gateway credentials create --kind <kind> --label <label> --bucket <bucket> [options]
   planefs gateway credentials revoke <credentialId>
 
 ${ansi.bold}CREATE OPTIONS${ansi.reset}
-  --kind <kind>                  Required: smb | iscsi_chap | nfs_mtls
+  --kind <kind>                  Required: webdav | smb | iscsi_chap | nfs_mtls
   --label <label>                Required: descriptive label
   --bucket <bucket>              Required: target PlaneFS bucket
   --username <name>              Optional custom username (auto-generated if omitted)
   --prefix <prefix>              Bucket prefix scope (default: /)
-  --read-only                    Grant read-only access
+  --read-only                    Grant read-only access (WebDAV Class 1 / RO share)
   --cidr <cidr>                  Allowed client IPv4/IPv6 CIDR (repeatable or comma-separated)
   --cert-fingerprint <sha256>    Required for nfs_mtls: 64-char hex SHA-256 cert fingerprint
   --expires-in <dur>             Optional TTL (e.g. 30d, 24h, 3600s)
@@ -1416,7 +1449,8 @@ ${ansi.bold}CREATE OPTIONS${ansi.reset}
   --org <orgId>                  Optional organization/workspace ID
 
 ${ansi.bold}EXAMPLES${ansi.reset}
-  planefs gateway credentials list --kind smb
+  planefs gateway credentials list --kind webdav
+  planefs gateway credentials create --kind webdav --label "MacBook Finder" --bucket media-vault
   planefs gateway credentials create --kind smb --label "Studio Mac" --bucket media-vault --cidr 10.0.0.0/24
   planefs gateway credentials create --kind iscsi_chap --label "Proxmox Host" --bucket vm-disks
   planefs gateway credentials create --kind nfs_mtls --label "K8s Node 1" --bucket shared --cert-fingerprint <64-hex>
@@ -1491,20 +1525,21 @@ ${ansi.bold}EXAMPLES${ansi.reset}
     return;
   }
 
-  console.log(`${ansi.bold}${ansi.cyan}planefs gateway${ansi.reset} — Manage PlaneFS Multi-Protocol Gateways (FUSE, NFS, SMB3, iSCSI)
+  console.log(`${ansi.bold}${ansi.cyan}planefs gateway${ansi.reset} — Manage PlaneFS Multi-Protocol Gateways (FUSE, WebDAV, NFS, SMB3, iSCSI)
 
 ${ansi.bold}USAGE${ansi.reset}
   planefs gateway <subcommand> [options]
 
 ${ansi.bold}SUBCOMMANDS${ansi.reset}
-  status                         Show FUSE / NFS / SMB3 / iSCSI availability & active counts
-  credentials [list|create|revoke]  Manage SMB3, iSCSI Mutual CHAP & NFS mTLS credentials
+  status                         Show FUSE / WebDAV / NFS / SMB3 / iSCSI availability & active counts
+  credentials [list|create|revoke]  Manage WebDAV, SMB3, iSCSI Mutual CHAP & NFS mTLS credentials
   exports [list|create|delete]   Manage NFSv3+TLS exports
   luns [list|create|delete|snapshot]  Manage iSCSI block LUNs & O(1) CoW snapshots
 
 ${ansi.bold}EXAMPLES${ansi.reset}
   planefs gateway status
   planefs gateway status --json
+  planefs gateway credentials create --kind webdav --label "MacBook Finder" --bucket media-vault
   planefs gateway credentials create --kind smb --label "MacBook" --bucket media-vault
   planefs gateway exports create --name "Media" --export-path /media --bucket media-vault
   planefs gateway luns create --name vm-disk --bucket block-pool --size 20GiB
@@ -1535,13 +1570,24 @@ async function cmdGatewayStatus(flags: Record<string, string | boolean>): Promis
   console.log(`  ${ansi.bold}S3 Endpoint:${ansi.reset}        ${summary.s3Endpoint}`);
   console.log("");
 
-  const rows = summary.protocols.map((p) => {
-    const portLabel = p.defaultPort ? `TCP/${p.defaultPort}` : `${ansi.dim}HTTPS (client)${ansi.reset}`;
+  const orderedProtocols = [...summary.protocols].sort(
+    (a, b) => (GATEWAY_PROTOCOL_ORDER[a.protocol] ?? 99) - (GATEWAY_PROTOCOL_ORDER[b.protocol] ?? 99),
+  );
+
+  const rows = orderedProtocols.map((p) => {
+    const portLabel =
+      p.protocol === "webdav"
+        ? `${ansi.green}HTTPS :${p.defaultPort ?? 443}${ansi.reset}`
+        : p.defaultPort
+          ? `TCP/${p.defaultPort}`
+          : `${ansi.dim}HTTPS (client)${ansi.reset}`;
     const requirements = p.requiresLocalNvmeWal
       ? `${ansi.yellow}VPS/Docker + NVMe WAL${ansi.reset}`
       : p.requiresVpsOrDocker
         ? "VPS/Docker sidecar"
-        : `${ansi.green}Local client only${ansi.reset}`;
+        : p.protocol === "webdav"
+          ? `${ansi.green}Native HTTPS (zero VPS)${ansi.reset}`
+          : `${ansi.green}Local client only${ansi.reset}`;
     return [
       formatProtocolName(p.protocol),
       formatGatewayAvailability(p),
@@ -1560,11 +1606,11 @@ async function cmdGatewayStatus(flags: Record<string, string | boolean>): Promis
     `  ${ansi.bold}iSCSI LUNs:${ansi.reset}      ${summary.counts.iscsiLuns} (${summary.counts.iscsiSnapshots} CoW snapshots)`,
   );
 
-  const hasUnavailable = summary.protocols.some((p) => p.supported === "requires_vps_or_docker");
+  const hasUnavailable = orderedProtocols.some((p) => p.supported === "requires_vps_or_docker");
   if (hasUnavailable) {
     console.log("");
     console.log(
-      `${ansi.dim}Tip: Client-side FUSE / NFSv3-loopback mounting via \`planefs mount\` works on all deployment profiles including ${summary.deploymentProfile}.${ansi.reset}`,
+      `${ansi.dim}Tip: Native WebDAV (/_planefs/dav/<bucket>/) and client-side FUSE mounting (\`planefs mount\`) work on all deployment profiles including ${summary.deploymentProfile}.${ansi.reset}`,
     );
   }
 }
@@ -1577,8 +1623,14 @@ async function cmdGatewayCredentials(subPositionals: string[], parsed: ParsedArg
 
   if (action === "list" || action === "ls") {
     const kindParam = getStringFlag(flags, "kind")?.toLowerCase();
-    if (kindParam && kindParam !== "smb" && kindParam !== "iscsi_chap" && kindParam !== "nfs_mtls") {
-      throw new Error(`Invalid --kind "${kindParam}". Expected one of: smb, iscsi_chap, nfs_mtls.`);
+    if (
+      kindParam &&
+      kindParam !== "webdav" &&
+      kindParam !== "smb" &&
+      kindParam !== "iscsi_chap" &&
+      kindParam !== "nfs_mtls"
+    ) {
+      throw new Error(`Invalid --kind "${kindParam}". Expected one of: webdav, smb, iscsi_chap, nfs_mtls.`);
     }
     const includeRevoked = getBoolFlag(flags, "include-revoked");
     const params = new URLSearchParams();
@@ -1630,9 +1682,9 @@ async function cmdGatewayCredentials(subPositionals: string[], parsed: ParsedArg
 
   if (action === "create" || action === "add") {
     const rawKind = getStringFlag(flags, "kind")?.toLowerCase();
-    if (rawKind !== "smb" && rawKind !== "iscsi_chap" && rawKind !== "nfs_mtls") {
+    if (rawKind !== "webdav" && rawKind !== "smb" && rawKind !== "iscsi_chap" && rawKind !== "nfs_mtls") {
       throw new Error(
-        `Missing or invalid \`--kind\`. Expected one of: smb, iscsi_chap, nfs_mtls. Example: planefs gateway credentials create --kind smb --label "MacBook" --bucket media-vault`,
+        `Missing or invalid \`--kind\`. Expected one of: webdav, smb, iscsi_chap, nfs_mtls. Example: planefs gateway credentials create --kind webdav --label "MacBook Finder" --bucket media-vault`,
       );
     }
     const kind = rawKind as GatewayCredentialKind;
@@ -1716,7 +1768,23 @@ async function cmdGatewayCredentials(subPositionals: string[], parsed: ParsedArg
       console.log(`  ${ansi.bold}Expires:${ansi.reset}  ${c.expiresAt}`);
     }
 
-    if (result.secret) {
+    if (result.secret && c.kind === "webdav") {
+      const mountUrl = buildCliWebdavUrl(baseUrl, c.bucket);
+      console.log("");
+      console.log(
+        renderBox([
+          `${ansi.bold}${ansi.yellow}ONE-TIME WEBDAV PASSWORD — SAVE NOW (NEVER SHOWN AGAIN)${ansi.reset}`,
+          "",
+          `Mount URL: ${ansi.bold}${ansi.cyan}${mountUrl}${ansi.reset}`,
+          `Username:  ${ansi.bold}${c.username}${ansi.reset}`,
+          `Password:  ${ansi.bold}${ansi.green}${result.secret}${ansi.reset}`,
+          `Mode:      ${c.readOnly ? `${ansi.yellow}RO (RFC 4918 Class 1)${ansi.reset}` : `${ansi.green}RW (RFC 4918 Class 2)${ansi.reset}`}`,
+          "",
+          `${ansi.dim}Only a pfk2-wrapped salted SHA-256 verifier is stored on the server.${ansi.reset}`,
+          `${ansi.dim}Works in macOS Finder (Cmd+K), Windows Explorer (net use), davfs2, Infuse & rclone.${ansi.reset}`,
+        ]),
+      );
+    } else if (result.secret) {
       console.log("");
       console.log(
         renderBox([
@@ -2284,9 +2352,9 @@ ${ansi.bold}COMMANDS${ansi.reset}
   status                               Show deployment profile, Telegram/R2 efficiency & bot health
   buckets                              List accessible buckets
   mount <bucket> <mountpoint>          Mount a bucket locally via FUSE3 or zero-kext NFSv3 loopback
-  gateway <subcommand>                 Manage FUSE, NFSv3+TLS, SMB3 & iSCSI gateways:
+  gateway <subcommand>                 Manage FUSE, WebDAV, NFSv3+TLS, SMB3 & iSCSI gateways:
     gateway status                       Show protocol availability matrix & active resource counts
-    gateway credentials [list|create|revoke]  Manage SMB3, iSCSI Mutual CHAP & NFS mTLS credentials
+    gateway credentials [list|create|revoke]  Manage WebDAV, SMB3, iSCSI Mutual CHAP & NFS mTLS credentials
     gateway exports [list|create|delete] Manage NFSv3+TLS exports
     gateway luns [list|create|delete|snapshot] Manage iSCSI block LUNs & O(1) CoW snapshots
   export-meta --out <file.json>        Export portable metadata snapshot (CF <-> Docker migration)
@@ -2307,6 +2375,7 @@ ${ansi.bold}EXAMPLES${ansi.reset}
   planefs mount media-vault ~/mnt/media --backend auto --cache-mode full
   planefs mount media-vault /tmp/planefs-test --url http://localhost:9000 --token pfs_demo --dry-run --json
   planefs gateway status
+  planefs gateway credentials create --kind webdav --label "MacBook Finder" --bucket media-vault
   planefs gateway credentials create --kind smb --label "Studio Mac" --bucket media-vault
   planefs gateway exports create --name "Media" --export-path /media --bucket media-vault --cidr 10.0.0.0/24
   planefs gateway luns create --name pg-data --bucket db-blocks --size 50GiB

@@ -90,7 +90,7 @@ export function CommandPalette({ open, onOpenChange, isAdmin }: CommandPalettePr
             </CommandItem>
             <CommandItem onSelect={() => go("/gateways")}>
               <NetworkIcon />
-              <span>Protocol Gateways (FUSE, NFS, SMB, iSCSI)</span>
+              <span>Protocol Gateways (FUSE, WebDAV, NFS, SMB, iSCSI)</span>
               <CommandShortcut>G G</CommandShortcut>
             </CommandItem>
             <CommandItem onSelect={() => go("/access")}>

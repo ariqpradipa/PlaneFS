@@ -19,6 +19,7 @@ import {
   ChevronRightIcon,
   CopyIcon,
   DatabaseIcon,
+  GlobeIcon,
   HardDriveIcon,
   KeyRoundIcon,
   LayersIcon,
@@ -103,6 +104,8 @@ import {
   buildIscsiSnippets,
   buildNfsSnippets,
   buildSmbSnippets,
+  buildWebdavSnippets,
+  buildWebdavUrl,
   extractGatewayHost,
   type FuseCacheMode,
 } from "@/lib/gateway-snippets";
@@ -138,6 +141,12 @@ const PROTOCOL_META: Record<
     icon: TerminalIcon,
     iconColor: "text-sky-500",
   },
+  webdav: {
+    label: "WebDAV (HTTPS)",
+    tab: "webdav",
+    icon: GlobeIcon,
+    iconColor: "text-cyan-500",
+  },
   nfs: {
     label: "NFSv3 + TLS",
     tab: "nfs",
@@ -158,6 +167,14 @@ const PROTOCOL_META: Record<
   },
 };
 
+const PROTOCOL_ORDER: Record<GatewayProtocolKind, number> = {
+  fuse: 0,
+  webdav: 1,
+  nfs: 2,
+  smb: 3,
+  iscsi: 4,
+};
+
 function parseCommaList(raw: string): string[] {
   return raw
     .split(/[,\n]+/)
@@ -165,14 +182,20 @@ function parseCommaList(raw: string): string[] {
     .filter(Boolean);
 }
 
-function SupportStatusBadge({ level }: { level: GatewaySupportLevel }) {
+function SupportStatusBadge({
+  level,
+  protocol,
+}: {
+  level: GatewaySupportLevel;
+  protocol?: GatewayProtocolKind;
+}) {
   if (level === "native") {
     return (
       <Badge
         variant="outline"
         className="border-emerald-500/30 bg-emerald-500/12 text-[11px] text-emerald-600 dark:text-emerald-400"
       >
-        Native
+        {protocol === "webdav" ? "Native HTTPS" : "Native"}
       </Badge>
     );
   }
@@ -282,6 +305,10 @@ export function GatewaysView({ status }: GatewaysViewProps) {
   }, [buckets]);
 
   const allCredentials = React.useMemo(() => credentialsQuery.data?.credentials ?? [], [credentialsQuery.data]);
+  const webdavCreds = React.useMemo(
+    () => allCredentials.filter((c) => c.kind === "webdav"),
+    [allCredentials]
+  );
   const nfsMtlsCreds = React.useMemo(
     () => allCredentials.filter((c) => c.kind === "nfs_mtls"),
     [allCredentials]
@@ -322,7 +349,64 @@ export function GatewaysView({ status }: GatewaysViewProps) {
   );
 
   // ---------------------------------------------------------------------------
-  // Tab 2 — NFSv3 + RFC 9289 TLS State
+  // Tab 2 — WebDAV (HTTPS / RFC 4918 Class 2) State
+  // ---------------------------------------------------------------------------
+  const [createWebdavOpen, setCreateWebdavOpen] = React.useState(false);
+  const [webdavLabel, setWebdavLabel] = React.useState("");
+  const [webdavUsername, setWebdavUsername] = React.useState("");
+  const [webdavBucket, setWebdavBucket] = React.useState("");
+  const [webdavPrefix, setWebdavPrefix] = React.useState("/");
+  const [webdavCidrs, setWebdavCidrs] = React.useState("");
+  const [webdavReadOnly, setWebdavReadOnly] = React.useState(false);
+  const [creatingWebdav, setCreatingWebdav] = React.useState(false);
+  const [revealedWebdav, setRevealedWebdav] = React.useState<{
+    credential: GatewayCredentialDTO;
+    secret: string;
+    mountUrl: string;
+  } | null>(null);
+  const [webdavSnippetBucket, setWebdavSnippetBucket] = React.useState("");
+  const [webdavSnippetCredId, setWebdavSnippetCredId] = React.useState("");
+
+  const effectiveWebdavBucket = webdavSnippetBucket || webdavCreds[0]?.bucket || defaultBucket;
+
+  const selectedWebdavCred = React.useMemo(() => {
+    if (webdavSnippetCredId) {
+      const found = webdavCreds.find((c) => c.id === webdavSnippetCredId);
+      if (found) return found;
+    }
+    return (
+      webdavCreds.find((c) => c.bucket === effectiveWebdavBucket && c.enabled) ??
+      webdavCreds.find((c) => c.bucket === effectiveWebdavBucket) ??
+      null
+    );
+  }, [webdavCreds, webdavSnippetCredId, effectiveWebdavBucket]);
+
+  const webdavCredSelectItems = React.useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const c of webdavCreds) {
+      map[c.id] = `${c.username} (${c.label})`;
+    }
+    map["__example__"] = "pfs_dav_username (Example)";
+    return map;
+  }, [webdavCreds]);
+
+  const effectiveWebdavUrl = React.useMemo(
+    () => buildWebdavUrl(endpoint, effectiveWebdavBucket),
+    [endpoint, effectiveWebdavBucket]
+  );
+
+  const webdavSnippets = React.useMemo(
+    () =>
+      buildWebdavSnippets({
+        endpoint,
+        bucket: effectiveWebdavBucket,
+        username: selectedWebdavCred?.username || "pfs_dav_username",
+      }),
+    [endpoint, effectiveWebdavBucket, selectedWebdavCred]
+  );
+
+  // ---------------------------------------------------------------------------
+  // Tab 3 — NFSv3 + RFC 9289 TLS State
   // ---------------------------------------------------------------------------
   const [createNfsOpen, setCreateNfsOpen] = React.useState(false);
   const [nfsName, setNfsName] = React.useState("");
@@ -588,8 +672,48 @@ export function GatewaysView({ status }: GatewaysViewProps) {
   };
 
   // ---------------------------------------------------------------------------
-  // Mutations: Gateway Credentials (NFS mTLS, SMB 3.1.1, iSCSI Mutual CHAP)
+  // Mutations: Gateway Credentials (WebDAV, NFS mTLS, SMB 3.1.1, iSCSI Mutual CHAP)
   // ---------------------------------------------------------------------------
+  const handleCreateWebdavCred = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const bucket = webdavBucket || buckets[0]?.name || "";
+    if (!webdavLabel.trim() || !bucket) {
+      toast.error("Provide a label and select a backing bucket");
+      return;
+    }
+    setCreatingWebdav(true);
+    try {
+      const res = await api.createGatewayCredential({
+        kind: "webdav",
+        label: webdavLabel.trim(),
+        username: webdavUsername.trim() || undefined,
+        bucket,
+        prefix: webdavPrefix.trim() || "/",
+        allowedCidrs: parseCommaList(webdavCidrs),
+        readOnly: webdavReadOnly,
+      });
+      if (res.secret) {
+        setRevealedWebdav({
+          credential: res.credential,
+          secret: res.secret,
+          mountUrl: buildWebdavUrl(endpoint, res.credential.bucket),
+        });
+      } else {
+        setCreateWebdavOpen(false);
+      }
+      setWebdavLabel("");
+      setWebdavUsername("");
+      setWebdavPrefix("/");
+      setWebdavCidrs("");
+      setWebdavReadOnly(false);
+      await invalidateGatewayQueries();
+      toast.success("WebDAV credential created");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to create WebDAV credential");
+    } finally {
+      setCreatingWebdav(false);
+    }
+  };
   const handleCreateMtlsCert = async (e: React.FormEvent) => {
     e.preventDefault();
     const bucket = mtlsBucket || buckets[0]?.name || "";
@@ -842,10 +966,10 @@ export function GatewaysView({ status }: GatewaysViewProps) {
     }
   };
 
-  const protocols = React.useMemo<GatewayProtocolAvailabilityDTO[]>(
-    () => summaryQuery.data?.protocols ?? [],
-    [summaryQuery.data?.protocols]
-  );
+  const protocols = React.useMemo<GatewayProtocolAvailabilityDTO[]>(() => {
+    const raw = summaryQuery.data?.protocols ?? [];
+    return [...raw].sort((a, b) => (PROTOCOL_ORDER[a.protocol] ?? 99) - (PROTOCOL_ORDER[b.protocol] ?? 99));
+  }, [summaryQuery.data?.protocols]);
   const protocolByKind = React.useMemo(() => {
     const map: Partial<Record<GatewayProtocolKind, GatewayProtocolAvailabilityDTO>> = {};
     for (const p of protocols) map[p.protocol] = p;
@@ -862,7 +986,7 @@ export function GatewaysView({ status }: GatewaysViewProps) {
         <div>
           <h1 className="text-xl font-semibold tracking-tight">Protocol Gateways</h1>
           <p className="text-sm text-muted-foreground">
-            Mount PlaneFS buckets over FUSE, NFSv3 + TLS, SMB 3.1.1, and iSCSI block LUNs.
+            Mount PlaneFS buckets over FUSE, WebDAV (HTTPS), NFSv3 + TLS, SMB 3.1.1, and iSCSI block LUNs.
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -878,8 +1002,8 @@ export function GatewaysView({ status }: GatewaysViewProps) {
 
       {/* Deployment Compatibility Overview Strip */}
       {summaryQuery.isLoading ? (
-        <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
-          {Array.from({ length: 4 }).map((_, i) => (
+        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5">
+          {Array.from({ length: 5 }).map((_, i) => (
             <Card key={i}>
               <CardHeader className="pb-2">
                 <div className="flex items-center justify-between gap-2">
@@ -906,16 +1030,23 @@ export function GatewaysView({ status }: GatewaysViewProps) {
           </AlertDescription>
         </Alert>
       ) : (
-        <div className="planefs-stagger grid gap-4 md:grid-cols-2 xl:grid-cols-4">
+        <div className="planefs-stagger grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5">
           {protocols.map((proto) => {
             const meta = PROTOCOL_META[proto.protocol];
             const Icon = meta.icon;
-            const portLabel = proto.defaultPort ? `:${proto.defaultPort}` : "443 HTTPS";
+            const portLabel =
+              proto.protocol === "webdav"
+                ? "/_planefs/dav/*"
+                : proto.defaultPort
+                  ? `:${proto.defaultPort}`
+                  : "443 HTTPS";
             const isSelected = activeTab === meta.tab;
 
             let metricPill: string | null = null;
             if (counts) {
-              if (proto.protocol === "nfs") {
+              if (proto.protocol === "webdav") {
+                metricPill = `${webdavCreds.length} cred${webdavCreds.length === 1 ? "" : "s"}`;
+              } else if (proto.protocol === "nfs") {
                 metricPill = `${counts.nfsExports} export${counts.nfsExports === 1 ? "" : "s"}`;
               } else if (proto.protocol === "smb") {
                 metricPill = `${smbCreds.length} share cred${smbCreds.length === 1 ? "" : "s"}`;
@@ -941,7 +1072,7 @@ export function GatewaysView({ status }: GatewaysViewProps) {
                       <Icon className={`size-4 shrink-0 ${meta.iconColor}`} />
                       <span>{meta.label}</span>
                     </CardTitle>
-                    <SupportStatusBadge level={proto.supported} />
+                    <SupportStatusBadge level={proto.supported} protocol={proto.protocol} />
                   </div>
                   <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
                     <Badge variant="secondary" className="h-4.5 px-1.5 font-mono text-[10px]">
@@ -950,6 +1081,14 @@ export function GatewaysView({ status }: GatewaysViewProps) {
                     {metricPill && (
                       <Badge variant="outline" className="h-4.5 px-1.5 font-mono text-[10px] text-muted-foreground">
                         {metricPill}
+                      </Badge>
+                    )}
+                    {proto.protocol === "webdav" && (
+                      <Badge
+                        variant="outline"
+                        className="h-4.5 border-emerald-500/30 bg-emerald-500/8 px-1.5 font-mono text-[10px] text-emerald-600 dark:text-emerald-400"
+                      >
+                        CF Free · $0/mo
                       </Badge>
                     )}
                     {proto.requiresLocalNvmeWal && (
@@ -982,10 +1121,11 @@ export function GatewaysView({ status }: GatewaysViewProps) {
         </div>
       )}
 
-      {/* 4 Protocol Tabs */}
+      {/* 5 Protocol Tabs */}
       <Tabs value={activeTab} onValueChange={(v) => setActiveTab(v as GatewayProtocolKind)}>
         <TabsList className="flex-wrap">
           <TabsTrigger value="fuse">FUSE Mount</TabsTrigger>
+          <TabsTrigger value="webdav">WebDAV (HTTPS) ({webdavCreds.length})</TabsTrigger>
           <TabsTrigger value="nfs">NFSv3 + TLS ({nfsExports.length})</TabsTrigger>
           <TabsTrigger value="smb">SMB 3.1.1 ({smbCreds.length})</TabsTrigger>
           <TabsTrigger value="iscsi">iSCSI Block LUNs ({iscsiLuns.length})</TabsTrigger>
@@ -1110,7 +1250,345 @@ export function GatewaysView({ status }: GatewaysViewProps) {
         </TabsContent>
 
         {/* ===================================================================
-            TAB 2: NFSv3 + RFC 9289 TLS
+            TAB 2: WEBDAV (HTTPS / RFC 4918 CLASS 2)
+           =================================================================== */}
+        <TabsContent value="webdav" className="mt-4 space-y-4">
+          <Alert className="border-emerald-500/30 bg-emerald-500/8">
+            <GlobeIcon className="size-4 text-emerald-500" />
+            <AlertTitle>Native HTTPS WebDAV (RFC 4918 Class 2) — Works Across All 4 Deployment Modes</AlertTitle>
+            <AlertDescription>
+              Served directly at <span className="font-mono text-xs text-foreground">/_planefs/dav/&lt;bucket&gt;/</span>{" "}
+              over standard HTTPS (<span className="font-mono text-xs">:443</span>) — including{" "}
+              <span className="font-medium text-foreground">Cloudflare Workers Free ($0/mo, zero VPS)</span>. Mount
+              natively in macOS Finder (<span className="font-mono text-xs">Cmd+K</span>), Windows Explorer, Linux{" "}
+              <span className="font-mono text-xs">davfs2</span>, Infuse, VLC, Kodi, Obsidian, Zotero, and{" "}
+              <span className="font-mono text-xs">rclone</span> with zero kernel extensions.
+            </AlertDescription>
+          </Alert>
+
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-xs text-muted-foreground">
+              HTTPS Basic Auth credentials scoped per bucket &amp; prefix. Only <span className="font-mono">pfk2</span>
+              -wrapped salted SHA-256 verifiers are stored; plaintext passwords are discarded immediately.
+            </div>
+            <Button
+              size="sm"
+              onClick={() => {
+                setRevealedWebdav(null);
+                setWebdavBucket(buckets[0]?.name ?? "");
+                setCreateWebdavOpen(true);
+              }}
+            >
+              <PlusIcon className="size-4" />
+              Create WebDAV Credential
+            </Button>
+          </div>
+
+          {credentialsQuery.isLoading ? (
+            <Card className="overflow-hidden py-0">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Username &amp; Label</TableHead>
+                    <TableHead>Bucket &amp; Prefix</TableHead>
+                    <TableHead>CIDRs</TableHead>
+                    <TableHead>Mode</TableHead>
+                    <TableHead>Enabled</TableHead>
+                    <TableHead className="text-right">Revoke</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {Array.from({ length: 3 }).map((_, i) => (
+                    <TableRow key={i}>
+                      <TableCell>
+                        <div className="space-y-1.5">
+                          <Skeleton className="h-4 w-32" />
+                          <Skeleton className="h-3 w-40" />
+                        </div>
+                      </TableCell>
+                      <TableCell><Skeleton className="h-4 w-28" /></TableCell>
+                      <TableCell><Skeleton className="h-5 w-24 rounded-full" /></TableCell>
+                      <TableCell><Skeleton className="h-5 w-20 rounded-full" /></TableCell>
+                      <TableCell><Skeleton className="h-5 w-9 rounded-full" /></TableCell>
+                      <TableCell className="text-right"><Skeleton className="ml-auto h-6 w-6 rounded-md" /></TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </Card>
+          ) : webdavCreds.length === 0 ? (
+            <Card>
+              <CardContent className="py-10">
+                <Empty>
+                  <EmptyMedia variant="icon">
+                    <GlobeIcon />
+                  </EmptyMedia>
+                  <EmptyHeader>
+                    <EmptyTitle>No WebDAV credentials yet</EmptyTitle>
+                    <EmptyDescription>
+                      Create a scoped WebDAV credential to mount buckets over HTTPS in macOS Finder, Windows Explorer,
+                      Linux davfs2, Infuse, VLC, or Obsidian — zero VPS required.
+                    </EmptyDescription>
+                  </EmptyHeader>
+                  <EmptyContent>
+                    <Button
+                      size="sm"
+                      onClick={() => {
+                        setRevealedWebdav(null);
+                        setWebdavBucket(buckets[0]?.name ?? "");
+                        setCreateWebdavOpen(true);
+                      }}
+                    >
+                      <PlusIcon className="size-4" />
+                      Create WebDAV Credential
+                    </Button>
+                  </EmptyContent>
+                </Empty>
+              </CardContent>
+            </Card>
+          ) : (
+            <Card className="overflow-hidden py-0">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Username &amp; Label</TableHead>
+                    <TableHead>Bucket &amp; Prefix</TableHead>
+                    <TableHead>CIDRs</TableHead>
+                    <TableHead>Mode</TableHead>
+                    <TableHead>Enabled</TableHead>
+                    <TableHead className="text-right">Revoke</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {webdavCreds.map((cred) => {
+                    const credMountUrl = buildWebdavUrl(endpoint, cred.bucket);
+                    return (
+                      <TableRow key={cred.id}>
+                        <TableCell>
+                          <div className="font-medium">{cred.label}</div>
+                          <div className="flex items-center gap-1 font-mono text-xs text-muted-foreground">
+                            <span>{cred.username}</span>
+                            <Button
+                              variant="ghost"
+                              size="icon-xs"
+                              aria-label="Copy WebDAV username"
+                              onClick={() => {
+                                void copyToClipboard(cred.username);
+                                toast.success("Copied WebDAV username");
+                              }}
+                            >
+                              <CopyIcon className="size-3" />
+                            </Button>
+                          </div>
+                        </TableCell>
+                        <TableCell>
+                          <div className="flex flex-wrap items-center gap-1 font-mono text-xs">
+                            <span>{cred.bucket}</span>
+                            <Badge variant="secondary" className="h-4 px-1.5 font-mono text-[10px]">
+                              {cred.prefix}
+                            </Badge>
+                            <Tooltip>
+                              <TooltipTrigger
+                                render={
+                                  <Button
+                                    variant="ghost"
+                                    size="icon-xs"
+                                    aria-label="Copy WebDAV mount URL"
+                                    onClick={() => {
+                                      void copyToClipboard(credMountUrl);
+                                      toast.success("Copied WebDAV mount URL");
+                                    }}
+                                  />
+                                }
+                              >
+                                <GlobeIcon className="size-3 text-cyan-500" />
+                              </TooltipTrigger>
+                              <TooltipContent className="font-mono text-[11px]">{credMountUrl}</TooltipContent>
+                            </Tooltip>
+                          </div>
+                        </TableCell>
+                        <TableCell>
+                          <CidrBadges cidrs={cred.allowedCidrs} />
+                        </TableCell>
+                        <TableCell>
+                          {cred.readOnly ? (
+                            <Badge variant="outline" className="font-mono text-[10px]">
+                              RO Class 1
+                            </Badge>
+                          ) : (
+                            <Badge
+                              variant="secondary"
+                              className="border border-emerald-500/25 bg-emerald-500/10 font-mono text-[10px] text-emerald-600 dark:text-emerald-400"
+                            >
+                              RW Class 2
+                            </Badge>
+                          )}
+                        </TableCell>
+                        <TableCell>
+                          <Switch
+                            checked={cred.enabled}
+                            onCheckedChange={(v) => void handleToggleCredential(cred, v)}
+                          />
+                        </TableCell>
+                        <TableCell className="text-right">
+                          <Button
+                            variant="ghost"
+                            size="icon-xs"
+                            aria-label="Revoke WebDAV credential"
+                            onClick={() => setRevokeCredTarget(cred)}
+                          >
+                            <Trash2Icon className="size-3.5 text-destructive" />
+                          </Button>
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })}
+                </TableBody>
+              </Table>
+            </Card>
+          )}
+
+          {/* Interactive WebDAV Connection Snippets */}
+          <Card>
+            <CardHeader>
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <CardTitle className="flex items-center gap-2 text-base">
+                    <GlobeIcon className="size-4 text-cyan-500" />
+                    Connect via WebDAV (HTTPS)
+                  </CardTitle>
+                  <CardDescription>
+                    Copy-ready connection recipes for macOS Finder (<span className="font-mono">Cmd+K</span>), Windows
+                    Explorer (<span className="font-mono">net use</span>), Linux{" "}
+                    <span className="font-mono">davfs2</span> / <span className="font-mono">rclone</span>, and media &amp;
+                    sync apps.
+                  </CardDescription>
+                </div>
+                <div className="grid w-full gap-2 sm:w-auto sm:grid-cols-2">
+                  <div className="sm:w-48">
+                    <Select
+                      value={effectiveWebdavBucket}
+                      items={bucketItems}
+                      onValueChange={(v) => {
+                        if (!v) return;
+                        setWebdavSnippetBucket(v);
+                        const match =
+                          webdavCreds.find((c) => c.bucket === v && c.enabled) ??
+                          webdavCreds.find((c) => c.bucket === v);
+                        setWebdavSnippetCredId(match?.id ?? "");
+                      }}
+                    >
+                      <SelectTrigger className="w-full font-mono text-xs">
+                        <SelectValue placeholder="Select bucket" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {buckets.length === 0 ? (
+                          <SelectItem value="my-bucket">my-bucket</SelectItem>
+                        ) : (
+                          buckets.map((b) => (
+                            <SelectItem key={b.id} value={b.name}>
+                              {b.name}
+                            </SelectItem>
+                          ))
+                        )}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <div className="sm:w-56">
+                    <Select
+                      value={selectedWebdavCred?.id ?? "__example__"}
+                      items={webdavCredSelectItems}
+                      onValueChange={(v) => {
+                        if (!v) return;
+                        if (v === "__example__") {
+                          setWebdavSnippetCredId("");
+                          return;
+                        }
+                        setWebdavSnippetCredId(v);
+                        const cred = webdavCreds.find((c) => c.id === v);
+                        if (cred) setWebdavSnippetBucket(cred.bucket);
+                      }}
+                    >
+                      <SelectTrigger className="w-full font-mono text-xs">
+                        <SelectValue placeholder="Select credential" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {webdavCreds.map((c) => (
+                          <SelectItem key={c.id} value={c.id}>
+                            {c.username} ({c.label})
+                          </SelectItem>
+                        ))}
+                        <SelectItem value="__example__">pfs_dav_username (Example)</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                </div>
+              </div>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/40 px-3 py-2">
+                <div className="flex min-w-0 items-center gap-2 font-mono text-xs">
+                  <Badge variant="secondary" className="h-4.5 shrink-0 px-1.5 font-mono text-[10px]">
+                    WebDAV URL
+                  </Badge>
+                  <span className="truncate text-foreground">{effectiveWebdavUrl}</span>
+                </div>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  onClick={() => {
+                    void copyToClipboard(effectiveWebdavUrl);
+                    toast.success("Copied WebDAV mount URL");
+                  }}
+                >
+                  <CopyIcon className="size-3" />
+                  Copy URL
+                </Button>
+              </div>
+
+              <Tabs defaultValue="macos">
+                <TabsList className="flex-wrap">
+                  <TabsTrigger value="macos">macOS Finder</TabsTrigger>
+                  <TabsTrigger value="windows">Windows Explorer</TabsTrigger>
+                  <TabsTrigger value="linux">Linux (davfs2 / rclone)</TabsTrigger>
+                  <TabsTrigger value="mediaSync">Infuse / VLC / Obsidian</TabsTrigger>
+                </TabsList>
+                <TabsContent value="macos" className="mt-3">
+                  <CodeBlock
+                    title={webdavSnippets.macos.title}
+                    language={webdavSnippets.macos.language}
+                    code={webdavSnippets.macos.code}
+                  />
+                </TabsContent>
+                <TabsContent value="windows" className="mt-3">
+                  <CodeBlock
+                    title={webdavSnippets.windows.title}
+                    language={webdavSnippets.windows.language}
+                    code={webdavSnippets.windows.code}
+                  />
+                </TabsContent>
+                <TabsContent value="linux" className="mt-3">
+                  <CodeBlock
+                    title={webdavSnippets.linux.title}
+                    language={webdavSnippets.linux.language}
+                    code={webdavSnippets.linux.code}
+                  />
+                </TabsContent>
+                <TabsContent value="mediaSync" className="mt-3">
+                  <CodeBlock
+                    title={webdavSnippets.mediaSync.title}
+                    language={webdavSnippets.mediaSync.language}
+                    code={webdavSnippets.mediaSync.code}
+                  />
+                </TabsContent>
+              </Tabs>
+            </CardContent>
+          </Card>
+        </TabsContent>
+
+        {/* ===================================================================
+            TAB 3: NFSv3 + RFC 9289 TLS
            =================================================================== */}
         <TabsContent value="nfs" className="mt-4 space-y-4">
           {protocolByKind.nfs?.supported === "requires_vps_or_docker" && (
@@ -2498,6 +2976,193 @@ export function GatewaysView({ status }: GatewaysViewProps) {
         </DialogContent>
       </Dialog>
 
+      {/* Create WebDAV Credential Dialog (with One-Time Secret Reveal) */}
+      <Dialog
+        open={createWebdavOpen}
+        onOpenChange={(open) => {
+          setCreateWebdavOpen(open);
+          if (!open) setRevealedWebdav(null);
+        }}
+      >
+        <DialogContent className="sm:max-w-lg">
+          {revealedWebdav ? (
+            <>
+              <DialogHeader>
+                <DialogTitle className="flex items-center gap-2">
+                  <ShieldCheckIcon className="size-4 text-emerald-500" />
+                  WebDAV Credential Created
+                </DialogTitle>
+                <DialogDescription>
+                  Save this password right now. It is wiped on close and will never be displayed again.
+                </DialogDescription>
+              </DialogHeader>
+              <Alert className="border-amber-500/40 bg-amber-500/10">
+                <AlertTriangleIcon className="size-4 text-amber-500" />
+                <AlertTitle>One-Time Secret Reveal — Zero Plaintext Stored</AlertTitle>
+                <AlertDescription className="mt-2 space-y-2.5">
+                  <p className="text-xs leading-relaxed text-foreground/85">
+                    PlaneFS stores <span className="font-medium">ONLY</span> a{" "}
+                    <span className="font-mono">pfk2</span>-wrapped salted SHA-256 verifier (ML-KEM-768 + AES-256-GCM)
+                    and discards this 32-character password immediately.
+                  </p>
+                  <div className="flex items-center justify-between gap-2 rounded-md border bg-background/85 px-2.5 py-1.5 font-mono text-xs">
+                    <div className="min-w-0 truncate">
+                      <span className="mr-2 text-[10px] uppercase text-muted-foreground">URL</span>
+                      <span>{revealedWebdav.mountUrl}</span>
+                    </div>
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      onClick={() => {
+                        void copyToClipboard(revealedWebdav.mountUrl);
+                        toast.success("Copied WebDAV mount URL");
+                      }}
+                    >
+                      <CopyIcon className="size-3" />
+                      Copy
+                    </Button>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 rounded-md border bg-background/85 px-2.5 py-1.5 font-mono text-xs">
+                    <div className="min-w-0 truncate">
+                      <span className="mr-2 text-[10px] uppercase text-muted-foreground">User</span>
+                      <span>{revealedWebdav.credential.username}</span>
+                    </div>
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      onClick={() => {
+                        void copyToClipboard(revealedWebdav.credential.username);
+                        toast.success("Copied WebDAV username");
+                      }}
+                    >
+                      <CopyIcon className="size-3" />
+                      Copy
+                    </Button>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 rounded-md border bg-background/85 px-2.5 py-1.5 font-mono text-xs">
+                    <div className="min-w-0 truncate">
+                      <span className="mr-2 text-[10px] uppercase text-muted-foreground">Pass</span>
+                      <span>{revealedWebdav.secret}</span>
+                    </div>
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      onClick={() => {
+                        void copyToClipboard(revealedWebdav.secret);
+                        toast.success("Copied WebDAV password");
+                      }}
+                    >
+                      <CopyIcon className="size-3" />
+                      Copy
+                    </Button>
+                  </div>
+                </AlertDescription>
+              </Alert>
+              <DialogFooter>
+                <Button onClick={() => setCreateWebdavOpen(false)}>I Have Saved This Password</Button>
+              </DialogFooter>
+            </>
+          ) : (
+            <form onSubmit={(e) => void handleCreateWebdavCred(e)}>
+              <DialogHeader>
+                <DialogTitle>Create WebDAV Credential</DialogTitle>
+                <DialogDescription>
+                  Generates a 32-character high-entropy HTTPS Basic Auth password for native{" "}
+                  <span className="font-mono">/_planefs/dav/&lt;bucket&gt;/</span> mounts.
+                </DialogDescription>
+              </DialogHeader>
+              <FieldGroup className="my-4">
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <Field>
+                    <FieldLabel htmlFor="webdav-label">Credential Label</FieldLabel>
+                    <Input
+                      id="webdav-label"
+                      placeholder="MacBook Finder / Infuse TV"
+                      value={webdavLabel}
+                      onChange={(e) => setWebdavLabel(e.target.value)}
+                      required
+                    />
+                  </Field>
+                  <Field>
+                    <FieldLabel htmlFor="webdav-user">Username (optional)</FieldLabel>
+                    <Input
+                      id="webdav-user"
+                      className="font-mono text-xs"
+                      placeholder="Auto-generated pfs_dav_..."
+                      value={webdavUsername}
+                      onChange={(e) => setWebdavUsername(e.target.value)}
+                    />
+                  </Field>
+                </div>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <Field>
+                    <FieldLabel>Target Bucket</FieldLabel>
+                    <Select
+                      value={webdavBucket || buckets[0]?.name || ""}
+                      items={bucketItems}
+                      onValueChange={(v) => v && setWebdavBucket(v)}
+                    >
+                      <SelectTrigger className="w-full font-mono text-xs">
+                        <SelectValue placeholder="Select bucket" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {buckets.map((b) => (
+                          <SelectItem key={b.id} value={b.name}>
+                            {b.name}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                    {buckets.length === 0 && (
+                      <FieldDescription className="text-amber-600 dark:text-amber-400">
+                        Create a bucket first before minting a WebDAV credential.
+                      </FieldDescription>
+                    )}
+                  </Field>
+                  <Field>
+                    <FieldLabel htmlFor="webdav-prefix">Prefix</FieldLabel>
+                    <Input
+                      id="webdav-prefix"
+                      className="font-mono text-xs"
+                      value={webdavPrefix}
+                      onChange={(e) => setWebdavPrefix(e.target.value)}
+                    />
+                  </Field>
+                </div>
+                <Field>
+                  <FieldLabel htmlFor="webdav-cidrs">Allowed CIDRs (optional)</FieldLabel>
+                  <Input
+                    id="webdav-cidrs"
+                    className="font-mono text-xs"
+                    placeholder="192.168.1.0/24, 100.64.0.0/10"
+                    value={webdavCidrs}
+                    onChange={(e) => setWebdavCidrs(e.target.value)}
+                  />
+                </Field>
+                <div className="flex items-center justify-between rounded-lg border px-3 py-2.5">
+                  <div>
+                    <div className="text-xs font-medium">Read-Only Mode (RFC 4918 Class 1)</div>
+                    <div className="text-[11px] text-muted-foreground">
+                      Restricts client to GET/HEAD/PROPFIND; leave off for full RW Class 2 locking.
+                    </div>
+                  </div>
+                  <Switch checked={webdavReadOnly} onCheckedChange={setWebdavReadOnly} />
+                </div>
+              </FieldGroup>
+              <DialogFooter>
+                <Button type="button" variant="outline" onClick={() => setCreateWebdavOpen(false)}>
+                  Cancel
+                </Button>
+                <Button type="submit" disabled={creatingWebdav || !webdavLabel.trim() || buckets.length === 0}>
+                  {creatingWebdav && <Spinner className="size-4" />}
+                  Mint WebDAV Credential
+                </Button>
+              </DialogFooter>
+            </form>
+          )}
+        </DialogContent>
+      </Dialog>
+
       {/* Create SMB Credential Dialog (with One-Time Secret Reveal) */}
       <Dialog
         open={createSmbOpen}
@@ -3140,22 +3805,26 @@ export function GatewaysView({ status }: GatewaysViewProps) {
         </AlertDialogContent>
       </AlertDialog>
 
-      {/* Revoke Gateway Credential AlertDialog (NFS mTLS / SMB / iSCSI Mutual CHAP) */}
+      {/* Revoke Gateway Credential AlertDialog (WebDAV / NFS mTLS / SMB / iSCSI Mutual CHAP) */}
       <AlertDialog open={Boolean(revokeCredTarget)} onOpenChange={(o) => !o && setRevokeCredTarget(null)}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>
               Revoke{" "}
-              {revokeCredTarget?.kind === "smb"
-                ? "SMB Credential"
-                : revokeCredTarget?.kind === "iscsi_chap"
-                  ? "iSCSI Mutual CHAP Credential"
-                  : "NFS mTLS Certificate"}{" "}
+              {revokeCredTarget?.kind === "webdav"
+                ? "WebDAV Credential"
+                : revokeCredTarget?.kind === "smb"
+                  ? "SMB Credential"
+                  : revokeCredTarget?.kind === "iscsi_chap"
+                    ? "iSCSI Mutual CHAP Credential"
+                    : "NFS mTLS Certificate"}{" "}
               &quot;{revokeCredTarget?.label}&quot;?
             </AlertDialogTitle>
             <AlertDialogDescription>
-              This permanently revokes <span className="font-mono">{revokeCredTarget?.username}</span> and immediately
-              removes it from gateway sync bundles.
+              This permanently revokes <span className="font-mono">{revokeCredTarget?.username}</span> and immediately{" "}
+              {revokeCredTarget?.kind === "webdav"
+                ? "blocks further WebDAV HTTPS Basic Auth requests using this credential."
+                : "removes it from gateway sync bundles."}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

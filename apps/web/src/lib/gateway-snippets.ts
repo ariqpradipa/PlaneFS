@@ -12,6 +12,134 @@ export function extractGatewayHost(endpoint: string): string {
   }
 }
 
+export function buildWebdavUrl(endpoint: string, bucket: string): string {
+  const cleaned = endpoint.trim().replace(/\/+$/, "");
+  let origin = "https://planefs.local";
+  if (cleaned) {
+    try {
+      const parsed = new URL(/^https?:\/\//i.test(cleaned) ? cleaned : `https://${cleaned}`);
+      const isLoopback =
+        parsed.hostname === "localhost" ||
+        parsed.hostname === "127.0.0.1" ||
+        parsed.hostname === "::1" ||
+        parsed.hostname === "[::1]";
+      const protocol = !isLoopback && parsed.protocol === "http:" ? "https:" : parsed.protocol;
+      const basePath = parsed.pathname && parsed.pathname !== "/" ? parsed.pathname.replace(/\/+$/, "") : "";
+      origin = `${protocol}//${parsed.host}${basePath}`;
+    } catch {
+      origin = `https://${extractGatewayHost(cleaned)}`;
+    }
+  }
+  const safeBucket = (bucket || "my-bucket").replace(/^\/+|\/+$/g, "") || "my-bucket";
+  return `${origin}/_planefs/dav/${encodeURIComponent(safeBucket)}/`;
+}
+
+export function buildWebdavSnippets(params: {
+  endpoint: string;
+  bucket: string;
+  username?: string;
+}) {
+  const bucket = params.bucket || "my-bucket";
+  const username = params.username || "pfs_dav_username";
+  const davUrl = buildWebdavUrl(params.endpoint, bucket);
+
+  let host = extractGatewayHost(params.endpoint);
+  let port = "443";
+  let davPath = `/_planefs/dav/${encodeURIComponent(bucket)}/`;
+  let davsHostWithPort = host;
+  try {
+    const parsed = new URL(davUrl);
+    host = parsed.hostname;
+    port = parsed.port || (parsed.protocol === "https:" ? "443" : "80");
+    davPath = parsed.pathname;
+    davsHostWithPort = parsed.host;
+  } catch {
+    // keep extracted defaults
+  }
+
+  return {
+    url: davUrl,
+    macos: {
+      title: "macOS Finder (Cmd+K) — Native RFC 4918 Class 2 RW Mount (Zero Kext)",
+      language: "bash",
+      code: [
+        `# 1. Open Finder -> Press Cmd+K (Go -> Connect to Server...)`,
+        `# 2. Enter your native HTTPS WebDAV URL (full Class 2 read/write + locking, zero kext):`,
+        `${davUrl}`,
+        ``,
+        `# 3. Choose "Registered User" and enter:`,
+        `#    Name:     ${username}`,
+        `#    Password: <ONE_TIME_WEBDAV_PASSWORD>`,
+        ``,
+        `# Or mount directly from macOS Terminal:`,
+        `mkdir -p ~/PlaneFS-DAV`,
+        `mount_webdav ${davUrl} ~/PlaneFS-DAV`,
+      ].join("\n"),
+    },
+    windows: {
+      title: "Windows Explorer — Map Network Drive / net use (WebClient)",
+      language: "powershell",
+      code: [
+        `# Map as a native Windows drive letter (requires valid HTTPS; safely prompts for password):`,
+        `net use W: ${davUrl} /user:${username} * /persistent:yes`,
+        ``,
+        `# Or via File Explorer: This PC -> Map network drive -> Folder:`,
+        `#   ${davUrl}`,
+        `#   Check "Connect using different credentials" -> User: ${username}`,
+        ``,
+        `# Note 1 (HTTPS): Windows WebClient requires HTTPS (TLS) for HTTP Basic Auth by default.`,
+        `# Note 2 (>50 MB files): Windows defaults to a 50 MB WebDAV download cap.`,
+        `# Raise FileSizeLimitInBytes to 4 GB (max DWORD) in an elevated PowerShell, then restart WebClient:`,
+        `Set-ItemProperty -Path "HKLM:\\SYSTEM\\CurrentControlSet\\Services\\WebClient\\Parameters" \``,
+        `  -Name "FileSizeLimitInBytes" -Value 0xffffffff`,
+        `Restart-Service WebClient`,
+      ].join("\n"),
+    },
+    linux: {
+      title: "Linux — davfs2, GNOME Files (GVfs) & rclone",
+      language: "bash",
+      code: [
+        `# Option A: Kernel mount via davfs2 (Debian/Ubuntu: sudo apt install davfs2)`,
+        `sudo mkdir -p /mnt/planefs`,
+        `sudo mount -t davfs ${davUrl} /mnt/planefs`,
+        `# Prompted credentials -> Username: ${username} | Password: <ONE_TIME_WEBDAV_PASSWORD>`,
+        ``,
+        `# Option B: GNOME Files (Nautilus) / KDE Dolphin (Other Locations -> Connect to Server):`,
+        `#   davs://${davsHostWithPort}${davPath}`,
+        ``,
+        `# Option C: rclone remote (fast streaming & sync without root):`,
+        `rclone config create planefs-dav webdav \\`,
+        `  url=${davUrl} \\`,
+        `  vendor=other \\`,
+        `  user=${username} \\`,
+        `  pass=<ONE_TIME_WEBDAV_PASSWORD>`,
+        `rclone ls planefs-dav:`,
+      ].join("\n"),
+    },
+    mediaSync: {
+      title: "Media Players (Infuse, VidHub, VLC, Kodi) & Sync Apps (Obsidian, Zotero, Joplin)",
+      language: "text",
+      code: [
+        `# Direct WebDAV HTTPS Endpoint (RFC 4918 Class 2 + HTTP Range streaming)`,
+        `URL:      ${davUrl}`,
+        `Username: ${username}`,
+        `Password: <ONE_TIME_WEBDAV_PASSWORD>`,
+        `Auth:     HTTPS Basic Auth (TLS required; zero plaintext stored server-side)`,
+        ``,
+        `# Media Players (Infuse / VidHub / VLC / Kodi):`,
+        `#   Add Share -> WebDAV (HTTPS)`,
+        `#   Address: ${host}  |  Port: ${port}  |  Path: ${davPath}`,
+        `#   Supports instant video seeking & streaming even on Cloudflare Free ($0/mo, zero VPS).`,
+        ``,
+        `# Sync Apps (Obsidian Remotely Save / Zotero / Joplin / KeePassXC):`,
+        `#   Server URL: ${davUrl}`,
+        `#   Username:   ${username}`,
+        `#   Password:   <ONE_TIME_WEBDAV_PASSWORD>`,
+      ].join("\n"),
+    },
+  };
+}
+
 export function buildFuseSnippets(params: {
   endpoint: string;
   bucket: string;

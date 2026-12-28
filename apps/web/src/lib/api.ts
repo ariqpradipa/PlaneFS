@@ -655,7 +655,7 @@ export const api = {
       method: "POST",
     }),
 
-  // Protocol Gateways (FUSE, NFSv3 + TLS, SMB 3.1.1, iSCSI Block LUNs)
+  // Protocol Gateways (FUSE, WebDAV, NFSv3 + TLS, SMB 3.1.1, iSCSI Block LUNs)
   getGatewaySummary: () => request<GatewaySummaryDTO>("/gateways/summary"),
 
   listGatewayCredentials: (kind?: GatewayCredentialKind, includeRevoked = false) => {
