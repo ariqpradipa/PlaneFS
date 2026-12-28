@@ -4,6 +4,21 @@ All notable changes to **PlaneFS** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-29
+
+### Added
+- **Instant O(1) Non-Empty Folder / Prefix Rename & Move (Zero Telegram Traffic):**
+  - Added `engine.renamePrefix()`, `POST /_planefs/api/v1/buckets/:name/prefix-rename`, and scoped MCP tool `planefs_rename_folder`.
+  - Upgraded **SMB 3.1.1 / NFSv3 / FUSE3** (`PlaneFsVfs::rename()`) and same-bucket **WebDAV `MOVE`** to rewrite folder trees in metadata with 0 bytes transferred on Telegram, preserving `(ino, generation)` (`no ESTALE`) and migrating any locally staged dirty children (`stage_rename_prefix`).
+- **Zero-Download Chunk-Spliced Partial Updates, Appends & Truncates:**
+  - Added `engine.patchObjectRanges()` and `POST /_planefs/api/v1/buckets/:name/object-patch` splicing untouched `PFENC1` Telegram chunks by reference (`object_chunks`) and uploading only touched byte ranges (0 bytes downloaded on partial writes; 0 bytes uploaded on pure truncates).
+  - Wired `PlaneFsVfs::commit()` to use chunk-spliced `patch_object` for edits/appends/truncates and fixed `WalOp::Truncate` to preserve leading bytes on existing remote files.
+  - Added a 1-second background `flush_debounced()` loop to `planefs-gateway` so NFSv3 `SETATTR` truncates and `UNSTABLE` writes flush promptly even without `COMMIT3`.
+- **Constant-RAM Streaming Multi-GB VFS Commits:**
+  - Added `PlaneFsHttpBackend::put_object_from_file()` streaming `16 MiB` parts directly from the local staging file via `/_planefs/api/v1/uploads/{initiate,presign-parts,complete,abort}` for files `> 4 MiB` on SMB/NFS/FUSE.
+- **Non-Blocking Optional macOS Release CI (`release.yml`):**
+  - Decoupled `build-macos-rust` (`macos-15`) into a post-release job that attaches `planefs-rust-<tag>-macos-aarch64.tar.gz` and updates `SHA256SUMS.txt` without blocking Linux/Windows releases, with one-click retry and `macos_only: true` manual dispatch.
+
 ## [0.2.0] - 2026-12-28
 
 ### Added

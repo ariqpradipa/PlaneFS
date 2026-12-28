@@ -213,7 +213,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
       openapi: "3.1.0",
       info: {
         title: "PlaneFS Enterprise Management & MCP Control Plane API",
-        version: "0.2.0",
+        version: "0.3.0",
         description:
           "Zero-trust, three-tier RBAC (instance_admin, workspace_admin, member) Management REST API and Streamable HTTP MCP Server for PlaneFS S3-compatible Telegram storage.",
       },
@@ -469,7 +469,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
         ...deps.capabilities,
         hasExternalProcessor: deps.capabilities.hasExternalProcessor || activeProcessors.length > 0,
       },
-      version: "0.2.0",
+      version: "0.3.0",
       s3Endpoint: settings.s3PublicEndpoint || deps.baseURL,
       region: deps.s3Region,
       securityPosture: {

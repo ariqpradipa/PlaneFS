@@ -10,7 +10,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/ariqpradipa/PlaneFS/main/deploy/systemd/install.sh | sudo bash -s -- --profile fullstack --domain storage.example.com --bind-ip 10.66.0.1 --proxy caddy
 #
 #   # Pin a specific release tag:
-#   sudo ./deploy/systemd/install.sh --version v0.2.0 --profile minimal --domain storage.example.com --proxy caddy
+#   sudo ./deploy/systemd/install.sh --version v0.3.0 --profile minimal --domain storage.example.com --proxy caddy
 #
 #   # Explicit local build from source (opt-in):
 #   sudo ./deploy/systemd/install.sh --build-from-source --profile minimal --domain storage.example.com --proxy caddy
@@ -518,8 +518,8 @@ resolve_release_version() {
     cat >&2 <<EOF
 ERROR: Could not find a published GitHub Release for ${GH_REPO}.
   Options:
-    1. Publish a release tag first (e.g. git tag v0.2.0 && git push origin v0.2.0)
-    2. Pin a specific release tag:   --version v0.2.0
+    1. Publish a release tag first (e.g. git tag v0.3.0 && git push origin v0.3.0)
+    2. Pin a specific release tag:   --version v0.3.0
     3. Compile locally on this VM:   --build-from-source
 EOF
     exit 1
