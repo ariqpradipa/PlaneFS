@@ -207,7 +207,32 @@ export function createTelefsAuth(deps: TelefsAuthDeps) {
     baseURL: deps.baseURL,
     basePath: "/_telefs/api/auth",
     secret: deps.authSecret,
-    trustedOrigins: [parsedOrigin, "http://localhost:5173", "http://localhost:9000", "http://localhost:8787"],
+    trustedOrigins: (request) => {
+      const origins = new Set<string>([
+        parsedOrigin,
+        "http://localhost:5173",
+        "http://localhost:9000",
+        "http://localhost:8787",
+      ]);
+      // Pair localhost <-> 127.0.0.1 for local & Docker self-hosted parity
+      if (parsedOrigin.includes("127.0.0.1")) origins.add(parsedOrigin.replace("127.0.0.1", "localhost"));
+      if (parsedOrigin.includes("localhost")) origins.add(parsedOrigin.replace("localhost", "127.0.0.1"));
+      // Trust exact same-origin host header (covers custom domains, *.workers.dev previews, and arbitrary Docker ports)
+      if (request) {
+        try {
+          const reqUrl = new URL(request.url);
+          origins.add(reqUrl.origin);
+          const host = request.headers.get("host");
+          if (host) {
+            const proto = request.headers.get("x-forwarded-proto") || reqUrl.protocol.replace(":", "");
+            origins.add(`${proto}://${host}`);
+          }
+        } catch {
+          // ignore malformed URL
+        }
+      }
+      return Array.from(origins);
+    },
     database: drizzleAdapter(deps.db, {
       provider: deps.dialect,
       schema: deps.authSchema,

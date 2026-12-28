@@ -130,10 +130,17 @@ export function createTelefsApp(opts: TelefsAppOptions) {
   app.use(
     "/_telefs/api/*",
     cors({
-      origin: (origin) => {
+      origin: (origin, c) => {
         if (!origin) return "";
         try {
-          const allowed = new Set([new URL(opts.baseURL).origin, "http://localhost:5173", "http://localhost:9000", "http://localhost:8787"]);
+          const reqOrigin = new URL(c.req.url).origin;
+          const allowed = new Set([
+            new URL(opts.baseURL).origin,
+            reqOrigin,
+            "http://localhost:5173",
+            "http://localhost:9000",
+            "http://localhost:8787",
+          ]);
           return allowed.has(origin) ? origin : "";
         } catch {
           return origin;
