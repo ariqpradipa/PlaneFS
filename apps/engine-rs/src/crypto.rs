@@ -332,6 +332,91 @@ pub fn decrypt_chunk_range_tfenc1(
     Ok(out)
 }
 
+/// Partial-frame TFENC1 seek decryption: decrypts ONLY the exact ciphertext frames returned by
+/// `plan_tfenc1_cipher_range` alongside the 32-byte header without downloading the full chunk.
+pub fn decrypt_tfenc1_partial_frames(
+    dek: &[u8; 32],
+    header32: &[u8],
+    partial_cipher_frames: &[u8],
+    plaintext_total_size: usize,
+    ctx: &TfencContext,
+    range_start: usize,
+    range_end_inclusive: usize,
+) -> Result<Vec<u8>, CryptoError> {
+    if header32.len() < TFENC1_HEADER_SIZE {
+        return Err(CryptoError::CiphertextTooShort);
+    }
+    if header32[0..4] != TFENC1_HEADER_MAGIC {
+        return Err(CryptoError::InvalidMagic);
+    }
+    let version = header32[4];
+    if version != 1 {
+        return Err(CryptoError::UnsupportedVersion(version));
+    }
+    let frame_size = u32::from_be_bytes([header32[6], header32[7], header32[8], header32[9]]) as usize;
+    if frame_size == 0 {
+        return Err(CryptoError::InvalidFrameSize);
+    }
+    let mut nonce_prefix = [0u8; 12];
+    nonce_prefix.copy_from_slice(&header32[16..28]);
+
+    if plaintext_total_size == 0 {
+        return Ok(Vec::new());
+    }
+    let start = range_start;
+    let end = range_end_inclusive.min(plaintext_total_size - 1);
+    if start > end {
+        return Ok(Vec::new());
+    }
+
+    let plan = plan_tfenc1_cipher_range(start, end, plaintext_total_size, frame_size);
+    let total_frames = plaintext_total_size.div_ceil(frame_size).max(1);
+    let cipher_frame_size = frame_size
+        .checked_add(TFENC1_GCM_TAG_BYTES)
+        .ok_or(CryptoError::CorruptedLength)?;
+    let expected_len = plan.cipher_end - plan.cipher_start + 1;
+    if partial_cipher_frames.len() < expected_len {
+        return Err(CryptoError::CorruptedLength);
+    }
+
+    let cipher = Aes256Gcm::new_from_slice(dek).map_err(|_| CryptoError::DecryptionFailed)?;
+    let mut out = Vec::with_capacity(end - start + 1);
+
+    for frame_idx in plan.first_frame_idx..=plan.last_frame_idx {
+        let local_start = (frame_idx - plan.first_frame_idx) * cipher_frame_size;
+        let is_final = frame_idx == total_frames - 1;
+        let local_end = if is_final {
+            expected_len
+        } else {
+            local_start + cipher_frame_size
+        };
+        if local_start >= local_end || local_end > partial_cipher_frames.len() {
+            return Err(CryptoError::CorruptedLength);
+        }
+
+        let frame_cipher = &partial_cipher_frames[local_start..local_end];
+        let nonce_bytes = build_frame_nonce(&nonce_prefix, ctx.chunk_index, frame_idx as u32);
+        let aad = build_frame_aad(ctx, frame_idx as u32, is_final);
+
+        let plain_frame = cipher
+            .decrypt(
+                Nonce::from_slice(&nonce_bytes),
+                Payload {
+                    msg: frame_cipher,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| CryptoError::DecryptionFailed)?;
+
+        let frame_plain_start = frame_idx * frame_size;
+        let slice_from = start.saturating_sub(frame_plain_start);
+        let slice_to = (end - frame_plain_start + 1).min(plain_frame.len());
+        out.extend_from_slice(&plain_frame[slice_from..slice_to]);
+    }
+
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,6 +447,33 @@ mod tests {
         assert_eq!(&enc.ciphertext[0..4], b"TFE1");
         let dec = decrypt_chunk_range_tfenc1(&dek, &enc.ciphertext, &ctx, 0, None).unwrap();
         assert_eq!(dec, msg);
+    }
+
+    #[test]
+    fn partial_frame_seek_decrypt_matches_full_without_downloading_entire_chunk() {
+        let dek = [0x99u8; 32];
+        let ctx = sample_ctx();
+        // 300 KiB (~5 frames of 64 KiB)
+        let plain: Vec<u8> = (0..300_000usize).map(|i| ((i * 17 + 3) % 251) as u8).collect();
+        let enc = encrypt_chunk_tfenc1(&dek, &plain, &ctx, TFENC1_FRAME_SIZE).unwrap();
+
+        let range_start = 130_000;
+        let range_end = 210_000;
+        let plan = plan_tfenc1_cipher_range(range_start, range_end, plain.len(), TFENC1_FRAME_SIZE);
+        let header32 = &enc.ciphertext[0..TFENC1_HEADER_SIZE];
+        let partial_frames = &enc.ciphertext[plan.cipher_start..=plan.cipher_end];
+
+        let seeked = decrypt_tfenc1_partial_frames(
+            &dek,
+            header32,
+            partial_frames,
+            plain.len(),
+            &ctx,
+            range_start,
+            range_end,
+        )
+        .unwrap();
+        assert_eq!(seeked.as_slice(), &plain[range_start..=range_end]);
     }
 
     #[test]

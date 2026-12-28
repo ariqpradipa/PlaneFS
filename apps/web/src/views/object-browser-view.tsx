@@ -78,6 +78,7 @@ import {
 } from "@/components/ui/empty";
 import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { FileDropzone } from "@/components/ui/file-dropzone";
+import { TelefsMediaPlayer } from "@/components/media-player";
 import { Input } from "@/components/ui/input";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
 import { Progress } from "@/components/ui/progress";
@@ -178,6 +179,12 @@ export function ObjectBrowserView({ bucket }: ObjectBrowserViewProps) {
   // Rich Media Preview Dialog
   const [previewTarget, setPreviewTarget] = React.useState<ObjectListEntryDTO | null>(null);
   const [previewUrl, setPreviewUrl] = React.useState<string | null>(null);
+  const [previewStreamMeta, setPreviewStreamMeta] = React.useState<{
+    contentType: string;
+    isHls: boolean;
+    vlcCommand: string;
+    mpvCommand: string;
+  } | null>(null);
   const [previewText, setPreviewText] = React.useState<string | null>(null);
   const [previewLoading, setPreviewLoading] = React.useState(false);
 
@@ -297,9 +304,28 @@ export function ObjectBrowserView({ bucket }: ObjectBrowserViewProps) {
   const handleOpenPreview = async (obj: ObjectListEntryDTO) => {
     setPreviewTarget(obj);
     setPreviewUrl(null);
+    setPreviewStreamMeta(null);
     setPreviewText(null);
     setPreviewLoading(true);
     try {
+      const cat = getFileCategory(obj.key, obj.contentType);
+      if (cat === "video" || cat === "audio") {
+        // Use the dedicated high-speed Media Streaming Gateway (adaptive 206 seeking, prefetch, HLS rewriting, VLC/MPV URL!)
+        const streamRes = await api.createStreamUrl({
+          bucket,
+          key: obj.key,
+          expiresSeconds: 21600,
+        });
+        setPreviewUrl(streamRes.streamUrl);
+        setPreviewStreamMeta({
+          contentType: streamRes.contentType,
+          isHls: streamRes.isHls,
+          vlcCommand: streamRes.vlcCommand,
+          mpvCommand: streamRes.mpvCommand,
+        });
+        return;
+      }
+
       const { url } = await api.presignObject({
         bucket,
         key: obj.key,
@@ -308,7 +334,6 @@ export function ObjectBrowserView({ bucket }: ObjectBrowserViewProps) {
         inline: true,
       });
       setPreviewUrl(url);
-      const cat = getFileCategory(obj.key, obj.contentType);
       if (cat === "code" && obj.size <= 2 * 1024 * 1024) {
         const res = await fetch(url);
         if (res.ok) {
@@ -1288,19 +1313,30 @@ export function ObjectBrowserView({ bucket }: ObjectBrowserViewProps) {
                 }
                 if (cat === "video") {
                   return (
-                    <video
+                    <TelefsMediaPlayer
+                      kind="video"
                       src={previewUrl}
-                      controls
-                      className="max-h-[60vh] w-full rounded-lg border bg-black"
+                      filename={previewTarget.name}
+                      contentType={previewStreamMeta?.contentType ?? previewTarget.contentType}
+                      sizeBytes={previewTarget.size}
+                      isHls={previewStreamMeta?.isHls}
+                      vlcCommand={previewStreamMeta?.vlcCommand}
+                      mpvCommand={previewStreamMeta?.mpvCommand}
                     />
                   );
                 }
                 if (cat === "audio") {
                   return (
-                    <div className="flex flex-col items-center justify-center gap-4 rounded-xl border bg-muted/30 p-8">
-                      <FileAudioIcon className="size-10 text-pink-500" />
-                      <audio src={previewUrl} controls className="w-full max-w-md" />
-                    </div>
+                    <TelefsMediaPlayer
+                      kind="audio"
+                      src={previewUrl}
+                      filename={previewTarget.name}
+                      contentType={previewStreamMeta?.contentType ?? previewTarget.contentType}
+                      sizeBytes={previewTarget.size}
+                      isHls={previewStreamMeta?.isHls}
+                      vlcCommand={previewStreamMeta?.vlcCommand}
+                      mpvCommand={previewStreamMeta?.mpvCommand}
+                    />
                   );
                 }
                 if (cat === "pdf") {

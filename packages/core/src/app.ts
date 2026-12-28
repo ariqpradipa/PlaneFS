@@ -8,6 +8,7 @@ import { createManagementApi } from "./api/management.js";
 import { type BetterAuthSecondaryStorage, createTelefsAuth } from "./auth/create-auth.js";
 import { normalizeMasterKey } from "./crypto/tfenc.js";
 import * as sqliteSchema from "./db/schema.sqlite.js";
+import { createMediaStreamRouter } from "./media/stream-router.js";
 import { createS3Handler } from "./s3/router.js";
 import { appendSignedAuditLog, applyHttpSecurityHeaders, isTrustedCsrfOrigin } from "./security/hardening.js";
 import { type EdgeCacheAdapter, type MicroR2Adapter, TelefsStorageEngine } from "./storage/engine.js";
@@ -151,6 +152,14 @@ export function createTelefsApp(opts: TelefsAppOptions) {
     capabilities: opts.capabilities,
   });
 
+  const mediaStreamRouter = createMediaStreamRouter({
+    db: opts.db,
+    auth,
+    engine,
+    masterEncryptionKey: opts.masterEncryptionKey,
+    deploymentProfile: opts.deploymentProfile,
+  });
+
   const app = new Hono();
 
   // Global Defense-in-Depth HTTP Security Headers (HSTS, CSP, nosniff, X-Frame-Options, Referrer-Policy, no-store on API)
@@ -221,6 +230,9 @@ export function createTelefsApp(opts: TelefsAppOptions) {
 
   // 2. TeleFS Management REST API (/_telefs/api/v1/*)
   app.route("/_telefs/api/v1", mgmtApi);
+
+  // 2.5 High-Speed Media Streaming Gateway (/_telefs/stream/:bucket/* — Video, Audio, HLS, DASH, VLC/MPV)
+  app.route("/_telefs/stream", mediaStreamRouter);
 
   // 3. Console SPA (/_telefs & /_telefs/*)
   app.get("/_telefs", async (c) => {

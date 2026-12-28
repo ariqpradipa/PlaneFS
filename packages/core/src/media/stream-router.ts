@@ -1,0 +1,290 @@
+// High-Speed Media Streaming Gateway (`/_telefs/stream/:bucket/*`)
+// Built for Video, Audio, Movies, Music, HLS (.m3u8), DASH (.mpd), Subtitles (.vtt/.srt),
+// and external players (VLC, MPV, IINA, Infuse, Kodi, Jellyfin, Safari AVPlayer, Chrome, Firefox):
+// - Instant timestamp seeking via RFC 9110 Range + If-Range + TFENC1 64 KiB frame decryption
+// - Bounded 2-chunk parallel read-ahead prefetch for smooth 2x–3x playback speed & high-bitrate 4K
+// - Adaptive 16 MiB sliding-window HTTP 206 on Cloudflare Free (unlimited movie length in $0 plan!)
+// - Prefix-scoped HMAC-SHA-256 streaming tokens with automatic HLS (.m3u8) segment rewriting
+
+import type { DeploymentProfile } from "@telefs/contracts";
+import { and, eq } from "drizzle-orm";
+import { Hono } from "hono";
+import type { TelefsAuth } from "../auth/create-auth.js";
+import { normalizeMasterKey } from "../crypto/tfenc.js";
+import * as schema from "../db/schema.sqlite.js";
+import {
+  evaluateBucketPolicy,
+  evaluateIfRange,
+  evaluateReadConditionals,
+  parseHttpRangeHeader,
+} from "../s3/conditionals.js";
+import { formatHttpDate, quoteEtag } from "../s3/xml.js";
+import { S3DomainError, type TelefsStorageEngine } from "../storage/engine.js";
+import {
+  isHlsPlaylistKey,
+  resolveStreamingContentType,
+  rewriteHlsPlaylistWithToken,
+  verifyStreamToken,
+} from "./mime.js";
+
+export interface MediaStreamRouterDeps {
+  db: any;
+  auth: TelefsAuth;
+  engine: TelefsStorageEngine;
+  masterEncryptionKey: string;
+  deploymentProfile: DeploymentProfile;
+  /** Optional explicit open-range window override (default: 16 MiB on CF Free without VPS, unlimited otherwise) */
+  openRangeWindowBytes?: number;
+}
+
+const CF_FREE_OPEN_RANGE_WINDOW_BYTES = 16 * 1024 * 1024; // 16 MiB (1-2 Telegram chunks = 2-4 subrequests on CF Free!)
+const MAX_HLS_REWRITE_BYTES = 4 * 1024 * 1024; // 4 MiB safety cap for in-memory .m3u8 text rewriting
+
+function decodeKeyPath(raw: string): string {
+  return raw
+    .split("/")
+    .map((seg) => {
+      try {
+        return decodeURIComponent(seg);
+      } catch {
+        return seg;
+      }
+    })
+    .join("/");
+}
+
+function applyStreamCorsHeaders(h: Headers, req: Request) {
+  const origin = req.headers.get("origin");
+  h.set("Access-Control-Allow-Origin", origin || "*");
+  h.set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
+  h.set("Access-Control-Allow-Headers", "Range, If-Range, If-None-Match, If-Modified-Since, Authorization");
+  h.set("Access-Control-Expose-Headers", "Accept-Ranges, Content-Range, Content-Length, Content-Type, ETag, Last-Modified");
+  if (origin) {
+    h.set("Access-Control-Allow-Credentials", "true");
+    h.set("Vary", "Origin");
+  }
+}
+
+export function createMediaStreamRouter(deps: MediaStreamRouterDeps) {
+  const router = new Hono();
+  const db = deps.db;
+  const masterKeyPromise = normalizeMasterKey(deps.masterEncryptionKey);
+
+  router.options("/:bucket/*", (c) => {
+    const h = new Headers();
+    applyStreamCorsHeaders(h, c.req.raw);
+    h.set("Access-Control-Max-Age", "86400");
+    return new Response(null, { status: 204, headers: h });
+  });
+
+  router.on(["GET", "HEAD"], "/:bucket/*", async (c) => {
+    const req = c.req.raw;
+    const method = req.method.toUpperCase();
+    const url = new URL(req.url);
+    const bucketName = decodeURIComponent(c.req.param("bucket") ?? "");
+    const prefixBase = `/_telefs/stream/${encodeURIComponent(bucketName)}/`;
+    const rawPrefixBase = `/_telefs/stream/${bucketName}/`;
+    const rawKey = url.pathname.startsWith(prefixBase)
+      ? url.pathname.slice(prefixBase.length)
+      : url.pathname.startsWith(rawPrefixBase)
+        ? url.pathname.slice(rawPrefixBase.length)
+        : "";
+    const key = decodeKeyPath(rawKey.replace(/^\/+/, ""));
+
+    if (!bucketName || !key) {
+      return c.json({ error: "Missing bucket or media object key" }, 400);
+    }
+
+    const [bucket] = await db.select().from(schema.buckets).where(eq(schema.buckets.name, bucketName)).limit(1);
+    if (!bucket) {
+      return c.json({ error: "Bucket not found" }, 404);
+    }
+
+    // Authorize via: (1) ?token= signed stream token, (2) Better Auth session cookie/Bearer, or (3) public Bucket Policy
+    const tokenParam = url.searchParams.get("token");
+    let authorized = false;
+
+    if (tokenParam) {
+      const masterKey = await masterKeyPromise;
+      const check = await verifyStreamToken({
+        masterKey,
+        token: tokenParam,
+        bucket: bucket.name,
+        key,
+      });
+      if (!check.valid) {
+        return c.json({ error: check.reason }, 403);
+      }
+      // Verify issuing user is not banned (instant revocation!)
+      const [u] = await db
+        .select({ banned: schema.user.banned })
+        .from(schema.user)
+        .where(eq(schema.user.id, check.claims.u))
+        .limit(1);
+      if (u?.banned) {
+        return c.json({ error: "Stream token revoked" }, 403);
+      }
+      authorized = true;
+    }
+
+    if (!authorized) {
+      try {
+        const session = await deps.auth.api.getSession({ headers: req.headers });
+        if (session?.user && !(session.user as any).banned) {
+          const role = (session.user as any).role ?? "user";
+          if (role === "admin" || bucket.ownerUserId === session.user.id) {
+            authorized = true;
+          } else if (bucket.ownerType === "organization" && bucket.ownerOrgId) {
+            const [m] = await db
+              .select()
+              .from(schema.member)
+              .where(and(eq(schema.member.organizationId, bucket.ownerOrgId), eq(schema.member.userId, session.user.id)))
+              .limit(1);
+            if (m) authorized = true;
+          }
+        }
+      } catch {
+        // fall through to public bucket policy
+      }
+    }
+
+    if (!authorized) {
+      const policyDecision = evaluateBucketPolicy({
+        policyJson: bucket.policyJson,
+        principal: "*",
+        action: "s3:GetObject",
+        bucketName: bucket.name,
+        key,
+      });
+      if (policyDecision === "allow") authorized = true;
+    }
+
+    if (!authorized) {
+      return c.json({ error: "Authentication or valid streaming token required" }, 401);
+    }
+
+    const version = await deps.engine.getObjectVersion(bucket.id, key, url.searchParams.get("versionId"));
+    if (!version || version.isDeleteMarker) {
+      return c.json({ error: "Media object not found" }, 404);
+    }
+
+    // Conditional caching (304 Not Modified / 412 Precondition Failed)
+    const cond = evaluateReadConditionals(req.headers, version.etag, version.createdAt);
+    if (cond.status === 412) return new Response(null, { status: 412 });
+    if (cond.status === 304) {
+      const h = new Headers();
+      applyStreamCorsHeaders(h, req);
+      h.set("etag", quoteEtag(version.etag));
+      h.set("last-modified", formatHttpDate(version.createdAt));
+      return new Response(null, { status: 304, headers: h });
+    }
+
+    const contentType = resolveStreamingContentType(key, version.contentType);
+    const h = new Headers();
+    applyStreamCorsHeaders(h, req);
+    h.set("accept-ranges", "bytes");
+    h.set("content-type", contentType);
+    h.set("etag", quoteEtag(version.etag));
+    h.set("last-modified", formatHttpDate(version.createdAt));
+    h.set("content-disposition", "inline");
+    h.set("cache-control", version.cacheControl || "private, max-age=3600");
+
+    // HLS (.m3u8) Playlist Rewriting when using ?token= so relative segments/subtitles work in VLC/MPV/Safari/HLS.js!
+    if (tokenParam && isHlsPlaylistKey(key, contentType) && version.size <= MAX_HLS_REWRITE_BYTES) {
+      if (method === "HEAD") {
+        h.delete("etag");
+        return new Response(null, { status: 200, headers: h });
+      }
+      const { body } = await deps.engine.readObjectData({ bucket, version });
+      const rawText = new TextDecoder().decode(body);
+      const rewritten = rewriteHlsPlaylistWithToken(rawText, tokenParam);
+      const encoded = new TextEncoder().encode(rewritten);
+      h.set("content-length", String(encoded.length));
+      h.set("cache-control", "no-store");
+      h.delete("etag");
+      return new Response(encoded, { status: 200, headers: h });
+    }
+
+    // RFC 9110 Range + If-Range handling
+    const rawRangeHeader = req.headers.get("range");
+    const ifRangeOk = evaluateIfRange(req.headers, version.etag, version.createdAt);
+    const rangeRes = ifRangeOk
+      ? parseHttpRangeHeader(rawRangeHeader, version.size)
+      : ({ kind: "none" } as const);
+
+    if (rangeRes.kind === "unsatisfiable") {
+      h.set("content-range", `bytes */${version.size}`);
+      return new Response(null, { status: 416, headers: h });
+    }
+
+    // Determine adaptive sliding-window size for open-ended `Range: bytes=N-` requests
+    // On Cloudflare Free without an external VPS processor, capping open-ended media ranges to 16 MiB
+    // keeps EVERY player request within 2-4 subrequests (well under CF Free's 50-subrequest limit!),
+    // allowing browsers/VLC/MPV to stream 10–50 GB movies seamlessly at $0/mo!
+    let effectiveWindow = deps.openRangeWindowBytes;
+    if (effectiveWindow === undefined) {
+      const isCfFreeOnly =
+        deps.deploymentProfile === "cloudflare-free" || deps.deploymentProfile === "cloudflare-free-r2";
+      if (isCfFreeOnly) {
+        const activeNodes = await db
+          .select({ id: schema.processorNodes.id })
+          .from(schema.processorNodes)
+          .where(eq(schema.processorNodes.enabled, true))
+          .limit(1);
+        if (activeNodes.length === 0) {
+          effectiveWindow = CF_FREE_OPEN_RANGE_WINDOW_BYTES;
+        }
+      }
+    }
+
+    // Explicit `?window=<bytes>` query hint (clamped 1 MiB..64 MiB) also supported for player tuning
+    const windowQuery = Number(url.searchParams.get("window") ?? "0");
+    if (Number.isFinite(windowQuery) && windowQuery >= 1024 * 1024) {
+      effectiveWindow = Math.min(64 * 1024 * 1024, Math.floor(windowQuery));
+    }
+
+    let rangeToRead: { start: number; endInclusive: number } | null = null;
+    if (rangeRes.kind === "range") {
+      const isOpenEnded = Boolean(rawRangeHeader && /bytes=\d+-\s*$/i.test(rawRangeHeader.trim()));
+      let endInclusive = rangeRes.endInclusive;
+      if (isOpenEnded && effectiveWindow && endInclusive - rangeRes.start + 1 > effectiveWindow) {
+        endInclusive = Math.min(version.size - 1, rangeRes.start + effectiveWindow - 1);
+      }
+      rangeToRead = { start: rangeRes.start, endInclusive };
+    }
+
+    if (method === "HEAD") {
+      if (rangeToRead) {
+        h.set("content-length", String(rangeToRead.endInclusive - rangeToRead.start + 1));
+        h.set("content-range", `bytes ${rangeToRead.start}-${rangeToRead.endInclusive}/${version.size}`);
+        return new Response(null, { status: 206, headers: h });
+      }
+      h.set("content-length", String(version.size));
+      return new Response(null, { status: 200, headers: h });
+    }
+
+    try {
+      const read = await deps.engine.readObjectStream({
+        bucket,
+        version,
+        range: rangeToRead,
+        prefetchChunks: 2,
+      });
+
+      h.set("content-length", String(read.contentLength));
+      if (read.contentRange) {
+        h.set("content-range", `bytes ${read.contentRange.start}-${read.contentRange.end}/${read.contentRange.total}`);
+        return new Response(read.stream, { status: 206, headers: h });
+      }
+      return new Response(read.stream, { status: 200, headers: h });
+    } catch (err) {
+      if (err instanceof S3DomainError) {
+        if (err.retryAfter) h.set("retry-after", String(err.retryAfter));
+        return c.json({ error: err.message, code: err.code }, err.status as any);
+      }
+      throw err;
+    }
+  });
+
+  return router;
+}

@@ -100,6 +100,29 @@ export function evaluateReadConditionals(
   return { status: 200 };
 }
 
+/**
+ * RFC 9110 §13.1.5 `If-Range` evaluator (critical for video/audio seeking in Safari, Chrome, VLC, MPV).
+ * Returns `true` if the server should honor the `Range` header (`206 Partial Content`),
+ * or `false` if the validator no longer matches (server must fall back to full `200 OK`).
+ */
+export function evaluateIfRange(headers: Headers, etag: string, lastModifiedMs: number): boolean {
+  const ifRange = headers.get("if-range");
+  if (!ifRange) return true;
+  const trimmed = ifRange.trim();
+  if (!trimmed) return true;
+
+  // Entity-tag validator: RFC 9110 requires STRONG comparison (weak W/ tags NEVER match If-Range)
+  if (trimmed.startsWith('"') || trimmed.startsWith("W/")) {
+    if (trimmed.startsWith("W/")) return false;
+    return stripEtagQuotes(trimmed) === stripEtagQuotes(etag);
+  }
+
+  // HTTP-date validator (exact 1-second match)
+  const ts = Date.parse(trimmed);
+  if (Number.isNaN(ts)) return false;
+  return Math.floor(ts / 1000) === Math.floor(lastModifiedMs / 1000);
+}
+
 // JSON Bucket Policy IAM evaluator (Tier 3 S3 — supports public-read prefixes & Deny/Allow precedence)
 export interface BucketPolicyDocument {
   Version?: string;

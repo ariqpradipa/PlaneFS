@@ -7,6 +7,8 @@ export * from "./crypto/hash.js";
 export * from "./crypto/password.js";
 export * from "./crypto/pqc.js";
 export * from "./crypto/tfenc.js";
+export * from "./media/mime.js";
+export * from "./media/stream-router.js";
 export * from "./security/hardening.js";
 export * from "./db/init-sqlite.js";
 export * as pgSchema from "./db/schema.pg.js";

@@ -378,6 +378,28 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+
+  createStreamUrl: (payload: {
+    bucket: string;
+    key: string;
+    expiresSeconds?: number;
+    scopeToFolder?: boolean;
+  }) =>
+    request<{
+      streamUrl: string;
+      contentType: string;
+      size: number;
+      isHls: boolean;
+      isDash: boolean;
+      folderScoped: boolean;
+      expiresSeconds: number;
+      expiresAt: string;
+      vlcCommand: string;
+      mpvCommand: string;
+    }>("/objects/stream-url", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   initiateUpload: (payload: { bucket: string; key: string; contentType?: string; size: number }) =>
     request<InitiateUploadResponseDTO>("/uploads/initiate", {
       method: "POST",

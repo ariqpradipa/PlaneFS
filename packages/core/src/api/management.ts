@@ -36,6 +36,7 @@ import {
   validateOutboundUrlForSsrf,
   verifyAuditLogChain,
 } from "../security/hardening.js";
+import { isHlsPlaylistKey, resolveStreamingContentType, signStreamToken } from "../media/mime.js";
 import { S3DomainError, type TelefsStorageEngine } from "../storage/engine.js";
 import { RustEngineTransport } from "../telegram/engine-client.js";
 import type { DecryptedBot, StorageChannelInfo } from "../telegram/types.js";
@@ -968,6 +969,62 @@ export function createManagementApi(deps: ManagementApiDeps) {
       queryParams,
     });
     return c.json({ url, expiresSeconds: body.expiresSeconds ?? 3600 });
+  });
+
+  // High-Speed Media Streaming URL Minting (works in Console player, Safari, VLC, MPV, IINA, Infuse, Kodi, HLS.js!)
+  api.post("/objects/stream-url", async (c) => {
+    const principal = await requireAuth(c.req.raw);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    const body = (await c.req.json()) as {
+      bucket: string;
+      key: string;
+      expiresSeconds?: number;
+      scopeToFolder?: boolean;
+    };
+    const bucket = await assertBucketAccess(principal, body.bucket);
+    if (!bucket) return c.json({ error: "Bucket not found" }, 404);
+    const version = await deps.engine.getObjectVersion(bucket.id, body.key);
+    if (!version || version.isDeleteMarker) return c.json({ error: "Object not found" }, 404);
+
+    const contentType = resolveStreamingContentType(body.key, version.contentType);
+    const isHls = isHlsPlaylistKey(body.key, contentType);
+    const isDash = body.key.toLowerCase().endsWith(".mpd");
+    // Auto-scope HLS/DASH manifests to their parent directory prefix so relative segments & subtitles work seamlessly!
+    const shouldScopeFolder = body.scopeToFolder ?? (isHls || isDash);
+    const slashIdx = body.key.lastIndexOf("/");
+    const keyOrPrefix =
+      shouldScopeFolder && slashIdx >= 0 ? body.key.slice(0, slashIdx + 1) : body.key;
+
+    const expiresSeconds = Math.max(60, Math.min(7 * 86400, Number(body.expiresSeconds ?? 21600))); // default 6h (full movie!)
+    const masterKey = await masterKeyPromise;
+    const token = await signStreamToken({
+      masterKey,
+      bucket: bucket.name,
+      keyOrPrefix,
+      userId: principal.userId,
+      expiresSeconds,
+    });
+
+    const reqOrigin = new URL(c.req.url).origin;
+    const encodedKey = body.key
+      .split("/")
+      .map((s) => encodeURIComponent(s))
+      .join("/");
+    const streamUrl = `${reqOrigin}/_telefs/stream/${encodeURIComponent(bucket.name)}/${encodedKey}?token=${encodeURIComponent(token)}`;
+    const expiresAt = new Date(Date.now() + expiresSeconds * 1000).toISOString();
+
+    return c.json({
+      streamUrl,
+      contentType,
+      size: version.size,
+      isHls,
+      isDash,
+      folderScoped: keyOrPrefix.endsWith("/"),
+      expiresSeconds,
+      expiresAt,
+      vlcCommand: `vlc "${streamUrl}"`,
+      mpvCommand: `mpv "${streamUrl}"`,
+    });
   });
 
   api.post("/uploads/initiate", async (c) => {

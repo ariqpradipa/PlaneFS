@@ -148,6 +148,7 @@ export class RustEngineTransport implements TelegramTransport {
     bucket_id: string;
     object_id: string;
     chunk_index: number;
+    plaintext_size?: number;
     slice_start: number;
     slice_end_inclusive: number;
   }>): Promise<ReadableStream<Uint8Array>> {

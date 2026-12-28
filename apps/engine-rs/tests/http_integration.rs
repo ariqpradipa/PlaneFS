@@ -437,4 +437,51 @@ async fn stream_object_reassembles_multi_chunk_tfenc1_in_one_request() {
     assert_eq!(range_resp.status(), 200);
     let range_bytes = range_resp.bytes().await.unwrap();
     assert_eq!(range_bytes.as_ref(), &expected_full[65_000..145_000]);
+
+    // 3. Partial-frame seek decryption on a large >256 KiB chunk with `plaintext_size` set!
+    let big_plain: Vec<u8> = (0..320_000usize).map(|i| ((i * 23 + 11) % 251) as u8).collect();
+    let big_ctx = TfencContext {
+        tenant_id: "user:u1".into(),
+        bucket_id: "bkt_stream".into(),
+        object_id: "v_seek_big".into(),
+        chunk_index: 0,
+    };
+    let big_enc = encrypt_chunk_tfenc1(&dek, &big_plain, &big_ctx, TFENC1_FRAME_SIZE).unwrap();
+    let up_big = client
+        .put(format!("{base}/v1/chunks"))
+        .header("x-telefs-bot-token", "1:tok")
+        .header("x-telefs-chat-id", chat_id)
+        .body(big_enc.ciphertext)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(up_big.status(), 200);
+    let big_receipt: Value = up_big.json().await.unwrap();
+    let seek_resp = client
+        .post(format!("{base}/v1/stream-object"))
+        .json(&json!({
+            "chunks": [{
+                "replicas": [{
+                    "bot_token": "1:tok",
+                    "chat_id": chat_id,
+                    "message_id": big_receipt["message_id"],
+                    "file_id": big_receipt["file_id"]
+                }],
+                "cipher_spec": "TFENC1-AES256GCM",
+                "dek_b64": dek_b64,
+                "tenant_id": "user:u1",
+                "bucket_id": "bkt_stream",
+                "object_id": "v_seek_big",
+                "chunk_index": 0,
+                "plaintext_size": big_plain.len(),
+                "slice_start": 135_000,
+                "slice_end_inclusive": 205_000
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(seek_resp.status(), 200);
+    let seek_bytes = seek_resp.bytes().await.unwrap();
+    assert_eq!(seek_bytes.as_ref(), &big_plain[135_000..=205_000]);
 }

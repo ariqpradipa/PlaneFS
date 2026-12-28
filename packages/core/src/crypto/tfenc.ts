@@ -255,6 +255,78 @@ export async function decryptChunkRangeTfenc1(
   return out;
 }
 
+/**
+ * Partial-Frame Seek Decryption for TFENC1:
+ * Decrypts ONLY the exact ciphertext frames `[plan.cipherStart .. plan.cipherEnd]` fetched via HTTP/MTProto Range
+ * alongside the 32-byte TFENC1 header, without ever downloading the full 16 MiB–2 GiB Telegram chunk!
+ */
+export async function decryptTfenc1PartialFrames(params: {
+  dekBytes: Uint8Array;
+  header32: Uint8Array;
+  partialCipherFrames: Uint8Array;
+  plaintextTotalSize: number;
+  ctx: TfencContext;
+  rangeStart: number;
+  rangeEndInclusive: number;
+}): Promise<Uint8Array> {
+  if (params.header32.length < TFENC1_HEADER_SIZE) {
+    throw new Error("TFENC1 header shorter than 32 bytes");
+  }
+  for (let i = 0; i < 4; i++) {
+    if (params.header32[i] !== TFENC1_HEADER_MAGIC[i]) {
+      throw new Error("Invalid TFENC1 header magic");
+    }
+  }
+  const frameSize = new DataView(
+    params.header32.buffer,
+    params.header32.byteOffset,
+    params.header32.byteLength,
+  ).getUint32(6, false);
+  const noncePrefix = params.header32.subarray(16, 28);
+
+  if (params.plaintextTotalSize === 0) return new Uint8Array(0);
+  const start = Math.max(0, params.rangeStart);
+  const end = Math.min(params.plaintextTotalSize - 1, params.rangeEndInclusive);
+  if (start > end) return new Uint8Array(0);
+
+  const plan = planTfenc1CipherRange(start, end, params.plaintextTotalSize, frameSize);
+  const totalFrames = Math.max(1, Math.ceil(params.plaintextTotalSize / frameSize));
+  const cipherFrameSize = frameSize + TFENC1_GCM_TAG_BYTES;
+  const expectedPartialLen = plan.cipherEnd - plan.cipherStart + 1;
+  if (params.partialCipherFrames.length < expectedPartialLen) {
+    throw new Error(
+      `TFENC1 partial ciphertext truncated (${params.partialCipherFrames.length} < ${expectedPartialLen})`,
+    );
+  }
+
+  const key = await importAesGcmKey(params.dekBytes, ["decrypt"]);
+  const out = new Uint8Array(end - start + 1);
+  let writePos = 0;
+
+  for (let frameIdx = plan.firstFrameIdx; frameIdx <= plan.lastFrameIdx; frameIdx++) {
+    const localStart = (frameIdx - plan.firstFrameIdx) * cipherFrameSize;
+    const isFinal = frameIdx === totalFrames - 1;
+    const localEnd = isFinal ? expectedPartialLen : localStart + cipherFrameSize;
+    const frameCipher = params.partialCipherFrames.subarray(localStart, localEnd);
+    const nonce = buildFrameNonce(noncePrefix, params.ctx.chunkIndex, frameIdx);
+    const aad = buildFrameAad(params.ctx, frameIdx, isFinal);
+    const decrypted = await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv: nonce.buffer as ArrayBuffer, additionalData: aad.buffer as ArrayBuffer },
+      key,
+      frameCipher.slice().buffer as ArrayBuffer,
+    );
+    const plainFrame = new Uint8Array(decrypted);
+    const framePlainStart = frameIdx * frameSize;
+    const sliceFrom = Math.max(0, start - framePlainStart);
+    const sliceTo = Math.min(plainFrame.length, end - framePlainStart + 1);
+    const part = plainFrame.subarray(sliceFrom, sliceTo);
+    out.set(part, writePos);
+    writePos += part.length;
+  }
+
+  return out;
+}
+
 export async function computeTenantDedupHash(tenantKek: Uint8Array, plaintext: Uint8Array): Promise<string> {
   return await hmacSha256Hex(tenantKek, plaintext);
 }

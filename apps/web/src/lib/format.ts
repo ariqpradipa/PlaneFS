@@ -68,10 +68,18 @@ export function getFileCategory(key: string, contentType?: string): FileCategory
   if (ct.startsWith("image/") || ["png", "jpg", "jpeg", "gif", "webp", "svg", "avif", "ico"].includes(ext)) {
     return "image";
   }
-  if (ct.startsWith("video/") || ["mp4", "webm", "mov", "mkv", "avi"].includes(ext)) {
+  if (
+    ct.startsWith("video/") ||
+    ct.includes("mpegurl") ||
+    ct.includes("dash+xml") ||
+    ["mp4", "m4v", "webm", "mov", "mkv", "avi", "ts", "m2ts", "m4s", "m3u8", "mpd", "ogv"].includes(ext)
+  ) {
     return "video";
   }
-  if (ct.startsWith("audio/") || ["mp3", "wav", "ogg", "flac", "m4a", "aac"].includes(ext)) {
+  if (
+    ct.startsWith("audio/") ||
+    ["mp3", "wav", "ogg", "oga", "flac", "m4a", "aac", "opus", "weba", "aiff", "alac", "wma"].includes(ext)
+  ) {
     return "audio";
   }
   if (ct === "application/pdf" || ext === "pdf") {

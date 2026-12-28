@@ -22,9 +22,13 @@ use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
 
 use crate::auth::{require_auth, JwksVerifier};
-use crate::crypto::{decrypt_chunk_range_tfenc1, TfencContext};
+use crate::crypto::{
+    decrypt_chunk_range_tfenc1, decrypt_tfenc1_partial_frames, plan_tfenc1_cipher_range,
+    TfencContext, TFENC1_FRAME_SIZE,
+};
 use crate::erasure::{encode_stripe, reconstruct_stripe};
 use crate::telegram::{EngineMode, TelegramEngine, TelegramError};
+use std::collections::VecDeque;
 
 pub struct AppState {
     pub auth: Arc<JwksVerifier>,
@@ -603,6 +607,8 @@ struct StreamChunkSpec {
     object_id: String,
     #[serde(default)]
     chunk_index: u32,
+    #[serde(default)]
+    plaintext_size: Option<usize>,
     slice_start: usize,
     slice_end_inclusive: usize,
 }
@@ -627,8 +633,135 @@ impl Stream for MpscByteStream {
     }
 }
 
-/// Streams arbitrarily many Telegram chunks (e.g. a 10+ GB multi-chunk object) in ONE single HTTP
-/// response with bounded O(1) memory (2-chunk backpressure channel) and on-the-fly TFENC1 decryption.
+async fn fetch_and_decrypt_stream_chunk(
+    telegram: Arc<TelegramEngine>,
+    chunk: StreamChunkSpec,
+) -> Result<Bytes, std::io::Error> {
+    if chunk.slice_end_inclusive < chunk.slice_start {
+        return Ok(Bytes::new());
+    }
+
+    let is_tfenc1 = chunk.cipher_spec == "TFENC1-AES256GCM";
+    let slice_len = chunk.slice_end_inclusive - chunk.slice_start + 1;
+    let use_partial_seek = is_tfenc1
+        && chunk
+            .plaintext_size
+            .map(|total| total > 256 * 1024 && slice_len * 2 <= total)
+            .unwrap_or(false);
+
+    let mut dek = [0u8; 32];
+    if is_tfenc1 {
+        let dek_vec = chunk
+            .dek_b64
+            .as_deref()
+            .and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok())
+            .filter(|v| v.len() == 32)
+            .ok_or_else(|| std::io::Error::other("Invalid TFENC1 DEK"))?;
+        dek.copy_from_slice(&dek_vec);
+    }
+
+    let ctx = TfencContext {
+        tenant_id: chunk.tenant_id,
+        bucket_id: chunk.bucket_id,
+        object_id: chunk.object_id,
+        chunk_index: chunk.chunk_index,
+    };
+
+    // Partial-frame range seek fast path: downloads ONLY 32B header + exact 64 KiB encrypted frames!
+    if use_partial_seek {
+        if let Some(plaintext_total) = chunk.plaintext_size {
+            let plan = plan_tfenc1_cipher_range(
+                chunk.slice_start,
+                chunk.slice_end_inclusive,
+                plaintext_total,
+                TFENC1_FRAME_SIZE,
+            );
+            let frames_range = format!("bytes={}-{}", plan.cipher_start, plan.cipher_end);
+            for rep in &chunk.replicas {
+                let hdr_res = telegram
+                    .download_chunk(
+                        &rep.bot_token,
+                        &rep.chat_id,
+                        rep.message_id,
+                        rep.file_id.as_deref(),
+                        Some("bytes=0-31"),
+                    )
+                    .await;
+                let frames_res = telegram
+                    .download_chunk(
+                        &rep.bot_token,
+                        &rep.chat_id,
+                        rep.message_id,
+                        rep.file_id.as_deref(),
+                        Some(&frames_range),
+                    )
+                    .await;
+                if let (Ok(hdr), Ok(frames)) = (hdr_res, frames_res) {
+                    if let Ok(plain) = decrypt_tfenc1_partial_frames(
+                        &dek,
+                        &hdr.bytes,
+                        &frames.bytes,
+                        plaintext_total,
+                        &ctx,
+                        chunk.slice_start,
+                        chunk.slice_end_inclusive,
+                    ) {
+                        return Ok(Bytes::from(plain));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut downloaded: Option<Bytes> = None;
+    let mut last_err: Option<String> = None;
+    for rep in &chunk.replicas {
+        match telegram
+            .download_chunk(
+                &rep.bot_token,
+                &rep.chat_id,
+                rep.message_id,
+                rep.file_id.as_deref(),
+                None,
+            )
+            .await
+        {
+            Ok(res) => {
+                downloaded = Some(res.bytes);
+                break;
+            }
+            Err(err) => {
+                last_err = Some(format!("{err:?}"));
+            }
+        }
+    }
+
+    let Some(raw_bytes) = downloaded else {
+        return Err(std::io::Error::other(
+            last_err.unwrap_or_else(|| "All Telegram chunk replicas failed".to_string()),
+        ));
+    };
+
+    if is_tfenc1 {
+        let plain = decrypt_chunk_range_tfenc1(
+            &dek,
+            &raw_bytes,
+            &ctx,
+            chunk.slice_start,
+            Some(chunk.slice_end_inclusive),
+        )
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+        Ok(Bytes::from(plain))
+    } else {
+        let end_excl = (chunk.slice_end_inclusive + 1).min(raw_bytes.len());
+        let start = chunk.slice_start.min(end_excl);
+        Ok(Bytes::copy_from_slice(&raw_bytes[start..end_excl]))
+    }
+}
+
+/// Streams arbitrarily many Telegram chunks (e.g. a 10+ GB movie or archive) in ONE single HTTP
+/// response with a 3-chunk concurrent prefetch pipeline, partial-frame TFENC1 seek decryption,
+/// and bounded O(1) memory backpressure!
 async fn stream_object(
     State(state): State<Arc<AppState>>,
     Json(req): Json<StreamObjectRequest>,
@@ -671,92 +804,47 @@ async fn stream_object(
         }
     }
 
+    const PREFETCH_CONCURRENCY: usize = 3;
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(2);
     let telegram = state.telegram.clone();
-    let chunks = req.chunks;
 
     tokio::spawn(async move {
-        for chunk in chunks {
-            if chunk.slice_end_inclusive < chunk.slice_start {
-                continue;
+        let mut iter = req.chunks.into_iter();
+        let mut inflight: VecDeque<tokio::task::JoinHandle<Result<Bytes, std::io::Error>>> =
+            VecDeque::with_capacity(PREFETCH_CONCURRENCY);
+
+        for _ in 0..PREFETCH_CONCURRENCY {
+            if let Some(chunk) = iter.next() {
+                let tg = telegram.clone();
+                inflight.push_back(tokio::spawn(fetch_and_decrypt_stream_chunk(tg, chunk)));
             }
-            let mut downloaded: Option<Bytes> = None;
-            let mut last_err: Option<String> = None;
-            for rep in &chunk.replicas {
-                match telegram
-                    .download_chunk(
-                        &rep.bot_token,
-                        &rep.chat_id,
-                        rep.message_id,
-                        rep.file_id.as_deref(),
-                        None,
-                    )
-                    .await
-                {
-                    Ok(res) => {
-                        downloaded = Some(res.bytes);
-                        break;
-                    }
-                    Err(err) => {
-                        last_err = Some(format!("{err:?}"));
-                    }
-                }
+        }
+
+        while let Some(handle) = inflight.pop_front() {
+            if let Some(next_chunk) = iter.next() {
+                let tg = telegram.clone();
+                inflight.push_back(tokio::spawn(fetch_and_decrypt_stream_chunk(tg, next_chunk)));
             }
 
-            let Some(raw_bytes) = downloaded else {
-                let _ = tx
-                    .send(Err(std::io::Error::other(
-                        last_err.unwrap_or_else(|| "All Telegram chunk replicas failed".to_string()),
-                    )))
-                    .await;
-                return;
+            let res = match handle.await {
+                Ok(inner) => inner,
+                Err(join_err) => Err(std::io::Error::other(format!("prefetch task failed: {join_err}"))),
             };
 
-            let plaintext: Result<Vec<u8>, std::io::Error> =
-                if chunk.cipher_spec == "TFENC1-AES256GCM" {
-                    let dek_vec = match chunk
-                        .dek_b64
-                        .as_deref()
-                        .and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok())
-                    {
-                        Some(v) if v.len() == 32 => v,
-                        _ => {
-                            let _ = tx
-                                .send(Err(std::io::Error::other("Invalid TFENC1 DEK")))
-                                .await;
-                            return;
-                        }
-                    };
-                    let mut dek = [0u8; 32];
-                    dek.copy_from_slice(&dek_vec);
-                    let ctx = TfencContext {
-                        tenant_id: chunk.tenant_id,
-                        bucket_id: chunk.bucket_id,
-                        object_id: chunk.object_id,
-                        chunk_index: chunk.chunk_index,
-                    };
-                    decrypt_chunk_range_tfenc1(
-                        &dek,
-                        &raw_bytes,
-                        &ctx,
-                        chunk.slice_start,
-                        Some(chunk.slice_end_inclusive),
-                    )
-                    .map_err(|e| std::io::Error::other(e.to_string()))
-                } else {
-                    let end_excl = (chunk.slice_end_inclusive + 1).min(raw_bytes.len());
-                    let start = chunk.slice_start.min(end_excl);
-                    Ok(raw_bytes[start..end_excl].to_vec())
-                };
-
-            match plaintext {
+            match res {
                 Ok(bytes) => {
-                    if tx.send(Ok(Bytes::from(bytes))).await.is_err() {
-                        // Client disconnected cleanly
+                    if !bytes.is_empty() && tx.send(Ok(bytes)).await.is_err() {
+                        // Client scrubbed away or disconnected: abort remaining prefetch tasks immediately!
+                        for pending in inflight {
+                            pending.abort();
+                        }
                         return;
                     }
                 }
                 Err(e) => {
+                    for pending in inflight {
+                        pending.abort();
+                    }
                     let _ = tx.send(Err(e)).await;
                     return;
                 }

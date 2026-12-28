@@ -25,8 +25,9 @@ import {
 import * as schema from "../db/schema.sqlite.js";
 import { S3DomainError, type TelefsStorageEngine } from "../storage/engine.js";
 import { TelegramFloodWaitError } from "../telegram/types.js";
+import { resolveStreamingContentType } from "../media/mime.js";
 import { decodeAwsChunkedPayload, stripAwsChunkedEncoding } from "./aws-chunked.js";
-import { evaluateBucketPolicy, evaluateReadConditionals, parseHttpRangeHeader } from "./conditionals.js";
+import { evaluateBucketPolicy, evaluateIfRange, evaluateReadConditionals, parseHttpRangeHeader } from "./conditionals.js";
 import { parseSigV4Request, verifySigV4Request } from "./sigv4.js";
 import {
   buildAclShimXml,
@@ -199,7 +200,17 @@ function applyBucketCorsHeaders(respHeaders: Headers, req: Request, corsJson: st
       if (rule.AllowedHeaders?.length) {
         respHeaders.set("Access-Control-Allow-Headers", rule.AllowedHeaders.join(", "));
       }
-      const expose = new Set(["ETag", "x-amz-request-id", "x-amz-id-2", "x-amz-version-id", ...(rule.ExposeHeaders ?? [])]);
+      const expose = new Set([
+        "ETag",
+        "Accept-Ranges",
+        "Content-Range",
+        "Content-Length",
+        "Content-Type",
+        "x-amz-request-id",
+        "x-amz-id-2",
+        "x-amz-version-id",
+        ...(rule.ExposeHeaders ?? []),
+      ]);
       respHeaders.set("Access-Control-Expose-Headers", Array.from(expose).join(", "));
       if (rule.MaxAgeSeconds) respHeaders.set("Access-Control-Max-Age", String(rule.MaxAgeSeconds));
       respHeaders.set("Vary", "Origin");
@@ -276,7 +287,7 @@ export function createS3Handler(opts: S3GatewayOptions) {
           h.set("Access-Control-Allow-Origin", req.headers.get("origin") || "*");
           h.set("Access-Control-Allow-Methods", "GET, PUT, POST, DELETE, HEAD, OPTIONS");
           h.set("Access-Control-Allow-Headers", req.headers.get("access-control-request-headers") || "*");
-          h.set("Access-Control-Expose-Headers", "ETag, x-amz-request-id, x-amz-version-id");
+          h.set("Access-Control-Expose-Headers", "ETag, Accept-Ranges, Content-Range, Content-Length, Content-Type, x-amz-request-id, x-amz-version-id");
         }
         return new Response(null, { status: 204, headers: h });
       }
@@ -1430,8 +1441,11 @@ export function createS3Handler(opts: S3GatewayOptions) {
           return new Response(null, { status: 304, headers: h });
         }
 
-        // Range parsing
-        const rangeRes = parseHttpRangeHeader(req.headers.get("range"), version.size);
+        // Range parsing + RFC 9110 If-Range validator (critical for Safari/Chrome/VLC/MPV timestamp seeking!)
+        const ifRangeMatches = evaluateIfRange(req.headers, version.etag, version.createdAt);
+        const rangeRes = ifRangeMatches
+          ? parseHttpRangeHeader(req.headers.get("range"), version.size)
+          : ({ kind: "none" } as const);
         if (rangeRes.kind === "unsatisfiable") {
           return errorResp("InvalidRange", "The requested range is not satisfiable", 416, {
             bucket: bucketName,
@@ -1451,7 +1465,8 @@ export function createS3Handler(opts: S3GatewayOptions) {
         h.set("accept-ranges", "bytes");
         h.set("etag", quoteEtag(version.etag));
         h.set("last-modified", formatHttpDate(version.createdAt));
-        h.set("content-type", sp.get("response-content-type") ?? version.contentType ?? "application/octet-stream");
+        const resolvedCt = sp.get("response-content-type") ?? resolveStreamingContentType(key, version.contentType);
+        h.set("content-type", resolvedCt);
         const cd = sp.get("response-content-disposition") ?? version.contentDisposition;
         if (cd) h.set("content-disposition", cd);
         const ce = sp.get("response-content-encoding") ?? version.contentEncoding;

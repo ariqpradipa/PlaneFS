@@ -33,14 +33,17 @@ import {
   computeTenantDedupHash,
   decryptChunkRangeTfenc1,
   decryptSecretString,
+  decryptTfenc1PartialFrames,
   encryptChunkTfenc1,
   generateRandomKeyBytes,
   normalizeMasterKey,
+  planTfenc1CipherRange,
   TFENC1_FRAME_SIZE,
   unwrapKeyBytes,
   wrapKeyBytes,
 } from "../crypto/tfenc.js";
 import { signPqcMlDsa65, verifyPqcMlDsa65 } from "../crypto/pqc.js";
+import { isStreamableMediaKey } from "../media/mime.js";
 import * as schema from "../db/schema.sqlite.js";
 import { BotApiTransport } from "../telegram/bot-api.js";
 import { RustEngineTransport } from "../telegram/engine-client.js";
@@ -610,6 +613,7 @@ export class TelefsStorageEngine {
     chunkIndex: number;
     sliceStart: number;
     sliceEndInclusive: number;
+    pinInMicroR2?: boolean;
   }): Promise<{ bytes: Uint8Array; source: "edge" | "r2" | "telegram" }> {
     const cacheKey = `chunks/${params.chunk.chunkHash}`;
     let ciphertext: Uint8Array | null = null;
@@ -653,6 +657,77 @@ export class TelefsStorageEngine {
       const { bots, channels, transport } = await this.resolvePoolContext(params.bucket);
       const chanMap = new Map(channels.map((c) => [c.id, c]));
       let lastErr: unknown;
+
+      // Partial-frame seek fast path for range-capable transports (Rust telefs-engine / MTProto):
+      // downloads ONLY the 32-byte TFENC1 header + exact encrypted 64 KiB frames instead of the whole chunk!
+      const sliceLen = params.sliceEndInclusive - params.sliceStart + 1;
+      const canPartialSeek =
+        transport.supportsRangeSeek &&
+        params.chunk.cipherSpec === "TFENC1-AES256GCM" &&
+        params.chunk.plaintextSize > 256 * 1024 &&
+        sliceLen * 2 <= params.chunk.plaintextSize;
+
+      if (canPartialSeek) {
+        const frameSize = params.chunk.frameSize || TFENC1_FRAME_SIZE;
+        const seekPlan = planTfenc1CipherRange(
+          params.sliceStart,
+          params.sliceEndInclusive,
+          params.chunk.plaintextSize,
+          frameSize,
+        );
+        for (const rep of replicas) {
+          const channel = chanMap.get(rep.channelId);
+          if (!channel) continue;
+          const preferredBotId = transport.supportsCrossBotRead ? undefined : rep.uploaderBotId;
+          const lease = await this.coordinator.acquireBot(bots, preferredBotId);
+          try {
+            const [header32, partialFrames] = await Promise.all([
+              transport.downloadChunk({
+                bot: lease.bot,
+                channel,
+                messageId: rep.messageId,
+                botFileId: rep.botFileId,
+                byteRange: { start: 0, endInclusive: 31 },
+              }),
+              transport.downloadChunk({
+                bot: lease.bot,
+                channel,
+                messageId: rep.messageId,
+                botFileId: rep.botFileId,
+                byteRange: { start: seekPlan.cipherStart, endInclusive: seekPlan.cipherEnd },
+              }),
+            ]);
+            const plain = await decryptTfenc1PartialFrames({
+              dekBytes: params.dekBytes,
+              header32,
+              partialCipherFrames: partialFrames,
+              plaintextTotalSize: params.chunk.plaintextSize,
+              ctx: {
+                tenantId: params.tenantId,
+                bucketId: params.bucket.id,
+                objectId: params.objectId,
+                chunkIndex: params.chunkIndex,
+              },
+              rangeStart: params.sliceStart,
+              rangeEndInclusive: params.sliceEndInclusive,
+            });
+            lease.release(header32.length + partialFrames.length);
+            this.onMetricsEvent?.({
+              kind: "telegram_hit",
+              bytes: header32.length + partialFrames.length,
+              bucket: params.bucket.name,
+            });
+            return { bytes: plain, source: "telegram" };
+          } catch (err) {
+            lease.release(0);
+            lastErr = err;
+            if (err instanceof TelegramFloodWaitError) {
+              await lease.reportFloodWait(err.retryAfterSeconds);
+              this.onMetricsEvent?.({ kind: "floodwait", bytes: 0, bucket: params.bucket.name });
+            }
+          }
+        }
+      }
 
       for (const rep of replicas) {
         const channel = chanMap.get(rep.channelId);
@@ -707,7 +782,14 @@ export class TelefsStorageEngine {
       }
 
       // Opportunistically populate L2 Micro-R2 ONLY if enabled AND chunk fits within strict R2 cap!
-      await this.maybeCacheChunkInMicroR2(cacheKey, params.chunk.chunkHash, params.bucket.id, ciphertext, false);
+      // Media header/tail chunks (MP4 moov atom, MKV Cues, FLAC seektable) are hot-cached for instant seeking.
+      await this.maybeCacheChunkInMicroR2(
+        cacheKey,
+        params.chunk.chunkHash,
+        params.bucket.id,
+        ciphertext,
+        Boolean(params.pinInMicroR2),
+      );
     }
 
     // Decrypt exact requested byte slice using TFENC1 (or slice plaintext directly)
@@ -1056,6 +1138,8 @@ export class TelefsStorageEngine {
     partNumber?: number | null;
     sseCustomerKey?: Uint8Array | null;
     sseCustomerKeyMd5?: string | null;
+    /** Optional adaptive prefetch concurrency (default 2 for smooth high-bitrate / 2x video & audio playback) */
+    prefetchChunks?: number;
   }): Promise<{
     stream: ReadableStream<Uint8Array>;
     contentLength: number;
@@ -1227,6 +1311,7 @@ export class TelefsStorageEngine {
           bucket_id: string;
           object_id: string;
           chunk_index: number;
+          plaintext_size?: number;
           slice_start: number;
           slice_end_inclusive: number;
         }> = [];
@@ -1267,6 +1352,7 @@ export class TelefsStorageEngine {
             bucket_id: params.bucket.id,
             object_id: item.row.link.chunkSalt ?? v.versionId,
             chunk_index: item.row.link.chunkIndex,
+            plaintext_size: item.row.chunk.plaintextSize,
             slice_start: item.sliceStart,
             slice_end_inclusive: item.sliceEndInclusive,
           });
@@ -1284,30 +1370,36 @@ export class TelefsStorageEngine {
       }
     }
 
-    // Standard Backpressured Chunk-by-Chunk ReadableStream (O(1) memory — ~16 MiB peak RAM!)
+    // Backpressured Streaming Pipeline with Bounded Parallel Read-Ahead Prefetch (default: 2 chunks ahead!)
+    // Keeps peak RAM O(1) while hiding Telegram RTT jitter for smooth 4K video / 2x-speed / lossless audio playback.
+    const isMedia = isStreamableMediaKey(v.key, v.contentType);
+    const prefetchDepth = Math.max(1, Math.min(3, params.prefetchChunks ?? (plan.length > 1 ? 2 : 1)));
     const dekCache = new Map<string, Uint8Array>();
-    let idx = 0;
+    const inflight: Array<Promise<Uint8Array>> = [];
+    let scheduledIdx = 0;
     let totalSent = 0;
+    let cancelled = false;
     const engine = this;
 
-    const stream = new ReadableStream<Uint8Array>({
-      async pull(controller) {
-        if (idx >= plan.length) {
-          engine.onMetricsEvent?.({ kind: "get", bytes: totalSent, bucket: params.bucket.name });
-          controller.close();
-          return;
-        }
-        const item = plan[idx++]!;
-        const link = item.row.link;
-        let chunkDek = defaultDek;
-        if (!params.sseCustomerKey && link.chunkDek) {
-          let cached = dekCache.get(link.chunkDek);
-          if (!cached) {
-            cached = await unwrapKeyBytes(tkek, link.chunkDek);
-            dekCache.set(link.chunkDek, cached);
-          }
-          chunkDek = cached;
-        }
+    const resolveChunkDek = async (wrappedChunkDek: string | null): Promise<Uint8Array> => {
+      if (params.sseCustomerKey || !wrappedChunkDek) return defaultDek;
+      let cached = dekCache.get(wrappedChunkDek);
+      if (!cached) {
+        cached = await unwrapKeyBytes(tkek, wrappedChunkDek);
+        dekCache.set(wrappedChunkDek, cached);
+      }
+      return cached;
+    };
+
+    const scheduleOne = (planIdx: number): Promise<Uint8Array> => {
+      const item = plan[planIdx]!;
+      const link = item.row.link;
+      // Prioritize caching first & last chunk of media files (MP4 moov / MKV Cues / FLAC seektable)
+      const isMediaBoundaryChunk =
+        isMedia && (link.logicalOffset === 0 || link.logicalOffset + link.logicalLength >= v.size);
+
+      const p = (async () => {
+        const chunkDek = await resolveChunkDek(link.chunkDek);
         const { bytes } = await engine.readStoredChunkBytes({
           bucket: params.bucket,
           chunk: item.row.chunk,
@@ -1317,11 +1409,45 @@ export class TelefsStorageEngine {
           chunkIndex: link.chunkIndex,
           sliceStart: item.sliceStart,
           sliceEndInclusive: item.sliceEndInclusive,
+          pinInMicroR2: isMediaBoundaryChunk,
         });
+        return bytes;
+      })();
+      // Prevent unhandledRejection if client scrubs away & cancels before an in-flight prefetch settles
+      p.catch(() => {});
+      return p;
+    };
+
+    const fillPrefetchWindow = () => {
+      while (!cancelled && scheduledIdx < plan.length && inflight.length < prefetchDepth) {
+        inflight.push(scheduleOne(scheduledIdx++));
+      }
+    };
+
+    const stream = new ReadableStream<Uint8Array>({
+      start() {
+        // Kick off initial chunk + lookahead immediately for fast Time-To-First-Frame!
+        fillPrefetchWindow();
+      },
+      async pull(controller) {
+        fillPrefetchWindow();
+        if (inflight.length === 0) {
+          engine.onMetricsEvent?.({ kind: "get", bytes: totalSent, bucket: params.bucket.name });
+          controller.close();
+          return;
+        }
+        const nextPromise = inflight.shift()!;
+        fillPrefetchWindow();
+        const bytes = await nextPromise;
+        if (cancelled) return;
         totalSent += bytes.length;
         if (bytes.length > 0) {
           controller.enqueue(bytes);
         }
+      },
+      cancel() {
+        cancelled = true;
+        inflight.length = 0;
       },
     });
 
