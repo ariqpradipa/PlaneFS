@@ -1,0 +1,214 @@
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use planefs_engine::vfs::backend::MemoryVfsBackend;
+use planefs_engine::vfs::cache::{is_ephemeral_temp_name, SparseWriteBackCache};
+use planefs_engine::vfs::inode::{InodeTable, Timestamp, ROOT_INO};
+use planefs_engine::vfs::prefetch::{
+    MediaAdaptivePrefetcher, ReadZone, MAX_BUFFERED_AHEAD, MAX_READAHEAD_WINDOW,
+    MIN_READAHEAD_WINDOW,
+};
+use planefs_engine::vfs::{EntryKind, PlaneFsVfs, SyncMode, VfsConfig};
+use tempfile::TempDir;
+
+#[test]
+fn sparse_writeback_cache_coalescing_set_eof_temp_churn_and_wal_crash_recovery() {
+    let tmp = TempDir::new().unwrap();
+    let mut cache = SparseWriteBackCache::open(tmp.path()).unwrap();
+
+    // 1. Random-offset writes coalesce dirty ranges cleanly
+    cache
+        .stage_write(10, "docs/report.bin", 0, 100, b"HELLO", false)
+        .unwrap();
+    cache
+        .stage_write(10, "docs/report.bin", 105, 105, b"_WORLD", false)
+        .unwrap();
+    cache
+        .stage_write(10, "docs/report.bin", 111, 500, b"TAIL", true)
+        .unwrap();
+
+    let staged = cache.get_staged(10).unwrap();
+    assert_eq!(staged.logical_size, 504);
+    assert_eq!(staged.dirty_ranges, vec![100..111, 500..504]);
+
+    // 2. SetEndOfFile sparse pre-allocation extends logical size without writing gigabytes
+    cache
+        .stage_truncate(10, "docs/report.bin", 504, 10_000, true)
+        .unwrap();
+    assert_eq!(cache.get_staged(10).unwrap().logical_size, 10_000);
+
+    // 3. Temp-file churn detection (~WRL*.tmp, .DS_Store, *.swp)
+    assert!(is_ephemeral_temp_name("~WRL0042.tmp"));
+    assert!(is_ephemeral_temp_name(".DS_Store"));
+    assert!(is_ephemeral_temp_name("folder/._appledouble"));
+    assert!(is_ephemeral_temp_name("notes.txt.swp"));
+    assert!(!is_ephemeral_temp_name("movie.mp4"));
+
+    cache.stage_create(20, "~WRL0001.tmp", true).unwrap();
+    cache
+        .stage_write(20, "~WRL0001.tmp", 0, 0, b"draft content", true)
+        .unwrap();
+    assert!(cache.get_staged(20).unwrap().ephemeral_only);
+
+    // Simulate crash: append partial/corrupted torn WAL tail bytes directly to wal.log!
+    let wal_path = cache.wal_path().to_path_buf();
+    drop(cache);
+    {
+        let mut f = OpenOptions::new().append(true).open(&wal_path).unwrap();
+        // Fake record header with invalid CRC & truncated payload
+        f.write_all(&[0x40, 0x00, 0x00, 0x00, 0xDE, 0xAD, 0xBE, 0xEF, 1, 2, 3])
+            .unwrap();
+        f.sync_data().unwrap();
+    }
+
+    // Reopen after simulated crash: valid records replay deterministically & torn tail is discarded!
+    let recovered = SparseWriteBackCache::open(tmp.path()).unwrap();
+    assert!(recovered.recovery_stats().replayed_records >= 5);
+    assert_eq!(recovered.recovery_stats().truncated_tail_bytes, 11);
+
+    let rec_10 = recovered.get_staged(10).expect("inode 10 recovered");
+    assert_eq!(rec_10.logical_size, 10_000);
+    let materialized = recovered.materialize_bytes(10, None).unwrap();
+    assert_eq!(materialized.len(), 10_000);
+    assert_eq!(&materialized[100..111], b"HELLO_WORLD");
+    assert_eq!(&materialized[500..504], b"TAIL");
+    assert!(materialized[111..500].iter().all(|&b| b == 0));
+    assert!(materialized[504..10_000].iter().all(|&b| b == 0));
+
+    let rec_20 = recovered.get_staged(20).expect("inode 20 recovered");
+    assert!(rec_20.ephemeral_only);
+    assert_eq!(
+        recovered.materialize_bytes(20, None).unwrap().as_ref(),
+        b"draft content"
+    );
+}
+
+#[test]
+fn dual_cursor_media_prefetcher_protects_mp4_moov_and_doubles_sequential_window() {
+    let mut pf = MediaAdaptivePrefetcher::default();
+    let file_size = 100 * 1024 * 1024u64; // 100 MiB MP4
+    let ino = 77;
+
+    // 1. ffprobe / player reads MP4 ftyp header (0..64 KiB) -> HeadProbe (no full-chunk waste!)
+    let d_head = pf.plan_read(ino, 0, 64 * 1024, file_size);
+    assert_eq!(d_head.zone, ReadZone::HeadProbe);
+    assert!(d_head.prefetch_range.is_none());
+    assert_eq!(d_head.fetch_range, 0..(64 * 1024));
+
+    // 2. Player jumps to EOF-512 KiB for MP4 moov atom -> TailProbe (no full-chunk waste!)
+    let moov_off = file_size - 512 * 1024;
+    let d_tail = pf.plan_read(ino, moov_off, 128 * 1024, file_size);
+    assert_eq!(d_tail.zone, ReadZone::TailProbe);
+    assert!(d_tail.prefetch_range.is_none());
+    assert!(pf.seq_cursor_for(ino).is_none());
+
+    // 3. Playback begins sequentially right after head zone at 1 MiB (512 KiB read) -> window starts at 1 MiB
+    let mib = 1024 * 1024u64;
+    let d1 = pf.plan_read(ino, mib, 512 * 1024, file_size);
+    assert_eq!(d1.zone, ReadZone::Sequential);
+    assert_eq!(d1.seq_window_bytes, MIN_READAHEAD_WINDOW);
+
+    // 4. Subsequent sequential reads double window: 2 -> 4 -> 8 -> 16 MiB
+    let mut expected_win = MIN_READAHEAD_WINDOW;
+    let mut offset = mib + 512 * 1024;
+    for _ in 0..5 {
+        expected_win = (expected_win * 2).min(MAX_READAHEAD_WINDOW);
+        let d = pf.plan_read(ino, offset, 512 * 1024, file_size);
+        assert_eq!(d.zone, ReadZone::Sequential);
+        assert_eq!(d.seq_window_bytes, expected_win);
+        if let Some(ref pr) = d.prefetch_range {
+            assert!(pr.end <= offset + 512 * 1024 + MAX_BUFFERED_AHEAD);
+        }
+        offset += 512 * 1024;
+    }
+    assert_eq!(pf.seq_window_for(ino), MAX_READAHEAD_WINDOW);
+
+    // 5. Mid-playback tail metadata probe does NOT reset the 16 MiB sequential window or cursor!
+    let saved_cursor = pf.seq_cursor_for(ino);
+    let d_probe = pf.plan_read(ino, file_size - 256 * 1024, 64 * 1024, file_size);
+    assert_eq!(d_probe.zone, ReadZone::TailProbe);
+    assert_eq!(pf.seq_window_for(ino), MAX_READAHEAD_WINDOW);
+    assert_eq!(pf.seq_cursor_for(ino), saved_cursor);
+
+    // 6. Out-of-order read within 2 MiB tolerance stays sequential without resetting window!
+    let d_ooo = pf.plan_read(ino, offset - 512 * 1024, 256 * 1024, file_size);
+    assert_eq!(d_ooo.zone, ReadZone::Sequential);
+    assert_eq!(d_ooo.seq_window_bytes, MAX_READAHEAD_WINDOW);
+
+    // 7. Big random seek (> 2 MiB away) resets window back to 1 MiB
+    let d_seek = pf.plan_read(ino, 50 * mib, 256 * 1024, file_size);
+    assert_eq!(d_seek.zone, ReadZone::RandomSeek);
+    assert_eq!(d_seek.seq_window_bytes, MIN_READAHEAD_WINDOW);
+}
+
+#[tokio::test]
+async fn rename_safe_inode_table_virtual_dirs_and_open_unlinked_refcounting() {
+    let mut table = InodeTable::new();
+    let now = Timestamp::now();
+
+    // Virtual directory synthesis for nested key
+    let file_attr = table
+        .ensure_path("movies/2026/clip.mp4", EntryKind::RegularFile, 1234, now, None)
+        .unwrap();
+    let movies_dir = table.lookup(ROOT_INO, "movies").unwrap();
+    let year_dir = table.lookup(movies_dir.ino, "2026").unwrap();
+    assert_eq!(table.path_of(file_attr.ino).as_deref(), Some("movies/2026/clip.mp4"));
+
+    // Atomic rename preserves (ino, generation) -> ZERO ESTALE!
+    let (moved, replaced) = table
+        .rename(year_dir.ino, "clip.mp4", movies_dir.ino, "featured.mp4")
+        .unwrap();
+    assert!(replaced.is_none());
+    assert_eq!(moved.ino, file_attr.ino);
+    assert_eq!(moved.generation, file_attr.generation);
+    assert_eq!(table.path_of(moved.ino).as_deref(), Some("movies/featured.mp4"));
+    assert!(table.lookup(year_dir.ino, "clip.mp4").is_none());
+    assert_eq!(
+        table.lookup(movies_dir.ino, "featured.mp4").unwrap().ino,
+        file_attr.ino
+    );
+
+    // Open-unlinked refcounting: open inode survives unlink until final release
+    assert_eq!(table.open(moved.ino).unwrap(), 1);
+    let (unlinked_ino, _old_path, removed_now) =
+        table.unlink(movies_dir.ino, "featured.mp4").unwrap();
+    assert_eq!(unlinked_ino, moved.ino);
+    assert!(!removed_now);
+    assert!(table.lookup(movies_dir.ino, "featured.mp4").is_none());
+    assert!(table.get(moved.ino).is_some()); // still alive for open handle!
+    let (rem, purged) = table.release(moved.ino).unwrap();
+    assert_eq!(rem, 0);
+    assert!(purged);
+    assert!(table.get(moved.ino).is_none());
+
+    // End-to-end PlaneFsVfs temp-file absorption -> rename -> backend commit
+    let tmp = TempDir::new().unwrap();
+    let backend = Arc::new(MemoryVfsBackend::new());
+    let vfs = PlaneFsVfs::open(
+        backend.clone(),
+        VfsConfig::with_staging_dir("test-bucket", tmp.path().to_path_buf()),
+    )
+    .unwrap();
+
+    let tmp_attr = vfs.create(ROOT_INO, "~WRL0099.tmp", 0o644, true).await.unwrap();
+    vfs.write(tmp_attr.ino, 0, b"atomic word save!", SyncMode::DataSync)
+        .await
+        .unwrap();
+    // Ephemeral temp file should NOT be uploaded to backend on commit!
+    vfs.commit(tmp_attr.ino).await.unwrap();
+    assert!(backend.get_sync("~WRL0099.tmp").is_none());
+
+    // Renaming temp file to real filename flushes cleanly to backend while keeping ino/gen!
+    let final_attr = vfs
+        .rename(ROOT_INO, "~WRL0099.tmp", ROOT_INO, "document.docx")
+        .await
+        .unwrap();
+    assert_eq!(final_attr.ino, tmp_attr.ino);
+    assert_eq!(final_attr.generation, tmp_attr.generation);
+    assert_eq!(
+        backend.get_sync("document.docx").unwrap(),
+        Bytes::from_static(b"atomic word save!")
+    );
+}

@@ -1,0 +1,318 @@
+//! `planefs-mount` CLI: mounts a PlaneFS bucket locally via native FUSE3 (`--features fuse`)
+//! OR zero-kext NFSv3 loopback (`127.0.0.1:0` — default on Apple Silicon macOS and fallback
+//! whenever `/dev/fuse` is absent).
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+use clap::{Parser, ValueEnum};
+use planefs_engine::fuse_adapter::{fuse_availability, FuseMountOptions};
+use planefs_engine::nfs::{NfsServer, NfsServerConfig};
+use planefs_engine::vfs::backend::{
+    MemoryVfsBackend, PlaneFsHttpBackend, PlaneFsHttpBackendConfig, VfsBackend,
+};
+use planefs_engine::vfs::{CacheMode, PlaneFsVfs, VfsConfig};
+use tracing::{info, warn};
+use tracing_subscriber::EnvFilter;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum BackendArg {
+    Auto,
+    Fuse,
+    #[value(name = "nfs-loopback")]
+    NfsLoopback,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CacheModeArg {
+    Full,
+    Writes,
+    Off,
+}
+
+impl From<CacheModeArg> for CacheMode {
+    fn from(v: CacheModeArg) -> Self {
+        match v {
+            CacheModeArg::Full => CacheMode::Full,
+            CacheModeArg::Writes => CacheMode::Writes,
+            CacheModeArg::Off => CacheMode::Off,
+        }
+    }
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "planefs-mount",
+    version,
+    about = "Mount a PlaneFS bucket locally via FUSE3 or zero-kext NFSv3 loopback"
+)]
+struct Args {
+    /// PlaneFS server base URL (e.g. https://planefs.example.com)
+    #[arg(long, env = "PLANEFS_URL", default_value = "http://127.0.0.1:9000")]
+    url: String,
+
+    /// Scoped PlaneFS API Bearer token (never requires MASTER_ENCRYPTION_KEY or bot tokens)
+    #[arg(long, env = "PLANEFS_TOKEN", default_value = "")]
+    token: String,
+
+    /// PlaneFS bucket name to mount
+    #[arg(long, env = "PLANEFS_BUCKET")]
+    bucket: String,
+
+    /// Local mountpoint directory
+    #[arg(long, env = "PLANEFS_MOUNTPOINT")]
+    mountpoint: PathBuf,
+
+    /// Mount transport backend: auto, fuse, or nfs-loopback
+    #[arg(long, value_enum, default_value_t = BackendArg::Auto)]
+    backend: BackendArg,
+
+    /// Local write-back & prefetch cache mode: full, writes, or off
+    #[arg(long, value_enum, default_value_t = CacheModeArg::Writes)]
+    cache_mode: CacheModeArg,
+
+    /// Local staging + WAL directory
+    #[arg(long, env = "PLANEFS_CACHE_DIR")]
+    cache_dir: Option<PathBuf>,
+
+    /// Mount read-only
+    #[arg(long, default_value_t = false)]
+    read_only: bool,
+
+    /// Do not invoke OS mount_nfs/mount automatically (only bind loopback server & print command)
+    #[arg(long, default_value_t = false)]
+    no_os_mount: bool,
+
+    /// Use ephemeral in-memory backend instead of PlaneFS HTTP (for local testing)
+    #[arg(long, default_value_t = false)]
+    memory: bool,
+}
+
+fn resolve_backend(requested: BackendArg) -> BackendArg {
+    let avail = fuse_availability();
+    match requested {
+        BackendArg::Auto => {
+            if cfg!(target_os = "macos") {
+                // Zero-kext Apple Silicon support via native macOS NFSv3 client!
+                BackendArg::NfsLoopback
+            } else if avail.compiled_with_fuse && avail.device_available {
+                BackendArg::Fuse
+            } else {
+                BackendArg::NfsLoopback
+            }
+        }
+        BackendArg::Fuse => {
+            if avail.compiled_with_fuse && avail.device_available {
+                BackendArg::Fuse
+            } else {
+                warn!(
+                    compiled = avail.compiled_with_fuse,
+                    dev_fuse = avail.device_available,
+                    "FUSE requested but unavailable; falling back to nfs-loopback"
+                );
+                BackendArg::NfsLoopback
+            }
+        }
+        BackendArg::NfsLoopback => BackendArg::NfsLoopback,
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new("planefs_mount=info,planefs_engine=info")),
+        )
+        .init();
+
+    let args = Args::parse();
+    let cache_dir = args.cache_dir.unwrap_or_else(|| {
+        std::env::temp_dir().join(format!("planefs-mount-{}", args.bucket))
+    });
+    std::fs::create_dir_all(&cache_dir)?;
+
+    let vfs_backend: Arc<dyn VfsBackend> = if args.memory {
+        Arc::new(MemoryVfsBackend::new())
+    } else {
+        Arc::new(PlaneFsHttpBackend::new(PlaneFsHttpBackendConfig {
+            base_url: args.url.clone(),
+            bearer_token: args.token.clone(),
+            bucket: args.bucket.clone(),
+            timeout: Duration::from_secs(60),
+        })?)
+    };
+
+    let mut vfs_cfg = VfsConfig::with_staging_dir(&args.bucket, cache_dir.clone());
+    vfs_cfg.read_only = args.read_only;
+    vfs_cfg.cache_mode = args.cache_mode.into();
+    let vfs = Arc::new(PlaneFsVfs::open(vfs_backend, vfs_cfg)?);
+
+    let effective = resolve_backend(args.backend);
+    info!(
+        bucket = %args.bucket,
+        mountpoint = %args.mountpoint.display(),
+        backend = ?effective,
+        cache_mode = ?args.cache_mode,
+        read_only = args.read_only,
+        "starting planefs-mount"
+    );
+
+    match effective {
+        BackendArg::Fuse => {
+            #[cfg(feature = "fuse")]
+            {
+                std::fs::create_dir_all(&args.mountpoint)?;
+                let mut opts = FuseMountOptions::new(
+                    args.mountpoint.clone(),
+                    format!("planefs:{}", args.bucket),
+                );
+                opts.read_only = args.read_only;
+                let handle = tokio::runtime::Handle::current();
+                let vfs_clone = Arc::clone(&vfs);
+                tokio::task::spawn_blocking(move || {
+                    planefs_engine::fuse_adapter::native::mount_fuse(vfs_clone, handle, opts)
+                })
+                .await??;
+            }
+            #[cfg(not(feature = "fuse"))]
+            {
+                let _ = FuseMountOptions::new(
+                    args.mountpoint.clone(),
+                    format!("planefs:{}", args.bucket),
+                );
+                unreachable!("resolve_backend falls back to NfsLoopback when fuse feature is off");
+            }
+        }
+        BackendArg::NfsLoopback | BackendArg::Auto => {
+            run_nfs_loopback(vfs, &args.bucket, &args.mountpoint, args.read_only, args.no_os_mount)
+                .await?;
+        }
+    }
+
+    Ok(())
+}
+
+async fn run_nfs_loopback(
+    vfs: Arc<PlaneFsVfs>,
+    bucket: &str,
+    mountpoint: &PathBuf,
+    read_only: bool,
+    no_os_mount: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let export_path = format!("/{bucket}");
+    let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let mut cfg = NfsServerConfig::new(bind, &export_path, "local", bucket);
+    cfg.read_only = read_only;
+
+    let server = NfsServer::new(Arc::clone(&vfs), cfg);
+    let handle = server.spawn().await?;
+    let port = handle.local_addr.port();
+
+    let ro_opt = if read_only { ",ro" } else { "" };
+    let mount_hint = if cfg!(target_os = "macos") {
+        format!(
+            "mount_nfs -o vers=3,tcp,port={port},mountport={port},nolocks,noresvport{ro_opt} 127.0.0.1:{export_path} {}",
+            mountpoint.display()
+        )
+    } else {
+        format!(
+            "mount -t nfs -o vers=3,proto=tcp,port={port},mountport={port},nolock{ro_opt} 127.0.0.1:{export_path} {}",
+            mountpoint.display()
+        )
+    };
+
+    println!("PlaneFS NFSv3 Loopback Ready");
+    println!("  Listen:     {}", handle.local_addr);
+    println!("  Export:     127.0.0.1:{export_path}");
+    println!("  Mountpoint: {}", mountpoint.display());
+    println!("  Command:    {mount_hint}");
+
+    let mut mounted_by_us = false;
+    if !no_os_mount {
+        std::fs::create_dir_all(mountpoint)?;
+        let status = if cfg!(target_os = "macos") {
+            Command::new("mount_nfs")
+                .args([
+                    "-o",
+                    &format!("vers=3,tcp,port={port},mountport={port},nolocks,noresvport{ro_opt}"),
+                    &format!("127.0.0.1:{export_path}"),
+                ])
+                .arg(mountpoint)
+                .status()
+        } else {
+            Command::new("mount")
+                .args([
+                    "-t",
+                    "nfs",
+                    "-o",
+                    &format!("vers=3,proto=tcp,port={port},mountport={port},nolock{ro_opt}"),
+                    &format!("127.0.0.1:{export_path}"),
+                ])
+                .arg(mountpoint)
+                .status()
+        };
+
+        match status {
+            Ok(s) if s.success() => {
+                mounted_by_us = true;
+                info!(mountpoint = %mountpoint.display(), "mounted PlaneFS via NFSv3 loopback");
+            }
+            Ok(s) => {
+                warn!(code = ?s.code(), "OS mount exited non-zero; loopback server stays active so you can mount manually");
+            }
+            Err(e) => {
+                warn!(error = %e, "could not execute OS mount command; loopback server stays active");
+            }
+        }
+    }
+
+    // Periodic background debounced flush task
+    let flush_vfs = Arc::clone(&vfs);
+    let flusher = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(2));
+        loop {
+            interval.tick().await;
+            let _ = flush_vfs.flush_debounced().await;
+        }
+    });
+
+    wait_for_shutdown_signal().await;
+    info!("shutdown signal received; flushing PlaneFS VFS cache and unmounting");
+
+    flusher.abort();
+    if let Err(e) = vfs.flush_all().await {
+        warn!(error = %e, "error flushing VFS dirty cache during shutdown");
+    }
+
+    if mounted_by_us {
+        let _ = Command::new("umount").arg(mountpoint).status();
+    }
+
+    handle.shutdown();
+    Ok(())
+}
+
+async fn wait_for_shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+}

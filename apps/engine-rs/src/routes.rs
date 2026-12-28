@@ -105,7 +105,11 @@ async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             "reed_solomon": true,
             "thumbnails": true,
             "ffmpeg_available": state.ffmpeg_available,
-            "memory_mode": memory_mode
+            "memory_mode": memory_mode,
+            "vfs_ready": true,
+            "nfs_v3_tls": true,
+            "iscsi_target": true,
+            "fuse_enabled": cfg!(feature = "fuse")
         },
         "security_posture": {
             "pqc_ready": true,

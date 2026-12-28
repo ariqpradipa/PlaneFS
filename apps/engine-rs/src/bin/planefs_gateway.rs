@@ -1,0 +1,714 @@
+//! `planefs-gateway` multi-protocol enterprise storage gateway daemon.
+//!
+//! Runs configurable combinations of:
+//! - Pure-Rust Single-Port NFSv3 (+ optional RFC 9289 TLS 1.3 / mTLS + optional PORTMAP v2)
+//! - Pure-Rust Tokio iSCSI Target (mandatory NVMe WAL + Log-Structured CoW PFENC1 Slabs + Mutual CHAP)
+//! - Lightweight HTTP `/health` & `/metrics` observability server
+//! - Config sourced from CLI/env, JSON file (`--config`), OR PlaneFS `/_planefs/api/v1/gateways/sync-bundle`!
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::extract::State;
+use axum::response::IntoResponse;
+use axum::routing::get;
+use axum::{Json, Router};
+use clap::Parser;
+use ipnet::IpNet;
+use planefs_engine::crypto::normalize_master_key;
+use planefs_engine::iscsi::{
+    BlockStoreConfig, ChapCredentials, CowPfencBlockStore, IscsiTargetConfig, IscsiTargetServer,
+    MemorySlabBackend, PlaneFsHttpSlabBackend, SlabBackend, TargetLunConfig,
+};
+use planefs_engine::nfs::{
+    build_nfs_tls_server_config, spawn_portmap_server, NfsServer, NfsServerConfig,
+};
+use planefs_engine::vfs::backend::{
+    MemoryVfsBackend, PlaneFsHttpBackend, PlaneFsHttpBackendConfig, VfsBackend,
+};
+use planefs_engine::vfs::{CacheMode, PlaneFsVfs, VfsConfig};
+use serde::Deserialize;
+use serde_json::json;
+use tracing::{info, warn};
+use tracing_subscriber::EnvFilter;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "planefs-gateway",
+    version,
+    about = "PlaneFS Unified Multi-Protocol Storage Gateway (NFSv3+TLS, PORTMAP, iSCSI+PFENC1 WAL)"
+)]
+struct Args {
+    /// Optional JSON config file specifying NFS exports and iSCSI LUNs
+    #[arg(long, env = "PLANEFS_GATEWAY_CONFIG")]
+    config: Option<PathBuf>,
+
+    /// PlaneFS control-plane URL (for HTTP backend & optional /_planefs/api/v1/gateways/sync-bundle)
+    #[arg(long, env = "PLANEFS_URL")]
+    url: Option<String>,
+
+    /// Scoped gateway Bearer token
+    #[arg(long, env = "PLANEFS_TOKEN", default_value = "")]
+    token: String,
+
+    /// Fetch gateway exports/LUNs dynamically from `/_planefs/api/v1/gateways/sync-bundle`
+    #[arg(long, env = "PLANEFS_SYNC_BUNDLE", default_value_t = false)]
+    sync_bundle: bool,
+
+    /// Default gateway bind host when using Docker Compose enable/port env vars
+    #[arg(long, env = "PLANEFS_GATEWAY_HOST", default_value = "0.0.0.0")]
+    gateway_host: String,
+
+    /// Enable NFSv3 server using PLANEFS_GATEWAY_HOST:PLANEFS_NFS_PORT (Docker Compose convenience)
+    #[arg(long, env = "PLANEFS_ENABLE_NFS", default_value_t = false)]
+    enable_nfs: bool,
+
+    /// Default NFS port when using --enable-nfs
+    #[arg(long, env = "PLANEFS_NFS_PORT", default_value_t = 2049)]
+    nfs_port: u16,
+
+    /// Enable optional PORTMAP v2 responder using PLANEFS_GATEWAY_HOST:PLANEFS_PORTMAP_PORT
+    #[arg(long, env = "PLANEFS_ENABLE_PORTMAP", default_value_t = false)]
+    enable_portmap: bool,
+
+    /// Default PORTMAP port when using --enable-portmap
+    #[arg(long, env = "PLANEFS_PORTMAP_PORT", default_value_t = 111)]
+    portmap_port: u16,
+
+    /// Enable iSCSI target using PLANEFS_GATEWAY_HOST:PLANEFS_ISCSI_PORT (Docker Compose convenience)
+    #[arg(long, env = "PLANEFS_ENABLE_ISCSI", default_value_t = false)]
+    enable_iscsi: bool,
+
+    /// Default iSCSI port when using --enable-iscsi
+    #[arg(long, env = "PLANEFS_ISCSI_PORT", default_value_t = 3260)]
+    iscsi_port: u16,
+
+    /// Directory for per-LUN NVMe WAL files when syncing multiple LUNs
+    #[arg(long, env = "PLANEFS_ISCSI_WAL_DIR")]
+    iscsi_wal_dir: Option<PathBuf>,
+
+    /// NFSv3 + MOUNTv3 single-port bind address (e.g. 0.0.0.0:2049)
+    #[arg(long, env = "PLANEFS_NFS_BIND")]
+    nfs_bind: Option<SocketAddr>,
+
+    /// NFSv3 export path (e.g. /media)
+    #[arg(long, env = "PLANEFS_NFS_EXPORT", default_value = "/planefs")]
+    nfs_export: String,
+
+    /// NFSv3 backing PlaneFS bucket
+    #[arg(long, env = "PLANEFS_NFS_BUCKET", default_value = "default")]
+    nfs_bucket: String,
+
+    /// NFSv3 read-only export
+    #[arg(long, env = "PLANEFS_NFS_READ_ONLY", default_value_t = false)]
+    nfs_read_only: bool,
+
+    /// NFSv3 RFC 9289 TLS server certificate PEM path
+    #[arg(long, env = "PLANEFS_NFS_TLS_CERT")]
+    nfs_tls_cert: Option<PathBuf>,
+
+    /// NFSv3 RFC 9289 TLS server private key PEM path
+    #[arg(long, env = "PLANEFS_NFS_TLS_KEY")]
+    nfs_tls_key: Option<PathBuf>,
+
+    /// Optional mTLS client CA PEM path for NFSv3 RFC 9289
+    #[arg(long, env = "PLANEFS_NFS_TLS_CA")]
+    nfs_tls_ca: Option<PathBuf>,
+
+    /// Optional PORTMAP v2 TCP/UDP bind address (e.g. 0.0.0.0:111)
+    #[arg(long, env = "PLANEFS_PORTMAP_BIND")]
+    portmap_bind: Option<SocketAddr>,
+
+    /// iSCSI target bind address (e.g. 0.0.0.0:3260)
+    #[arg(long, env = "PLANEFS_ISCSI_BIND")]
+    iscsi_bind: Option<SocketAddr>,
+
+    /// iSCSI target IQN
+    #[arg(
+        long,
+        env = "PLANEFS_ISCSI_IQN",
+        default_value = "iqn.2026-01.io.planefs:lun0"
+    )]
+    iscsi_iqn: String,
+
+    /// iSCSI LUN identifier
+    #[arg(long, env = "PLANEFS_ISCSI_LUN_ID", default_value = "lun0")]
+    iscsi_lun_id: String,
+
+    /// iSCSI LUN virtual size in MiB
+    #[arg(long, env = "PLANEFS_ISCSI_SIZE_MIB", default_value_t = 1024)]
+    iscsi_size_mib: u64,
+
+    /// Mandatory local NVMe WAL file path for RW iSCSI LUN
+    #[arg(long, env = "PLANEFS_ISCSI_WAL_PATH")]
+    iscsi_wal_path: Option<PathBuf>,
+
+    /// Optional iSCSI CHAP username (initiator auth)
+    #[arg(long, env = "PLANEFS_ISCSI_CHAP_USER")]
+    iscsi_chap_user: Option<String>,
+
+    /// Optional iSCSI CHAP secret (initiator auth)
+    #[arg(long, env = "PLANEFS_ISCSI_CHAP_SECRET")]
+    iscsi_chap_secret: Option<String>,
+
+    /// Optional Mutual CHAP target username
+    #[arg(long, env = "PLANEFS_ISCSI_MUTUAL_USER")]
+    iscsi_mutual_user: Option<String>,
+
+    /// Optional Mutual CHAP target secret
+    #[arg(long, env = "PLANEFS_ISCSI_MUTUAL_SECRET")]
+    iscsi_mutual_secret: Option<String>,
+
+    /// Slab encryption key material (64 hex chars or passphrase; never logs)
+    #[arg(
+        long,
+        env = "PLANEFS_ISCSI_SLAB_KEY",
+        default_value = "planefs-gateway-dev-slab-key"
+    )]
+    iscsi_slab_key: String,
+
+    /// Local cache/staging root directory
+    #[arg(long, env = "PLANEFS_CACHE_DIR")]
+    cache_dir: Option<PathBuf>,
+
+    /// Lightweight admin HTTP bind address for `/health` and `/metrics`
+    #[arg(long, env = "PLANEFS_ADMIN_BIND")]
+    admin_bind: Option<SocketAddr>,
+
+    /// Admin health HTTP port fallback (used with PLANEFS_GATEWAY_HOST in Docker Compose)
+    #[arg(long, env = "PLANEFS_GATEWAY_HEALTH_PORT", default_value_t = 8090)]
+    health_port: u16,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ControlPlaneSyncBundle {
+    #[serde(default)]
+    nfs_exports: Vec<ControlPlaneNfsExport>,
+    #[serde(default)]
+    iscsi_luns: Vec<ControlPlaneIscsiLun>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ControlPlaneNfsExport {
+    export_path: String,
+    bucket: String,
+    #[serde(default)]
+    organization_id: Option<String>,
+    #[serde(default)]
+    read_only: bool,
+    #[serde(default)]
+    portmap_compat: bool,
+    #[serde(default = "default_true")]
+    enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ControlPlaneIscsiLun {
+    id: String,
+    iqn: String,
+    bucket: String,
+    size_bytes: u64,
+    #[serde(default)]
+    read_only: bool,
+    #[serde(default)]
+    allowed_initiator_iqns: Vec<String>,
+    #[serde(default)]
+    allowed_cidrs: Vec<String>,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default)]
+    chap_credentials: Vec<ControlPlaneChapCred>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ControlPlaneChapCred {
+    username: String,
+    initiator_secret: String,
+    #[serde(default)]
+    target_secret: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GatewayBundleConfig {
+    #[serde(default)]
+    nfs: Option<NfsBundleConfig>,
+    #[serde(default)]
+    iscsi_luns: Vec<IscsiLunBundleConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NfsBundleConfig {
+    bind: SocketAddr,
+    export_path: String,
+    bucket: String,
+    #[serde(default)]
+    tenant_id: Option<String>,
+    #[serde(default)]
+    read_only: bool,
+    #[serde(default)]
+    portmap_bind: Option<SocketAddr>,
+}
+
+#[derive(Debug, Deserialize)]
+struct IscsiLunBundleConfig {
+    target_iqn: String,
+    lun_id: String,
+    bucket: String,
+    size_mib: u64,
+    #[serde(default)]
+    read_only: bool,
+    #[serde(default)]
+    wal_path: Option<PathBuf>,
+    #[serde(default)]
+    chap_user: Option<String>,
+    #[serde(default)]
+    chap_secret: Option<String>,
+    #[serde(default)]
+    mutual_user: Option<String>,
+    #[serde(default)]
+    mutual_secret: Option<String>,
+    #[serde(default)]
+    allowed_initiators: Vec<String>,
+    #[serde(default)]
+    allowed_cidrs: Vec<String>,
+}
+
+struct GatewayMetricsState {
+    started_at: Instant,
+    nfs_addr: Option<SocketAddr>,
+    portmap_addr: Option<SocketAddr>,
+    iscsi_addr: Option<SocketAddr>,
+    nfs_tls_enabled: bool,
+    luns: Vec<Arc<CowPfencBlockStore>>,
+}
+
+async fn admin_health(State(st): State<Arc<GatewayMetricsState>>) -> impl IntoResponse {
+    Json(json!({
+        "ok": true,
+        "service": "planefs-gateway",
+        "version": env!("CARGO_PKG_VERSION"),
+        "uptime_secs": st.started_at.elapsed().as_secs(),
+        "nfs_listen": st.nfs_addr.map(|a| a.to_string()),
+        "nfs_tls_enabled": st.nfs_tls_enabled,
+        "portmap_listen": st.portmap_addr.map(|a| a.to_string()),
+        "iscsi_listen": st.iscsi_addr.map(|a| a.to_string()),
+        "iscsi_luns_count": st.luns.len(),
+    }))
+}
+
+async fn admin_metrics(State(st): State<Arc<GatewayMetricsState>>) -> impl IntoResponse {
+    let mut lun_telemetry = Vec::with_capacity(st.luns.len());
+    for lun in &st.luns {
+        lun_telemetry.push(lun.telemetry().await);
+    }
+    Json(json!({
+        "uptime_secs": st.started_at.elapsed().as_secs(),
+        "iscsi_luns": lun_telemetry,
+    }))
+}
+
+async fn fetch_sync_bundle(
+    url: &str,
+    token: &str,
+    default_nfs_bind: Option<SocketAddr>,
+    default_portmap_bind: Option<SocketAddr>,
+    wal_dir: Option<&PathBuf>,
+) -> Result<GatewayBundleConfig, String> {
+    let endpoint = format!(
+        "{}/_planefs/api/v1/gateways/sync-bundle",
+        url.trim_end_matches('/')
+    );
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = client
+        .get(&endpoint)
+        .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
+        .send()
+        .await
+        .map_err(|e| format!("failed to fetch sync-bundle: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "sync-bundle endpoint returned HTTP {}",
+            resp.status().as_u16()
+        ));
+    }
+    let raw = resp
+        .text()
+        .await
+        .map_err(|e| format!("failed to read sync-bundle body: {e}"))?;
+
+    // Prefer Control Plane GatewaySyncBundleDTO (camelCase: nfsExports, iscsiLuns)
+    if let Ok(cp) = serde_json::from_str::<ControlPlaneSyncBundle>(&raw) {
+        if !cp.nfs_exports.is_empty() || !cp.iscsi_luns.is_empty() {
+            let mut out = GatewayBundleConfig::default();
+            if let (Some(bind), Some(exp)) = (
+                default_nfs_bind,
+                cp.nfs_exports.into_iter().find(|e| e.enabled),
+            ) {
+                out.nfs = Some(NfsBundleConfig {
+                    bind,
+                    export_path: exp.export_path,
+                    bucket: exp.bucket,
+                    tenant_id: exp.organization_id,
+                    read_only: exp.read_only,
+                    portmap_bind: if exp.portmap_compat {
+                        default_portmap_bind
+                    } else {
+                        None
+                    },
+                });
+            }
+            for lun in cp.iscsi_luns.into_iter().filter(|l| l.enabled) {
+                let first_chap = lun.chap_credentials.into_iter().next();
+                let wal_path = if lun.read_only {
+                    None
+                } else {
+                    wal_dir.map(|d| d.join(format!("{}.wal", lun.id)))
+                };
+                out.iscsi_luns.push(IscsiLunBundleConfig {
+                    target_iqn: lun.iqn,
+                    lun_id: lun.id,
+                    bucket: lun.bucket,
+                    size_mib: (lun.size_bytes / (1024 * 1024)).max(16),
+                    read_only: lun.read_only,
+                    wal_path,
+                    chap_user: first_chap.as_ref().map(|c| c.username.clone()),
+                    chap_secret: first_chap.as_ref().map(|c| c.initiator_secret.clone()),
+                    mutual_user: first_chap.as_ref().map(|c| c.username.clone()),
+                    mutual_secret: first_chap.and_then(|c| c.target_secret),
+                    allowed_initiators: lun.allowed_initiator_iqns,
+                    allowed_cidrs: lun.allowed_cidrs,
+                });
+            }
+            return Ok(out);
+        }
+    }
+
+    serde_json::from_str::<GatewayBundleConfig>(&raw)
+        .map_err(|e| format!("invalid sync-bundle JSON: {e}"))
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new("planefs_gateway=info,planefs_engine=info")),
+        )
+        .init();
+
+    let args = Args::parse();
+    let effective_url = args
+        .url
+        .clone()
+        .or_else(|| std::env::var("PLANEFS_API_URL").ok().filter(|s| !s.trim().is_empty()));
+    let effective_token = if !args.token.trim().is_empty() {
+        args.token.clone()
+    } else {
+        std::env::var("PLANEFS_GATEWAY_TOKEN").unwrap_or_default()
+    };
+    let effective_cache_dir = args
+        .cache_dir
+        .clone()
+        .or_else(|| std::env::var("PLANEFS_GATEWAY_CACHE_DIR").ok().filter(|s| !s.trim().is_empty()).map(PathBuf::from));
+    let effective_nfs_bind = args.nfs_bind.or_else(|| {
+        if args.enable_nfs {
+            format!("{}:{}", args.gateway_host, args.nfs_port).parse().ok()
+        } else {
+            None
+        }
+    });
+    let effective_portmap_bind = args.portmap_bind.or_else(|| {
+        if args.enable_portmap {
+            format!("{}:{}", args.gateway_host, args.portmap_port).parse().ok()
+        } else {
+            None
+        }
+    });
+    let effective_iscsi_bind = args.iscsi_bind.or_else(|| {
+        if args.enable_iscsi {
+            format!("{}:{}", args.gateway_host, args.iscsi_port).parse().ok()
+        } else {
+            None
+        }
+    });
+    let effective_admin_bind: SocketAddr = args.admin_bind.unwrap_or_else(|| {
+        format!("{}:{}", args.gateway_host, args.health_port)
+            .parse()
+            .unwrap_or_else(|_| "0.0.0.0:8090".parse().expect("valid default admin bind"))
+    });
+    let effective_wal_path = args.iscsi_wal_path.clone().or_else(|| {
+        args.iscsi_wal_dir
+            .as_ref()
+            .map(|d| d.join(format!("{}.wal", args.iscsi_lun_id)))
+    });
+
+    let cache_root = effective_cache_dir
+        .unwrap_or_else(|| std::env::temp_dir().join("planefs-gateway-cache"));
+    std::fs::create_dir_all(&cache_root)?;
+    if let Some(ref wd) = args.iscsi_wal_dir {
+        std::fs::create_dir_all(wd)?;
+    }
+
+    let should_sync = args.sync_bundle || (args.config.is_none() && effective_url.is_some() && !effective_token.is_empty());
+
+    let mut bundle = if let Some(ref cfg_path) = args.config {
+        let raw = std::fs::read_to_string(cfg_path)?;
+        serde_json::from_str::<GatewayBundleConfig>(&raw)?
+    } else if should_sync {
+        let url = effective_url
+            .as_deref()
+            .ok_or("--url / PLANEFS_API_URL is required with --sync-bundle")?;
+        match fetch_sync_bundle(
+            url,
+            &effective_token,
+            effective_nfs_bind,
+            effective_portmap_bind,
+            args.iscsi_wal_dir.as_ref(),
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(e) => {
+                warn!(error = %e, "sync-bundle fetch failed at startup; falling back to CLI/env defaults");
+                GatewayBundleConfig::default()
+            }
+        }
+    } else {
+        GatewayBundleConfig::default()
+    };
+
+    // Merge CLI/env defaults if no synced export/LUN was populated
+    if bundle.nfs.is_none() {
+        if let Some(nfs_bind) = effective_nfs_bind {
+            bundle.nfs = Some(NfsBundleConfig {
+                bind: nfs_bind,
+                export_path: args.nfs_export.clone(),
+                bucket: args.nfs_bucket.clone(),
+                tenant_id: Some("gateway".to_string()),
+                read_only: args.nfs_read_only,
+                portmap_bind: effective_portmap_bind,
+            });
+        }
+    }
+
+    if effective_iscsi_bind.is_some() && bundle.iscsi_luns.is_empty() && effective_wal_path.is_some() {
+        bundle.iscsi_luns.push(IscsiLunBundleConfig {
+            target_iqn: args.iscsi_iqn.clone(),
+            lun_id: args.iscsi_lun_id.clone(),
+            bucket: args.nfs_bucket.clone(),
+            size_mib: args.iscsi_size_mib,
+            read_only: false,
+            wal_path: effective_wal_path.clone(),
+            chap_user: args.iscsi_chap_user.clone(),
+            chap_secret: args.iscsi_chap_secret.clone(),
+            mutual_user: args.iscsi_mutual_user.clone(),
+            mutual_secret: args.iscsi_mutual_secret.clone(),
+            allowed_initiators: Vec::new(),
+            allowed_cidrs: Vec::new(),
+        });
+    }
+
+    let mut active_vfs: Option<Arc<PlaneFsVfs>> = None;
+    let mut nfs_handle = None;
+    let mut portmap_handle = None;
+    let mut nfs_tls_enabled = false;
+
+    // 1. Optional NFSv3 (+ RFC 9289 TLS + PORTMAP v2)
+    if let Some(nfs_cfg) = bundle.nfs {
+        let vfs_backend: Arc<dyn VfsBackend> = if let Some(ref base_url) = effective_url {
+            Arc::new(PlaneFsHttpBackend::new(PlaneFsHttpBackendConfig {
+                base_url: base_url.clone(),
+                bearer_token: effective_token.clone(),
+                bucket: nfs_cfg.bucket.clone(),
+                timeout: Duration::from_secs(60),
+            })?)
+        } else {
+            Arc::new(MemoryVfsBackend::new())
+        };
+
+        let mut vcfg = VfsConfig::with_staging_dir(&nfs_cfg.bucket, cache_root.join("nfs-vfs"));
+        vcfg.read_only = nfs_cfg.read_only;
+        vcfg.cache_mode = CacheMode::Writes;
+        let vfs = Arc::new(PlaneFsVfs::open(vfs_backend, vcfg)?);
+
+        let mut scfg = NfsServerConfig::new(
+            nfs_cfg.bind,
+            &nfs_cfg.export_path,
+            nfs_cfg.tenant_id.as_deref().unwrap_or("default"),
+            &nfs_cfg.bucket,
+        );
+        scfg.read_only = nfs_cfg.read_only;
+
+        if let (Some(ref cert_p), Some(ref key_p)) = (&args.nfs_tls_cert, &args.nfs_tls_key) {
+            let cert_pem = std::fs::read(cert_p)?;
+            let key_pem = std::fs::read(key_p)?;
+            let ca_pem = match &args.nfs_tls_ca {
+                Some(p) => Some(std::fs::read(p)?),
+                None => None,
+            };
+            scfg.tls_config = Some(build_nfs_tls_server_config(
+                &cert_pem,
+                &key_pem,
+                ca_pem.as_deref(),
+            )?);
+            nfs_tls_enabled = true;
+        }
+
+        let handle = NfsServer::new(Arc::clone(&vfs), scfg).spawn().await?;
+        let nfs_port = handle.local_addr.port();
+
+        if let Some(pmap_addr) = nfs_cfg.portmap_bind {
+            let pm = spawn_portmap_server(pmap_addr, Some(pmap_addr), nfs_port).await?;
+            info!(tcp = %pm.tcp_addr, nfs_port, "PORTMAP v2 responder active");
+            portmap_handle = Some(pm);
+        }
+
+        active_vfs = Some(vfs);
+        nfs_handle = Some(handle);
+    }
+
+    // 2. Optional iSCSI Target (Mandatory NVMe WAL + CoW PFENC1 Slabs)
+    let mut iscsi_stores: Vec<Arc<CowPfencBlockStore>> = Vec::new();
+    let mut iscsi_handle = None;
+    if let Some(iscsi_bind) = effective_iscsi_bind {
+        let slab_dek = normalize_master_key(&args.iscsi_slab_key);
+        let mut target_luns = Vec::new();
+
+        for lun in bundle.iscsi_luns {
+            let slab_backend: Arc<dyn SlabBackend> = if let Some(ref base_url) = effective_url {
+                let http = Arc::new(PlaneFsHttpBackend::new(PlaneFsHttpBackendConfig {
+                    base_url: base_url.clone(),
+                    bearer_token: effective_token.clone(),
+                    bucket: lun.bucket.clone(),
+                    timeout: Duration::from_secs(60),
+                })?);
+                Arc::new(PlaneFsHttpSlabBackend::new(http))
+            } else {
+                Arc::new(MemorySlabBackend::new())
+            };
+
+            let mut bcfg = BlockStoreConfig::new(
+                &lun.lun_id,
+                lun.size_mib * 1024 * 1024,
+                lun.wal_path.clone(),
+                slab_dek,
+            );
+            bcfg.read_only = lun.read_only;
+            bcfg.bucket_id = lun.bucket.clone();
+
+            let store = Arc::new(CowPfencBlockStore::open(bcfg, slab_backend)?);
+            iscsi_stores.push(Arc::clone(&store));
+
+            let chap = match (lun.chap_user, lun.chap_secret) {
+                (Some(u), Some(s)) => Some(ChapCredentials {
+                    initiator_username: u,
+                    initiator_secret: s,
+                    mutual_username: lun.mutual_user,
+                    mutual_secret: lun.mutual_secret,
+                }),
+                _ => None,
+            };
+            let allowed_cidrs: Vec<IpNet> = lun
+                .allowed_cidrs
+                .iter()
+                .filter_map(|c| c.parse::<IpNet>().ok())
+                .collect();
+
+            target_luns.push(TargetLunConfig {
+                target_iqn: lun.target_iqn,
+                store,
+                chap,
+                allowed_initiators: lun.allowed_initiators,
+                allowed_cidrs,
+            });
+        }
+
+        let handle = IscsiTargetServer::new(IscsiTargetConfig {
+            bind_addr: iscsi_bind,
+            advertise_addr: None,
+            targets: target_luns,
+        })
+        .spawn()
+        .await?;
+        iscsi_handle = Some(handle);
+    }
+
+    // 3. Lightweight Admin HTTP `/health` & `/metrics`
+    let metrics_state = Arc::new(GatewayMetricsState {
+        started_at: Instant::now(),
+        nfs_addr: nfs_handle.as_ref().map(|h| h.local_addr),
+        portmap_addr: portmap_handle.as_ref().map(|h| h.tcp_addr),
+        iscsi_addr: iscsi_handle.as_ref().map(|h| h.local_addr),
+        nfs_tls_enabled,
+        luns: iscsi_stores.clone(),
+    });
+
+    let admin_app = Router::new()
+        .route("/health", get(admin_health))
+        .route("/metrics", get(admin_metrics))
+        .with_state(metrics_state);
+
+    let admin_listener = tokio::net::TcpListener::bind(effective_admin_bind).await?;
+    info!(addr = %admin_listener.local_addr()?, "planefs-gateway admin HTTP listening");
+
+    axum::serve(admin_listener, admin_app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+
+    // Clean shutdown: flush VFS dirty cache and quiesce all iSCSI LUNs to RPO=0!
+    info!("draining planefs-gateway: flushing VFS & quiescing iSCSI LUNs (RPO=0)");
+    if let Some(vfs) = active_vfs {
+        if let Err(e) = vfs.flush_all().await {
+            warn!(error = %e, "VFS flush_all failed during shutdown");
+        }
+    }
+    for lun in &iscsi_stores {
+        if let Err(e) = lun.flush_and_quiesce().await {
+            warn!(lun = %lun.lun_id(), error = %e, "iSCSI flush_and_quiesce failed");
+        }
+    }
+    if let Some(h) = nfs_handle {
+        h.shutdown();
+    }
+    if let Some(h) = portmap_handle {
+        h.shutdown();
+    }
+    if let Some(h) = iscsi_handle {
+        h.shutdown();
+    }
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+}

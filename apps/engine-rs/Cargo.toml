@@ -3,23 +3,58 @@ name = "planefs-engine"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-only"
-description = "High-throughput Rust streaming Telegram chunk processor, PFENC1 crypto, Reed-Solomon erasure coding, and media thumbnail engine for PlaneFS"
+description = "High-throughput Rust multi-protocol storage engine (VFS, FUSE, NFSv3+TLS, iSCSI+PFENC1 WAL/Slabs, Telegram streaming, Reed-Solomon erasure) for PlaneFS"
+
+[features]
+default = []
+fuse = ["dep:fuser"]
+
+[[bin]]
+name = "planefs-engine"
+path = "src/main.rs"
+
+[[bin]]
+name = "planefs-mount"
+path = "src/bin/planefs_mount.rs"
+
+[[bin]]
+name = "planefs-gateway"
+path = "src/bin/planefs_gateway.rs"
 
 [dependencies]
 aes-gcm = "0.10"
+async-trait = "0.1"
 axum = "0.8"
 base64 = "0.22"
 bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
+crc32c = "0.6"
+fuser = { version = "0.15", default-features = false, optional = true }
 futures-core = "0.3"
 hex = "0.4"
+hmac = "0.12"
+ipnet = "2"
 jsonwebtoken = "9"
+libc = "0.2"
+md-5 = "0.10"
+pem = "3"
 rand = "0.8"
 reed-solomon-erasure = "6"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "multipart", "json", "stream"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+subtle = "2"
+thiserror = "2"
 tokio = { version = "1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12", "ring"] }
 tower-http = { version = "0.6", features = ["cors", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
+tempfile = "3"

@@ -1,5 +1,9 @@
 pub mod auth;
 pub mod crypto;
 pub mod erasure;
+pub mod fuse_adapter;
+pub mod iscsi;
+pub mod nfs;
 pub mod routes;
 pub mod telegram;
+pub mod vfs;
