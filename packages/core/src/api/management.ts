@@ -20,9 +20,22 @@ import { Hono } from "hono";
 import type { TelefsAuth } from "../auth/create-auth.js";
 import { createS3AccessKeyRecord, resolveS3Credential } from "../auth/s3-keys.js";
 import { randomHex } from "../crypto/hash.js";
-import { decryptSecretString, encryptSecretString, generateRandomKeyBytes, normalizeMasterKey, wrapKeyBytes } from "../crypto/tfenc.js";
+import { getPqcPublicKeyFingerprints, PQC_SUITE_INFO } from "../crypto/pqc.js";
+import {
+  decryptSecretString,
+  encryptSecretString,
+  generateRandomKeyBytes,
+  normalizeMasterKey,
+  unwrapKeyBytes,
+  wrapKeyBytes,
+} from "../crypto/tfenc.js";
 import * as schema from "../db/schema.sqlite.js";
 import { generatePresignedUrl } from "../s3/sigv4.js";
+import {
+  appendSignedAuditLog,
+  validateOutboundUrlForSsrf,
+  verifyAuditLogChain,
+} from "../security/hardening.js";
 import { S3DomainError, type TelefsStorageEngine } from "../storage/engine.js";
 import { RustEngineTransport } from "../telegram/engine-client.js";
 import type { DecryptedBot, StorageChannelInfo } from "../telegram/types.js";
@@ -103,6 +116,8 @@ export function createManagementApi(deps: ManagementApiDeps) {
     }
   }
 
+  const masterKeyPromise = normalizeMasterKey(deps.masterEncryptionKey);
+
   async function logAudit(
     actor: AuthPrincipal | null,
     action: string,
@@ -111,16 +126,17 @@ export function createManagementApi(deps: ManagementApiDeps) {
     details?: Record<string, unknown>,
   ) {
     try {
-      await db.insert(schema.auditLogs).values({
-        id: `aud_${randomHex(8)}`,
+      const masterKey = await masterKeyPromise;
+      await appendSignedAuditLog({
+        db,
+        masterKey,
         actorUserId: actor?.userId ?? null,
         actorEmail: actor?.email ?? "system",
         organizationId: actor?.activeOrganizationId ?? null,
         action,
         target,
         status,
-        detailsJson: details ? JSON.stringify(details) : null,
-        createdAt: Date.now(),
+        details,
       });
     } catch {
       // non-fatal
@@ -186,6 +202,8 @@ export function createManagementApi(deps: ManagementApiDeps) {
       .select()
       .from(schema.processorNodes)
       .where(eq(schema.processorNodes.enabled, true));
+    const masterKey = await masterKeyPromise;
+    const pqcFp = await getPqcPublicKeyFingerprints(masterKey);
 
     const status: SystemStatusDTO = {
       initialized: Boolean(settings.setupCompleted && hasUsers),
@@ -201,6 +219,20 @@ export function createManagementApi(deps: ManagementApiDeps) {
       version: "0.1.0",
       s3Endpoint: settings.s3PublicEndpoint || deps.baseURL,
       region: deps.s3Region,
+      securityPosture: {
+        pqcReady: PQC_SUITE_INFO.pqcReady,
+        kemAlgorithm: PQC_SUITE_INFO.kemAlgorithm,
+        signatureAlgorithm: PQC_SUITE_INFO.signatureAlgorithm,
+        bulkCipher: PQC_SUITE_INFO.bulkCipher,
+        kdfAlgorithm: PQC_SUITE_INFO.kdfAlgorithm,
+        transportPqc: PQC_SUITE_INFO.transportPqc,
+        defaultObjectEncryption: Boolean(settings.defaultEncryptionEnabled),
+        auditChainEnabled: true,
+        ssrfProtectionEnabled: true,
+        csrfProtectionEnabled: true,
+        kemPublicKeyFingerprint: pqcFp.kemPublicKeySha256.slice(0, 24),
+        dsaPublicKeyFingerprint: pqcFp.dsaPublicKeySha256.slice(0, 24),
+      },
     };
     return c.json(status);
   });
@@ -1421,14 +1453,19 @@ export function createManagementApi(deps: ManagementApiDeps) {
     const parsed = addProcessorNodeSchema.safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) return c.json({ error: parsed.error.issues[0]?.message ?? "Invalid processor node" }, 400);
     const d = parsed.data;
-    const masterKey = await normalizeMasterKey(deps.masterEncryptionKey);
+    const ssrfCheck = validateOutboundUrlForSsrf(d.baseUrl);
+    if (!ssrfCheck.ok) {
+      await logAudit(principal, "security:ssrf_blocked", d.baseUrl, "warn", { reason: ssrfCheck.reason });
+      return c.json({ error: `SSRF guard rejected processor URL: ${ssrfCheck.reason}` }, 400);
+    }
+    const masterKey = await masterKeyPromise;
     const id = `node_${randomHex(8)}`;
     const now = Date.now();
     await db.insert(schema.processorNodes).values({
       id,
       name: d.name,
       kind: d.kind,
-      baseUrl: d.baseUrl.replace(/\/$/, ""),
+      baseUrl: ssrfCheck.normalizedUrl,
       encCfAccessId: d.cfAccessClientId ? await encryptSecretString(masterKey, d.cfAccessClientId, 1) : null,
       encCfAccessSecret: d.cfAccessClientSecret ? await encryptSecretString(masterKey, d.cfAccessClientSecret, 1) : null,
       enabled: true,
@@ -1444,13 +1481,18 @@ export function createManagementApi(deps: ManagementApiDeps) {
   });
 
   api.post("/admin/processor-nodes/:id/probe", async (c) => {
-    const principal = await requireAuth(c.req.raw);
+    const principal = await requireAuth(c.req.raw, true);
     if (!principal || principal.role !== "admin") return c.json({ error: "Forbidden" }, 403);
     const [node] = await db.select().from(schema.processorNodes).where(eq(schema.processorNodes.id, c.req.param("id"))).limit(1);
     if (!node) return c.json({ error: "Processor node not found" }, 404);
-    const masterKey = await normalizeMasterKey(deps.masterEncryptionKey);
+    const ssrfCheck = validateOutboundUrlForSsrf(node.baseUrl);
+    if (!ssrfCheck.ok) {
+      await logAudit(principal, "security:ssrf_blocked", node.baseUrl, "warn", { reason: ssrfCheck.reason });
+      return c.json({ error: `SSRF guard rejected processor URL: ${ssrfCheck.reason}` }, 400);
+    }
+    const masterKey = await masterKeyPromise;
     const client = new RustEngineTransport({
-      baseUrl: node.baseUrl,
+      baseUrl: ssrfCheck.normalizedUrl,
       cfAccessClientId: node.encCfAccessId ? await decryptSecretString(masterKey, node.encCfAccessId) : null,
       cfAccessClientSecret: node.encCfAccessSecret ? await decryptSecretString(masterKey, node.encCfAccessSecret) : null,
     });
@@ -1463,13 +1505,18 @@ export function createManagementApi(deps: ManagementApiDeps) {
         lastCheckedAt: Date.now(),
       })
       .where(eq(schema.processorNodes.id, node.id));
+    await logAudit(principal, "infra:probe_processor_node", node.name, health.ok ? "ok" : "warn", {
+      latencyMs: health.latencyMs,
+    });
     return c.json(health);
   });
 
   api.delete("/admin/processor-nodes/:id", async (c) => {
     const principal = await requireAuth(c.req.raw, true);
     if (!principal || principal.role !== "admin") return c.json({ error: "Forbidden" }, 403);
-    await db.delete(schema.processorNodes).where(eq(schema.processorNodes.id, c.req.param("id")));
+    const nodeId = c.req.param("id");
+    await db.delete(schema.processorNodes).where(eq(schema.processorNodes.id, nodeId));
+    await logAudit(principal, "infra:delete_processor_node", nodeId, "ok");
     return c.json({ ok: true });
   });
 
@@ -1499,6 +1546,15 @@ export function createManagementApi(deps: ManagementApiDeps) {
     return c.json({ logs: rows });
   });
 
+  api.get("/admin/audit-logs/verify", async (c) => {
+    const principal = await requireAuth(c.req.raw, true);
+    if (!principal || principal.role !== "admin") return c.json({ error: "Forbidden" }, 403);
+    const limit = Math.min(500, Math.max(1, Number(c.req.query("limit") ?? "200")));
+    const masterKey = await masterKeyPromise;
+    const verification = await verifyAuditLogChain({ db, masterKey, limit });
+    return c.json(verification);
+  });
+
   api.get("/admin/export-meta", async (c) => {
     const principal = await requireAuth(c.req.raw, true);
     if (!principal || principal.role !== "admin") return c.json({ error: "Forbidden" }, 403);
@@ -1521,27 +1577,79 @@ export function createManagementApi(deps: ManagementApiDeps) {
     if (!principal || principal.role !== "admin") return c.json({ error: "Forbidden" }, 403);
     const settings = await deps.engine.getSystemSettings();
     const nextVer = Number(settings.kekVersion ?? 1) + 1;
-    const masterKey = await normalizeMasterKey(deps.masterEncryptionKey);
+    const masterKey = await masterKeyPromise;
 
-    // Re-wrap all user & org TKEKs under bumped kekVersion (zero re-upload to Telegram!)
-    const users = await db.select().from(schema.user);
+    // Crypto-agile re-wrapping: transparently upgrades every tfk1 or older tfk2 secret envelope
+    // into a fresh NIST FIPS 203 ML-KEM-768 + AES-256-GCM hybrid `tfk2` envelope at nextVer
+    // with ZERO Telegram chunk re-uploads and ZERO downtime!
     let rotated = 0;
+
+    const users = await db.select().from(schema.user);
     for (const u of users) {
-      const tkek = generateRandomKeyBytes();
-      if (!u.wrappedTkek) {
+      const tkek = u.wrappedTkek ? await unwrapKeyBytes(masterKey, u.wrappedTkek) : generateRandomKeyBytes();
+      await db
+        .update(schema.user)
+        .set({ wrappedTkek: await wrapKeyBytes(masterKey, tkek, nextVer) })
+        .where(eq(schema.user.id, u.id));
+      rotated++;
+    }
+
+    const orgs = await db.select().from(schema.organization);
+    for (const org of orgs) {
+      const tkek = org.wrappedTkek ? await unwrapKeyBytes(masterKey, org.wrappedTkek) : generateRandomKeyBytes();
+      await db
+        .update(schema.organization)
+        .set({ wrappedTkek: await wrapKeyBytes(masterKey, tkek, nextVer) })
+        .where(eq(schema.organization.id, org.id));
+      rotated++;
+    }
+
+    const bots = await db.select().from(schema.telegramBots);
+    for (const bot of bots) {
+      const token = await decryptSecretString(masterKey, bot.encToken);
+      await db
+        .update(schema.telegramBots)
+        .set({ encToken: await encryptSecretString(masterKey, token, nextVer) })
+        .where(eq(schema.telegramBots.id, bot.id));
+      rotated++;
+    }
+
+    const s3Keys = await db.select().from(schema.s3AccessKeys);
+    for (const keyRow of s3Keys) {
+      const secret = await decryptSecretString(masterKey, keyRow.encSecretKey);
+      await db
+        .update(schema.s3AccessKeys)
+        .set({ encSecretKey: await encryptSecretString(masterKey, secret, nextVer) })
+        .where(eq(schema.s3AccessKeys.accessKeyId, keyRow.accessKeyId));
+      rotated++;
+    }
+
+    const procNodes = await db.select().from(schema.processorNodes);
+    for (const node of procNodes) {
+      if (node.encCfAccessId || node.encCfAccessSecret) {
+        const nextId = node.encCfAccessId
+          ? await encryptSecretString(masterKey, await decryptSecretString(masterKey, node.encCfAccessId), nextVer)
+          : null;
+        const nextSec = node.encCfAccessSecret
+          ? await encryptSecretString(masterKey, await decryptSecretString(masterKey, node.encCfAccessSecret), nextVer)
+          : null;
         await db
-          .update(schema.user)
-          .set({ wrappedTkek: await wrapKeyBytes(masterKey, tkek, nextVer) })
-          .where(eq(schema.user.id, u.id));
+          .update(schema.processorNodes)
+          .set({ encCfAccessId: nextId, encCfAccessSecret: nextSec })
+          .where(eq(schema.processorNodes.id, node.id));
         rotated++;
       }
     }
+
     await db
       .update(schema.systemSettings)
       .set({ kekVersion: nextVer, updatedAt: Date.now() })
       .where(eq(schema.systemSettings.id, 1));
-    await logAudit(principal, "security:rotate_kek", `v${nextVer}`, "ok", { rotated });
-    return c.json({ ok: true, kekVersion: nextVer, rotated });
+    await logAudit(principal, "security:rotate_kek_pqc", `v${nextVer}`, "ok", {
+      rotated,
+      envelopeScheme: "tfk2:mlkem768-aes256gcm",
+    });
+    return c.json({ ok: true, kekVersion: nextVer, rotated, envelopeScheme: "tfk2:mlkem768-aes256gcm" });
   });
 
   // ==========================================================================

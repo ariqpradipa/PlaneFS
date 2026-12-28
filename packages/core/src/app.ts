@@ -6,8 +6,10 @@ import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { createManagementApi } from "./api/management.js";
 import { type BetterAuthSecondaryStorage, createTelefsAuth } from "./auth/create-auth.js";
+import { normalizeMasterKey } from "./crypto/tfenc.js";
 import * as sqliteSchema from "./db/schema.sqlite.js";
 import { createS3Handler } from "./s3/router.js";
+import { appendSignedAuditLog, applyHttpSecurityHeaders, isTrustedCsrfOrigin } from "./security/hardening.js";
 import { type EdgeCacheAdapter, type MicroR2Adapter, TelefsStorageEngine } from "./storage/engine.js";
 import type { BotPoolCoordinator, TelegramTransport } from "./telegram/types.js";
 
@@ -63,6 +65,35 @@ function hasS3Auth(req: Request): boolean {
 }
 
 export function createTelefsApp(opts: TelefsAppOptions) {
+  const masterKeyPromise = normalizeMasterKey(opts.masterEncryptionKey);
+
+  const writeSignedAudit = async (ev: {
+    action: string;
+    target: string;
+    actorUserId?: string | null;
+    actorEmail?: string | null;
+    organizationId?: string | null;
+    status?: "ok" | "warn" | "error";
+    details?: Record<string, unknown>;
+  }) => {
+    try {
+      const mk = await masterKeyPromise;
+      await appendSignedAuditLog({
+        db: opts.db,
+        masterKey: mk,
+        actorUserId: ev.actorUserId ?? null,
+        actorEmail: ev.actorEmail ?? "system",
+        organizationId: ev.organizationId ?? null,
+        action: ev.action,
+        target: ev.target,
+        status: ev.status ?? "ok",
+        details: ev.details,
+      });
+    } catch {
+      // non-fatal
+    }
+  };
+
   const auth = createTelefsAuth({
     db: opts.db,
     dialect: opts.dialect,
@@ -78,22 +109,7 @@ export function createTelefsApp(opts: TelefsAppOptions) {
     githubOAuth: opts.githubOAuth,
     googleOAuth: opts.googleOAuth,
     cfAccessOidc: opts.cfAccessOidc,
-    onAuditEvent: async (ev) => {
-      try {
-        await opts.db.insert(sqliteSchema.auditLogs).values({
-          id: `aud_${crypto.randomUUID().slice(0, 12)}`,
-          actorUserId: ev.actorUserId ?? null,
-          actorEmail: ev.actorEmail ?? "system",
-          action: ev.action,
-          target: ev.target,
-          status: ev.status ?? "ok",
-          detailsJson: ev.details ? JSON.stringify(ev.details) : null,
-          createdAt: Date.now(),
-        });
-      } catch {
-        // non-fatal
-      }
-    },
+    onAuditEvent: writeSignedAudit,
   });
 
   const engine = new TelefsStorageEngine({
@@ -111,6 +127,17 @@ export function createTelefsApp(opts: TelefsAppOptions) {
     masterEncryptionKey: opts.masterEncryptionKey,
     region: opts.s3Region ?? "us-east-1",
     baseDomains: s3BaseDomains,
+    onAudit: (ev) => {
+      const p = writeSignedAudit({
+        action: ev.action,
+        target: ev.target,
+        actorUserId: ev.actorUserId,
+        actorEmail: ev.actorUserId ? `s3:${ev.actorUserId}` : "s3:anonymous",
+        status: ev.status ?? "ok",
+      });
+      if (opts.waitUntil) opts.waitUntil(p);
+      else void p;
+    },
   });
 
   const mgmtApi = createManagementApi({
@@ -125,6 +152,22 @@ export function createTelefsApp(opts: TelefsAppOptions) {
   });
 
   const app = new Hono();
+
+  // Global Defense-in-Depth HTTP Security Headers (HSTS, CSP, nosniff, X-Frame-Options, Referrer-Policy, no-store on API)
+  app.use("*", async (c, next) => {
+    await next();
+    if (c.res) {
+      applyHttpSecurityHeaders(c.res, c.req.raw);
+    }
+  });
+
+  // Strict CSRF Origin verification on all state-changing Management API requests authenticated via session cookie
+  app.use("/_telefs/api/v1/*", async (c, next) => {
+    if (!isTrustedCsrfOrigin(c.req.raw, opts.baseURL)) {
+      return c.json({ error: "CSRF origin validation failed" }, 403);
+    }
+    await next();
+  });
 
   // CORS for Management API & Better Auth (supports separate Vite dev origin during local dev)
   app.use(

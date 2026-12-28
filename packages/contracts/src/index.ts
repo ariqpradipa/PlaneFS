@@ -122,6 +122,20 @@ export interface SystemStatusDTO {
   version: string;
   s3Endpoint: string;
   region: string;
+  securityPosture?: {
+    pqcReady: boolean;
+    kemAlgorithm: string;
+    signatureAlgorithm: string;
+    bulkCipher: string;
+    kdfAlgorithm: string;
+    transportPqc: string;
+    defaultObjectEncryption: boolean;
+    auditChainEnabled: boolean;
+    ssrfProtectionEnabled: boolean;
+    csrfProtectionEnabled: boolean;
+    kemPublicKeyFingerprint?: string;
+    dsaPublicKeyFingerprint?: string;
+  };
 }
 
 export interface ChunkMapEntryDTO {

@@ -1,8 +1,10 @@
 // TFENC1: 3-Tier Seekable AEAD Streaming Envelope Encryption (Master KEK -> Tenant TKEK -> Object DEK)
-// Uses native hardware-accelerated WebCrypto AES-256-GCM (< 1ms CPU per chunk on Cloudflare Free!)
+// Uses native hardware-accelerated WebCrypto AES-256-GCM (128-bit Post-Quantum symmetric security!)
+// with NIST FIPS 203 ML-KEM-768 + AES-256-GCM Hybrid Key Wrapping (`tfk2`) by default (backward-compatible with `tfk1`).
 // Fixed 64 KiB plaintext frames (+16 B GCM tag) enable exact O(1)-memory HTTP 206 byte-range decryption.
 
 import { base64ToBytes, bytesToBase64, hexToBytes, hmacSha256Hex, randomBytes, sha256Bytes } from "./hash.js";
+import { unwrapKeyHybridPqc, wrapKeyHybridPqc } from "./pqc.js";
 
 export const TFENC1_FRAME_SIZE = 65_536; // 64 KiB plaintext frame
 export const TFENC1_GCM_TAG_BYTES = 16;
@@ -29,7 +31,10 @@ async function importAesGcmKey(rawKey: Uint8Array, usages: KeyUsage[]): Promise<
   return await crypto.subtle.importKey("raw", rawKey.slice().buffer as ArrayBuffer, { name: "AES-GCM" }, false, usages);
 }
 
-export async function wrapKeyBytes(
+/**
+ * Legacy classical AES-256-GCM key wrap (`tfk1`). Retained for migration testing & backward compatibility.
+ */
+export async function wrapKeyBytesClassical(
   kekBytes: Uint8Array,
   plaintextKey: Uint8Array,
   kekVersion = 1,
@@ -44,7 +49,26 @@ export async function wrapKeyBytes(
   return `tfk1:${kekVersion}:${bytesToBase64(iv)}:${bytesToBase64(new Uint8Array(ct))}`;
 }
 
+/**
+ * Default PQC-Ready Key Wrapper: wraps every Tenant TKEK, Object DEK, Bot Token, and S3 Secret
+ * with Hybrid NIST FIPS 203 ML-KEM-768 + AES-256-GCM (`tfk2`) by default!
+ */
+export async function wrapKeyBytes(
+  kekBytes: Uint8Array,
+  plaintextKey: Uint8Array,
+  kekVersion = 1,
+): Promise<string> {
+  return await wrapKeyHybridPqc(kekBytes, plaintextKey, kekVersion);
+}
+
+/**
+ * Crypto-Agile Key Unwrapper: transparently unwraps BOTH `tfk2:` (Hybrid ML-KEM-768 + AES-256-GCM)
+ * and legacy `tfk1:` (classical AES-256-GCM) wrapped envelopes with zero downtime!
+ */
 export async function unwrapKeyBytes(kekBytes: Uint8Array, wrapped: string): Promise<Uint8Array> {
+  if (wrapped.startsWith("tfk2:")) {
+    return await unwrapKeyHybridPqc(kekBytes, wrapped);
+  }
   const parts = wrapped.split(":");
   if (parts.length !== 4 || parts[0] !== "tfk1") {
     throw new Error("Invalid wrapped key format");
@@ -59,6 +83,13 @@ export async function unwrapKeyBytes(kekBytes: Uint8Array, wrapped: string): Pro
     ct.slice().buffer as ArrayBuffer,
   );
   return new Uint8Array(pt);
+}
+
+export function getWrappedKeyScheme(wrapped: string | null | undefined): "pqc-hybrid-tfk2" | "classical-tfk1" | "none" {
+  if (!wrapped) return "none";
+  if (wrapped.startsWith("tfk2:")) return "pqc-hybrid-tfk2";
+  if (wrapped.startsWith("tfk1:")) return "classical-tfk1";
+  return "none";
 }
 
 export async function encryptSecretString(masterKey: Uint8Array, plaintext: string, kekVersion = 1): Promise<string> {
@@ -104,7 +135,7 @@ export async function encryptChunkTfenc1(
   // Write 32-byte TFENC1 header
   out.set(TFENC1_HEADER_MAGIC, 0);
   out[4] = 1; // version 1
-  out[5] = 0; // flags (0 = AES-256-GCM)
+  out[5] = 1; // flags (bit 0 = PQC-ready 256-bit AES-GCM + hybrid ML-KEM-768 DEK wrapping)
   new DataView(out.buffer).setUint32(6, frameSize >>> 0, false);
   out.set(noncePrefix, 16);
 

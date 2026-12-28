@@ -51,6 +51,8 @@ async fn health_endpoint_reports_capabilities() {
     assert_eq!(body["capabilities"]["reed_solomon"], true);
     assert_eq!(body["capabilities"]["thumbnails"], true);
     assert_eq!(body["capabilities"]["memory_mode"], true);
+    assert_eq!(body["security_posture"]["pqc_ready"], true);
+    assert_eq!(body["security_posture"]["aes_256_gcm_pq_128bit"], true);
     assert!(body["uptime_secs"].is_u64());
 }
 

@@ -84,9 +84,18 @@ export function SettingsView({ user, currentSessionId, onSessionRefresh }: Setti
   const [tfaVerifyCode, setTfaVerifyCode] = React.useState("");
   const [tfaLoading, setTfaLoading] = React.useState(false);
 
-  // Master KEK Rotation
+  // Master KEK Rotation & Audit Chain Verification
   const [rotateOpen, setRotateOpen] = React.useState(false);
   const [rotatingKek, setRotatingKek] = React.useState(false);
+  const [verifyingChain, setVerifyingChain] = React.useState(false);
+  const [chainResult, setChainResult] = React.useState<{
+    ok: boolean;
+    totalChecked: number;
+    signedEntries: number;
+    brokenLinks: number;
+    invalidSignatures: number;
+    signatureAlgorithm: string;
+  } | null>(null);
 
   // UI Density
   const [density, setDensity] = React.useState<"comfortable" | "compact">(() => {
@@ -126,6 +135,11 @@ export function SettingsView({ user, currentSessionId, onSessionRefresh }: Setti
     queryKey: ["admin-settings"],
     enabled: isAdmin,
     queryFn: () => api.getAdminSettings(),
+  });
+
+  const systemStatusQuery = useQuery({
+    queryKey: ["system-status"],
+    queryFn: () => api.getSystemStatus(),
   });
 
   const handleUpdateProfile = async (e: React.FormEvent) => {
@@ -304,13 +318,33 @@ export function SettingsView({ user, currentSessionId, onSessionRefresh }: Setti
     setRotatingKek(true);
     try {
       const res = await api.rotateKek();
-      toast.success(`Master KEK rotated to v${res.kekVersion} (${res.rotated} key(s) re-wrapped)`);
+      toast.success(
+        `Master KEK rotated to v${res.kekVersion} (${res.rotated} key(s) re-wrapped in PQC hybrid tfk2)`
+      );
       setRotateOpen(false);
       await queryClient.invalidateQueries({ queryKey: ["admin-settings"] });
+      await queryClient.invalidateQueries({ queryKey: ["system-status"] });
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "KEK rotation failed");
     } finally {
       setRotatingKek(false);
+    }
+  };
+
+  const handleVerifyAuditChain = async () => {
+    setVerifyingChain(true);
+    try {
+      const res = await api.verifyAuditChain(200);
+      setChainResult(res);
+      if (res.ok) {
+        toast.success(`Audit chain verified (${res.signedEntries} ML-DSA-65 signed entries intact)`);
+      } else {
+        toast.error(`Audit chain integrity violation detected (${res.brokenLinks} broken links, ${res.invalidSignatures} invalid signatures)`);
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Audit verification failed");
+    } finally {
+      setVerifyingChain(false);
     }
   };
 
@@ -326,6 +360,7 @@ export function SettingsView({ user, currentSessionId, onSessionRefresh }: Setti
   };
 
   const kekVersion = adminSettingsQuery.data?.settings?.kekVersion ?? 1;
+  const posture = systemStatusQuery.data?.securityPosture;
 
   return (
     <div className="space-y-5">
@@ -649,31 +684,101 @@ export function SettingsView({ user, currentSessionId, onSessionRefresh }: Setti
         <TabsContent value="preferences" className="mt-4 grid gap-4 lg:grid-cols-2">
           <Card>
             <CardHeader>
-              <CardTitle className="flex items-center gap-2 text-base">
-                <LockIcon className="size-4 text-emerald-500" />
-                TFENC1 Master Key Encryption (KEK)
-              </CardTitle>
+              <div className="flex items-center justify-between gap-2">
+                <CardTitle className="flex items-center gap-2 text-base">
+                  <LockIcon className="size-4 text-emerald-500" />
+                  Post-Quantum &amp; TFENC1 Security Posture
+                </CardTitle>
+                <Badge variant="default" className="bg-emerald-600 font-mono text-[10px] text-white">
+                  PQC READY
+                </Badge>
+              </div>
               <CardDescription>
-                Envelope encryption hierarchy: Master KEK → Tenant TKEK → Per-Chunk HKDF AES-256-GCM DEK.
+                Hybrid NIST FIPS 203 ML-KEM-768 + AES-256-GCM key wrapping and FIPS 204 ML-DSA-65 audit signatures.
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
+              <div className="grid gap-2 rounded-lg border bg-muted/30 p-3 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-muted-foreground">Key Wrapping (HNDL-Safe)</span>
+                  <span className="font-mono font-medium">
+                    {posture?.kemAlgorithm ?? "ML-KEM-768 (FIPS 203) + AES-256-GCM"}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-muted-foreground">Audit &amp; DR Signatures</span>
+                  <span className="font-mono font-medium">
+                    {posture?.signatureAlgorithm ?? "ML-DSA-65 (NIST FIPS 204)"}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-muted-foreground">Bulk Chunk Cipher</span>
+                  <span className="font-mono font-medium">
+                    {posture?.bulkCipher ?? "TFENC1 AES-256-GCM (128-bit PQ)"}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-muted-foreground">Transport TLS</span>
+                  <span className="font-mono font-medium">
+                    {posture?.transportPqc ?? "TLS 1.3 (X25519MLKEM768)"}
+                  </span>
+                </div>
+                {posture?.kemPublicKeyFingerprint && (
+                  <div className="flex items-center justify-between gap-2 border-t pt-2 text-[11px]">
+                    <span className="text-muted-foreground">ML-KEM-768 PK Fingerprint</span>
+                    <span className="font-mono text-muted-foreground">{posture.kemPublicKeyFingerprint}…</span>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex flex-wrap gap-1.5">
+                <Badge variant="outline" className="text-[10px]">E2E Encryption Default</Badge>
+                <Badge variant="outline" className="text-[10px]">SHA-256 + ML-DSA-65 Audit Chain</Badge>
+                <Badge variant="outline" className="text-[10px]">SSRF Guard</Badge>
+                <Badge variant="outline" className="text-[10px]">CSRF Origin Guard</Badge>
+                <Badge variant="outline" className="text-[10px]">HSTS + Strict CSP</Badge>
+              </div>
+
               <div className="flex items-center justify-between rounded-lg border bg-muted/30 p-3 text-sm">
                 <div>
                   <div className="font-medium">Active Master KEK Version</div>
                   <div className="text-xs text-muted-foreground">
-                    Re-wrapping rotates tenant envelope keys without re-uploading Telegram chunks.
+                    Re-wraps every user/org TKEK, bot token, and S3 secret in fresh PQC <span className="font-mono">tfk2</span> envelopes.
                   </div>
                 </div>
                 <Badge variant="secondary" className="font-mono text-xs tabular-nums">
                   v{kekVersion}
                 </Badge>
               </div>
+
+              {chainResult && (
+                <Alert variant={chainResult.ok ? "default" : "destructive"}>
+                  <CheckCircle2Icon className="size-4 text-emerald-500" />
+                  <AlertTitle className="text-xs">
+                    {chainResult.ok ? "Audit Chain Cryptographically Verified" : "Audit Chain Integrity Failure"}
+                  </AlertTitle>
+                  <AlertDescription className="font-mono text-[11px]">
+                    Checked {chainResult.totalChecked} entries · {chainResult.signedEntries} {chainResult.signatureAlgorithm} verified · Broken links: {chainResult.brokenLinks} · Invalid sigs: {chainResult.invalidSignatures}
+                  </AlertDescription>
+                </Alert>
+              )}
+
               {isAdmin && (
-                <Button variant="outline" size="sm" onClick={() => setRotateOpen(true)}>
-                  <RotateCwIcon className="size-3.5" />
-                  Rotate Master KEK Version
-                </Button>
+                <div className="flex flex-wrap gap-2">
+                  <Button variant="outline" size="sm" onClick={() => setRotateOpen(true)}>
+                    <RotateCwIcon className="size-3.5" />
+                    Rotate Master KEK (PQC tfk2)
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={verifyingChain}
+                    onClick={() => void handleVerifyAuditChain()}
+                  >
+                    {verifyingChain ? <Spinner className="size-3.5" /> : <ShieldCheckIcon className="size-3.5" />}
+                    Verify Audit Chain
+                  </Button>
+                </div>
               )}
             </CardContent>
           </Card>

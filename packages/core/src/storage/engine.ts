@@ -40,6 +40,7 @@ import {
   unwrapKeyBytes,
   wrapKeyBytes,
 } from "../crypto/tfenc.js";
+import { signPqcMlDsa65, verifyPqcMlDsa65 } from "../crypto/pqc.js";
 import * as schema from "../db/schema.sqlite.js";
 import { BotApiTransport } from "../telegram/bot-api.js";
 import { RustEngineTransport } from "../telegram/engine-client.js";
@@ -2258,7 +2259,8 @@ export class TelefsStorageEngine {
   }
 
   async exportPortableMetadata() {
-    return {
+    const masterKey = await this.getMasterKey();
+    const core = {
       format: "telefs-metadata-v1",
       exportedAt: new Date().toISOString(),
       buckets: await this.db.select().from(schema.buckets),
@@ -2272,11 +2274,35 @@ export class TelefsStorageEngine {
       storagePools: await this.db.select().from(schema.storagePools),
       telegramChannels: await this.db.select().from(schema.telegramChannels),
     };
+    const payloadDigest = await sha256Hex(JSON.stringify(core));
+    const pqcSignature = await signPqcMlDsa65(masterKey, `TELEFS-MANIFEST-V1|${payloadDigest}`);
+    return {
+      ...core,
+      pqcIntegrity: {
+        digestSha256: payloadDigest,
+        signatureAlgorithm: "ML-DSA-65",
+        signature: pqcSignature,
+      },
+    };
   }
 
-  async importPortableMetadata(snapshot: any): Promise<{ importedBuckets: number; importedObjects: number; importedChunks: number }> {
+  async importPortableMetadata(snapshot: any): Promise<{ importedBuckets: number; importedObjects: number; importedChunks: number; pqcVerified: boolean }> {
     if (snapshot?.format !== "telefs-metadata-v1") {
       throw new Error("Unsupported metadata snapshot format");
+    }
+    let pqcVerified = false;
+    if (snapshot.pqcIntegrity?.signature) {
+      const { pqcIntegrity, ...core } = snapshot;
+      const computedDigest = await sha256Hex(JSON.stringify(core));
+      if (computedDigest !== pqcIntegrity.digestSha256) {
+        throw new S3DomainError("BadDigest", "Metadata snapshot SHA-256 digest mismatch — refusing tampered import", 400);
+      }
+      const masterKey = await this.getMasterKey();
+      const ok = await verifyPqcMlDsa65(masterKey, `TELEFS-MANIFEST-V1|${computedDigest}`, pqcIntegrity.signature);
+      if (!ok) {
+        throw new S3DomainError("SignatureDoesNotMatch", "Metadata snapshot ML-DSA-65 post-quantum signature verification failed", 403);
+      }
+      pqcVerified = true;
     }
     let importedBuckets = 0;
     let importedObjects = 0;
@@ -2310,7 +2336,7 @@ export class TelefsStorageEngine {
     for (const oc of snapshot.objectChunks ?? []) {
       await this.db.insert(schema.objectChunks).values(oc).onConflictDoNothing();
     }
-    return { importedBuckets, importedObjects, importedChunks };
+    return { importedBuckets, importedObjects, importedChunks, pqcVerified };
   }
 
   async createAndPinTelegramManifestSnapshot() {

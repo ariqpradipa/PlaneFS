@@ -3,6 +3,7 @@
 
 import type { DeploymentProfile } from "@telefs/contracts";
 import {
+  assertStrongRuntimeSecrets,
   type BetterAuthSecondaryStorage,
   BotApiTransport,
   type BotLease,
@@ -35,6 +36,7 @@ export interface CloudflareWorkerEnv {
   MASTER_ENCRYPTION_KEY: string;
 
   // Optional Vars / Secrets
+  TELEFS_ALLOW_INSECURE_DEV?: string;
   S3_REGION?: string;
   S3_BASE_DOMAINS?: string;
   TELEFS_PLAN?: "free" | "paid";
@@ -336,13 +338,20 @@ function buildWorkerTelefs(env: CloudflareWorkerEnv, reqOrigin: string, waitUnti
   // CRITICAL: Only attach KV secondaryStorage on Workers Paid (CF Free KV caps at 1,000 writes/day!)
   const secondaryStorage = isPaid && env.AUTH_KV ? createKvSecondaryStorage(env.AUTH_KV) : undefined;
 
+  // Fail closed in production if BETTER_AUTH_SECRET or MASTER_ENCRYPTION_KEY is missing or weak!
+  assertStrongRuntimeSecrets({
+    authSecret: env.BETTER_AUTH_SECRET,
+    masterEncryptionKey: env.MASTER_ENCRYPTION_KEY,
+    allowInsecureDev: env.TELEFS_ALLOW_INSECURE_DEV === "1",
+  });
+
   return createTelefsApp({
     db,
     dialect: "sqlite",
     authSchema: sqliteSchema.authSchemaSqlite,
     baseURL,
-    authSecret: env.BETTER_AUTH_SECRET || "dev-better-auth-secret-change-me-32-chars",
-    masterEncryptionKey: env.MASTER_ENCRYPTION_KEY || "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    authSecret: env.BETTER_AUTH_SECRET,
+    masterEncryptionKey: env.MASTER_ENCRYPTION_KEY,
     s3Region: env.S3_REGION || "us-east-1",
     s3BaseDomains: (env.S3_BASE_DOMAINS || "").split(",").map((s) => s.trim()).filter(Boolean),
     deploymentProfile,

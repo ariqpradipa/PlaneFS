@@ -293,10 +293,17 @@ export function createS3Handler(opts: S3GatewayOptions) {
           accessKeyId: parsedAuth.accessKeyId,
         });
         if (!cred) {
+          opts.onAudit?.({ action: "s3:auth_invalid_key", target: parsedAuth.accessKeyId, status: "warn" });
           return errorResp("InvalidAccessKeyId", "The AWS Access Key Id you provided does not exist in our records.", 403);
         }
         verifiedSig = await verifySigV4Request(req, parsedAuth, cred.secretAccessKey);
         if (!verifiedSig.valid) {
+          opts.onAudit?.({
+            action: "s3:auth_signature_failed",
+            target: `${bucketName ?? "/"}${key ? `/${key}` : ""}`,
+            actorUserId: cred.userId,
+            status: "warn",
+          });
           return errorResp(
             verifiedSig.errorCode ?? "SignatureDoesNotMatch",
             verifiedSig.errorMessage ?? "Signature mismatch",
@@ -506,6 +513,7 @@ export function createS3Handler(opts: S3GatewayOptions) {
 
           const h = baseHeaders();
           h.set("location", `/${bucketName}`);
+          opts.onAudit?.({ action: "s3:bucket_created", target: bucketName, actorUserId: cred.userId, status: "ok" });
           return new Response(null, { status: 200, headers: h });
         }
 
@@ -542,6 +550,7 @@ export function createS3Handler(opts: S3GatewayOptions) {
             return errorResp("BucketNotEmpty", "The bucket you tried to delete is not empty", 409, { bucket: bucketName });
           }
           await db.delete(schema.buckets).where(eq(schema.buckets.id, bucket.id));
+          opts.onAudit?.({ action: "s3:bucket_deleted", target: bucketName, actorUserId: cred?.userId, status: "ok" });
           return new Response(null, { status: 204, headers: baseHeaders() });
         }
 
@@ -671,11 +680,13 @@ export function createS3Handler(opts: S3GatewayOptions) {
               return errorResp("MalformedPolicy", "Policy document is not valid JSON", 400);
             }
             await db.update(schema.buckets).set({ policyJson: policyText }).where(eq(schema.buckets.id, bucket.id));
+            opts.onAudit?.({ action: "s3:bucket_policy_updated", target: bucketName, actorUserId: cred?.userId, status: "ok" });
             return new Response(null, { status: 204, headers: baseHeaders() });
           }
           if (method === "DELETE") {
             if (!authorizeBucket(bucket, "admin", "s3:DeleteBucketPolicy")) return errorResp("AccessDenied", "Access Denied", 403);
             await db.update(schema.buckets).set({ policyJson: null }).where(eq(schema.buckets.id, bucket.id));
+            opts.onAudit?.({ action: "s3:bucket_policy_deleted", target: bucketName, actorUserId: cred?.userId, status: "ok" });
             return new Response(null, { status: 204, headers: baseHeaders() });
           }
         }
@@ -1515,6 +1526,12 @@ export function createS3Handler(opts: S3GatewayOptions) {
         applyBucketCorsHeaders(h, req, bucket.corsJson);
         if (res.deleteMarker) h.set("x-amz-delete-marker", "true");
         if (res.versionId) h.set("x-amz-version-id", res.versionId);
+        opts.onAudit?.({
+          action: "s3:object_deleted",
+          target: `${bucketName}/${key}`,
+          actorUserId: cred?.userId,
+          status: "ok",
+        });
         return new Response(null, { status: 204, headers: h });
       }
 

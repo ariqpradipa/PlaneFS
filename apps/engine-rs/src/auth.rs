@@ -27,9 +27,18 @@ pub struct AuthConfig {
 
 impl AuthConfig {
     pub fn from_env() -> Self {
-        let dev_no_auth = std::env::var("TELEFS_DEV_NO_AUTH")
+        let is_production = std::env::var("TELEFS_ENV")
+            .or_else(|_| std::env::var("RUST_ENV"))
+            .or_else(|_| std::env::var("NODE_ENV"))
+            .map(|v| v.trim().eq_ignore_ascii_case("production"))
+            .unwrap_or(false);
+        let raw_dev_no_auth = std::env::var("TELEFS_DEV_NO_AUTH")
             .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(false);
+        if raw_dev_no_auth && is_production {
+            panic!("SECURITY FATAL: TELEFS_DEV_NO_AUTH cannot be enabled when TELEFS_ENV/RUST_ENV/NODE_ENV=production");
+        }
+        let dev_no_auth = raw_dev_no_auth;
         let jwks_url = std::env::var("TELEFS_JWKS_URL")
             .ok()
             .filter(|v| !v.trim().is_empty());

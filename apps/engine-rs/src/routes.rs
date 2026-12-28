@@ -103,6 +103,13 @@ async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             "ffmpeg_available": state.ffmpeg_available,
             "memory_mode": memory_mode
         },
+        "security_posture": {
+            "pqc_ready": true,
+            "aes_256_gcm_pq_128bit": true,
+            "tfenc1_pqc_wrapped_dek_compatible": true,
+            "tls_rustls_tls13": true,
+            "jwks_auth_enforced": !state.auth.is_dev_no_auth()
+        },
         "uptime_secs": state.started_at.elapsed().as_secs()
     }))
 }

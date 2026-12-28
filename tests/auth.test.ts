@@ -71,7 +71,7 @@ describe("Better Auth Multi-User, Bootstrap, Registration Modes, Organizations &
 
     const [aliceRow] = await db.select().from(sqliteSchema.user).where(eq(sqliteSchema.user.email, "alice@telefs.dev"));
     expect(aliceRow?.role).toBe("admin");
-    expect(aliceRow?.wrappedTkek?.startsWith("tfk1:1:")).toBe(true);
+    expect(aliceRow?.wrappedTkek?.startsWith("tfk2:1:mlkem768-aes256gcm:")).toBe(true);
 
     // 2. Uninvited second user MUST be blocked by default invite_only mode!
     const signupBlocked = await app.request("http://localhost:9101/_telefs/api/auth/sign-up/email", {
@@ -167,9 +167,40 @@ describe("Better Auth Multi-User, Bootstrap, Registration Modes, Organizations &
       .from(sqliteSchema.organization)
       .where(eq(sqliteSchema.organization.slug, "acme-storage"));
     expect(orgRow?.name).toBe("Acme Storage");
-    expect(orgRow?.wrappedTkek?.startsWith("tfk1:1:")).toBe(true);
+    expect(orgRow?.wrappedTkek?.startsWith("tfk2:1:mlkem768-aes256gcm:")).toBe(true);
 
-    // 9. Better Auth JWKS endpoint returns valid public keys for Rust telefs-engine verification!
+    // 9. Admin rotates Master KEK -> re-wraps ALL user TKEKs, org TKEKs, and S3 keys to v2 PQC tfk2!
+    const rotRes = await app.request("http://localhost:9101/_telefs/api/v1/admin/rotate-kek", {
+      method: "POST",
+      headers: { cookie: adminCookie },
+    });
+    expect(rotRes.status).toBe(200);
+    const rotJson = (await rotRes.json()) as { ok: boolean; kekVersion: number; rotated: number; envelopeScheme: string };
+    expect(rotJson.ok).toBe(true);
+    expect(rotJson.kekVersion).toBe(2);
+    expect(rotJson.rotated).toBeGreaterThanOrEqual(4); // Alice, Bob, Acme org, Bob S3 key
+    expect(rotJson.envelopeScheme).toBe("tfk2:mlkem768-aes256gcm");
+
+    // Re-wrapped S3 key STILL resolves identically after PQC KEK rotation!
+    const resolvedAfterRotation = await resolveS3Credential({
+      db,
+      masterEncryptionKey: MASTER_KEY,
+      accessKeyId: bobKey.accessKeyId,
+    });
+    expect(resolvedAfterRotation?.secretAccessKey).toBe(bobKey.secretAccessKey);
+
+    // 10. Tamper-evident ML-DSA-65 Audit Log Chain verifies 100% intact over HTTP!
+    const verifyRes = await app.request("http://localhost:9101/_telefs/api/v1/admin/audit-logs/verify", {
+      headers: { cookie: adminCookie },
+    });
+    expect(verifyRes.status).toBe(200);
+    const verifyJson = (await verifyRes.json()) as { ok: boolean; signedEntries: number; brokenLinks: number; invalidSignatures: number };
+    expect(verifyJson.ok).toBe(true);
+    expect(verifyJson.signedEntries).toBeGreaterThanOrEqual(3);
+    expect(verifyJson.brokenLinks).toBe(0);
+    expect(verifyJson.invalidSignatures).toBe(0);
+
+    // 11. Better Auth JWKS endpoint returns valid public keys for Rust telefs-engine verification!
     const jwksRes = await app.request("http://localhost:9101/_telefs/api/auth/jwks");
     expect(jwksRes.status).toBe(200);
     const jwksJson = (await jwksRes.json()) as { keys: unknown[] };

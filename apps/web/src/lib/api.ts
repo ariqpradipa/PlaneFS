@@ -549,8 +549,19 @@ export const api = {
   listAuditLogs: (limit = 150) =>
     request<{ logs: AuditLogRowDTO[] }>(`/admin/audit-logs?limit=${limit}`),
   exportMetadata: () => request<Record<string, unknown>>("/admin/export-meta"),
+  verifyAuditChain: (limit = 200) =>
+    request<{
+      ok: boolean;
+      totalChecked: number;
+      signedEntries: number;
+      unsignedLegacyEntries: number;
+      brokenLinks: number;
+      invalidSignatures: number;
+      firstBrokenId: string | null;
+      signatureAlgorithm: string;
+    }>(`/admin/audit-logs/verify?limit=${limit}`),
   rotateKek: () =>
-    request<{ ok: boolean; kekVersion: number; rotated: number }>("/admin/rotate-kek", {
+    request<{ ok: boolean; kekVersion: number; rotated: number; envelopeScheme?: string }>("/admin/rotate-kek", {
       method: "POST",
     }),
 };

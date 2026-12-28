@@ -3,10 +3,12 @@
 // includes bounded local disk LRU micro-cache, optional Rust telefs-engine sidecar, GC scheduler, & /metrics.
 
 import { Database } from "bun:sqlite";
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
   applySqliteSchemaSync,
+  assertStrongRuntimeSecrets,
   BotApiTransport,
   createTelefsApp,
   MemoryTelegramTransport,
@@ -20,9 +22,6 @@ import { drizzle as drizzleBunSqlite } from "drizzle-orm/bun-sqlite";
 const PORT = Number(process.env.PORT || "9000");
 const HOST = process.env.HOST || "0.0.0.0";
 const BETTER_AUTH_URL = (process.env.BETTER_AUTH_URL || `http://localhost:${PORT}`).replace(/\/$/, "");
-const BETTER_AUTH_SECRET = process.env.BETTER_AUTH_SECRET || "telefs-dev-secret-please-change-in-production-32-chars";
-const MASTER_ENCRYPTION_KEY =
-  process.env.MASTER_ENCRYPTION_KEY || "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const SQLITE_PATH = process.env.SQLITE_PATH || path.resolve(process.cwd(), "data/telefs.db");
 const LOCAL_CACHE_DIR = process.env.LOCAL_CACHE_DIR || path.resolve(process.cwd(), "data/cache");
 const WEB_DIST_DIR =
@@ -30,9 +29,57 @@ const WEB_DIST_DIR =
 const TRANSPORT_MODE = (process.env.TELEFS_TRANSPORT_MODE || "telegram").toLowerCase();
 const ENGINE_URL = process.env.TELEFS_ENGINE_URL || "";
 
-// Ensure data & cache directories exist
-fs.mkdirSync(path.dirname(SQLITE_PATH), { recursive: true });
-fs.mkdirSync(LOCAL_CACHE_DIR, { recursive: true });
+// Ensure data & cache directories exist with owner-only permissions
+fs.mkdirSync(path.dirname(SQLITE_PATH), { recursive: true, mode: 0o700 });
+fs.mkdirSync(LOCAL_CACHE_DIR, { recursive: true, mode: 0o700 });
+
+// Secure-by-default secret resolution: NEVER use hardcoded fallback keys!
+// If env vars are omitted, either fail closed (TELEFS_REQUIRE_ENV_SECRETS=1) or auto-provision
+// cryptographically random 256-bit secrets once into a mode-0600 local keyfile next to SQLite.
+function resolveRuntimeSecrets(): { authSecret: string; masterEncryptionKey: string } {
+  const envAuth = process.env.BETTER_AUTH_SECRET?.trim();
+  const envMaster = process.env.MASTER_ENCRYPTION_KEY?.trim();
+  if (envAuth && envMaster) {
+    assertStrongRuntimeSecrets({
+      authSecret: envAuth,
+      masterEncryptionKey: envMaster,
+      allowInsecureDev: process.env.TELEFS_ALLOW_INSECURE_DEV === "1",
+    });
+    return { authSecret: envAuth, masterEncryptionKey: envMaster };
+  }
+
+  if (process.env.TELEFS_REQUIRE_ENV_SECRETS === "1") {
+    assertStrongRuntimeSecrets({ authSecret: envAuth, masterEncryptionKey: envMaster, allowInsecureDev: false });
+  }
+
+  const keyFile = `${SQLITE_PATH}.secrets.json`;
+  if (fs.existsSync(keyFile)) {
+    const parsed = JSON.parse(fs.readFileSync(keyFile, "utf8")) as {
+      BETTER_AUTH_SECRET: string;
+      MASTER_ENCRYPTION_KEY: string;
+    };
+    const authSecret = envAuth || parsed.BETTER_AUTH_SECRET;
+    const masterEncryptionKey = envMaster || parsed.MASTER_ENCRYPTION_KEY;
+    assertStrongRuntimeSecrets({ authSecret, masterEncryptionKey });
+    return { authSecret, masterEncryptionKey };
+  }
+
+  const generated = {
+    BETTER_AUTH_SECRET: envAuth || randomBytes(32).toString("hex"),
+    MASTER_ENCRYPTION_KEY: envMaster || randomBytes(32).toString("hex"),
+    createdAt: new Date().toISOString(),
+  };
+  fs.writeFileSync(keyFile, `${JSON.stringify(generated, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+  try {
+    fs.chmodSync(keyFile, 0o600);
+  } catch {
+    // ignore on non-POSIX filesystems
+  }
+  console.log(`[TeleFS Security] Provisioned fresh 256-bit random secrets at ${keyFile} (mode 0600). Back up this file safely!`);
+  return { authSecret: generated.BETTER_AUTH_SECRET, masterEncryptionKey: generated.MASTER_ENCRYPTION_KEY };
+}
+
+const { authSecret: BETTER_AUTH_SECRET, masterEncryptionKey: MASTER_ENCRYPTION_KEY } = resolveRuntimeSecrets();
 
 // Open SQLite with WAL mode & run idempotent DDL migrations
 const sqlite = new Database(SQLITE_PATH, { create: true });
