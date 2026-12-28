@@ -10,6 +10,11 @@ on:
         description: "Release tag to publish (e.g. v0.2.0)"
         required: true
         type: string
+      macos_only:
+        description: "Skip main release and only build & attach optional macOS Rust binaries to an existing release"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -20,11 +25,14 @@ permissions:
 jobs:
   verify:
     name: Pre-Release Verification Gate
+    if: ${{ !inputs.macos_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.macos_only && inputs.tag || github.ref }}
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -56,6 +64,7 @@ jobs:
   build-rust-binaries:
     name: Build Rust Binaries (${{ matrix.target_label }})
     needs: verify
+    if: ${{ !inputs.macos_only }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -72,11 +81,6 @@ jobs:
             features: "--features fuse"
             archive: tar.gz
             ext: ""
-          - target_label: macos-aarch64
-            os: macos-15
-            features: ""
-            archive: tar.gz
-            ext: ""
           - target_label: windows-x86_64
             os: windows-latest
             features: ""
@@ -86,6 +90,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.macos_only && inputs.tag || github.ref }}
 
       - name: Determine release tag
         id: tag
@@ -140,12 +146,15 @@ jobs:
   build-server-web-cli:
     name: Build Pre-Built Server Bundles, Console SPA & Standalone CLIs
     needs: verify
+    if: ${{ !inputs.macos_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.macos_only && inputs.tag || github.ref }}
 
       - name: Determine release tag
         id: tag
@@ -253,12 +262,15 @@ jobs:
   publish-release:
     name: Publish GitHub Release & Checksums
     needs: [build-rust-binaries, build-server-web-cli]
+    if: ${{ !inputs.macos_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.macos_only && inputs.tag || github.ref }}
 
       - name: Determine release tag & lowercase owner
         id: meta
@@ -317,3 +329,85 @@ jobs:
             ```
 
             All release tarballs and CLI executables are cryptographically verified against `SHA256SUMS.txt` and attested via GitHub Build Provenance.
+
+            > **Note on macOS Rust binaries:** `planefs-rust-${{ steps.meta.outputs.tag }}-macos-aarch64.tar.gz` builds asynchronously in a non-blocking post-release job (`build-macos-rust`) so Linux/Windows releases are never held up by macOS runner queues; once it completes, the archive and its `SHA256SUMS.txt` entry are attached automatically.
+
+  build-macos-rust:
+    name: Build & Attach Optional Rust Binaries (macos-aarch64)
+    needs: [publish-release]
+    # Non-blocking: runs AFTER publish-release succeeds (never delays or gates the release!).
+    # Can also be re-run via GitHub Actions "Re-run failed jobs" or workflow_dispatch (macos_only=true).
+    if: ${{ always() && (inputs.macos_only || needs.publish-release.result == 'success') }}
+    runs-on: macos-15
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.macos_only && inputs.tag || github.ref }}
+
+      - name: Determine release tag
+        id: tag
+        shell: bash
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          echo "value=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/engine-rs -> target
+
+      - name: Build macOS release binaries (planefs-engine, planefs-gateway, planefs-mount)
+        shell: bash
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          cargo build --release --manifest-path apps/engine-rs/Cargo.toml \
+            --bin planefs-engine --bin planefs-gateway --bin planefs-mount
+
+      - name: Package macOS release archive
+        shell: bash
+        run: |
+          TAG="${{ steps.tag.outputs.value }}"
+          ARCHIVE_BASE="planefs-rust-${TAG}-macos-aarch64"
+          STAGE="dist-stage/${ARCHIVE_BASE}"
+          mkdir -p "${STAGE}/bin" dist-out
+          cp apps/engine-rs/target/release/planefs-engine "${STAGE}/bin/"
+          cp apps/engine-rs/target/release/planefs-gateway "${STAGE}/bin/"
+          cp apps/engine-rs/target/release/planefs-mount "${STAGE}/bin/"
+          cp LICENSE README.md "${STAGE}/"
+          tar -C dist-stage -czf "dist-out/${ARCHIVE_BASE}.tar.gz" "${ARCHIVE_BASE}"
+
+      - name: Attest build provenance for macOS archive
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "dist-out/*"
+
+      - name: Upload macOS archive & update SHA256SUMS.txt on existing release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.tag.outputs.value }}"
+          ASSET="planefs-rust-${TAG}-macos-aarch64.tar.gz"
+          ASSET_PATH="dist-out/${ASSET}"
+
+          # Attach macOS Rust archive to the already-published release
+          gh release upload "${TAG}" "${ASSET_PATH}" --clobber
+
+          # Atomically merge macOS SHA-256 into SHA256SUMS.txt (idempotent across retries)
+          WORK_DIR="$(mktemp -d)"
+          trap 'rm -rf "$WORK_DIR"' EXIT
+          gh release download "${TAG}" -p "SHA256SUMS.txt" -D "${WORK_DIR}" || touch "${WORK_DIR}/SHA256SUMS.txt"
+          MAC_HASH="$(shasum -a 256 "${ASSET_PATH}" | awk '{print $1}')"
+          awk -v target="${ASSET}" '$2 != target && $2 != ("*" target)' "${WORK_DIR}/SHA256SUMS.txt" > "${WORK_DIR}/SHA256SUMS.new"
+          printf '%s  %s\n' "${MAC_HASH}" "${ASSET}" >> "${WORK_DIR}/SHA256SUMS.new"
+          LC_ALL=C sort -k2,2 "${WORK_DIR}/SHA256SUMS.new" > "${WORK_DIR}/SHA256SUMS.txt"
+          gh release upload "${TAG}" "${WORK_DIR}/SHA256SUMS.txt" --clobber
+          cat "${WORK_DIR}/SHA256SUMS.txt"
