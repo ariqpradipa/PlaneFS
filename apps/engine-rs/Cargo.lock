@@ -893,6 +893,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
+name = "planefs-engine"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "futures-core",
+ "hex",
+ "jsonwebtoken",
+ "rand 0.8.8",
+ "reed-solomon-erasure",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "polyval"
 version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1412,29 +1435,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.12",
-]
-
-[[package]]
-name = "telefs-engine"
-version = "0.1.0"
-dependencies = [
- "aes-gcm",
- "axum",
- "base64 0.22.1",
- "bytes",
- "futures-core",
- "hex",
- "jsonwebtoken",
- "rand 0.8.8",
- "reed-solomon-erasure",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
- "tokio",
- "tower-http",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]

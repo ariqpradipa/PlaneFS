@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-# Multi-stage single-container TeleFS Bun S3/API server + Vite React Web UI
+# Multi-stage single-container PlaneFS Bun S3/API server + Vite React Web UI
 
 FROM oven/bun:1-alpine AS builder
 WORKDIR /app
@@ -29,29 +29,29 @@ FROM oven/bun:1-alpine AS runtime
 WORKDIR /app
 
 RUN apk add --no-cache ca-certificates curl && \
-    addgroup -S telefs && adduser -S -G telefs telefs && \
-    mkdir -p /app/data/cache && chown -R telefs:telefs /app/data
+    addgroup -S planefs && adduser -S -G planefs planefs && \
+    mkdir -p /app/data/cache && chown -R planefs:planefs /app/data
 
-COPY --from=builder --chown=telefs:telefs /app/package.json /app/tsconfig.base.json ./
-COPY --from=builder --chown=telefs:telefs /app/node_modules ./node_modules
-COPY --from=builder --chown=telefs:telefs /app/packages ./packages
-COPY --from=builder --chown=telefs:telefs /app/apps/server ./apps/server
-COPY --from=builder --chown=telefs:telefs /app/apps/web/dist ./apps/web/dist
-COPY --from=builder --chown=telefs:telefs /app/apps/cli ./apps/cli
+COPY --from=builder --chown=planefs:planefs /app/package.json /app/tsconfig.base.json ./
+COPY --from=builder --chown=planefs:planefs /app/node_modules ./node_modules
+COPY --from=builder --chown=planefs:planefs /app/packages ./packages
+COPY --from=builder --chown=planefs:planefs /app/apps/server ./apps/server
+COPY --from=builder --chown=planefs:planefs /app/apps/web/dist ./apps/web/dist
+COPY --from=builder --chown=planefs:planefs /app/apps/cli ./apps/cli
 
 ENV NODE_ENV=production \
     HOST=0.0.0.0 \
     PORT=9000 \
-    SQLITE_PATH=/app/data/telefs.db \
+    SQLITE_PATH=/app/data/planefs.db \
     LOCAL_CACHE_DIR=/app/data/cache \
-    TELEFS_WEB_DIST=/app/apps/web/dist \
-    TELEFS_PASSWORD_ALGO=pbkdf2
+    PLANEFS_WEB_DIST=/app/apps/web/dist \
+    PLANEFS_PASSWORD_ALGO=pbkdf2
 
-USER telefs
+USER planefs
 EXPOSE 9000
 VOLUME ["/app/data"]
 
 HEALTHCHECK --interval=20s --timeout=5s --start-period=15s --retries=3 \
-  CMD curl -fsS http://127.0.0.1:9000/_telefs/api/v1/system/status || exit 1
+  CMD curl -fsS http://127.0.0.1:9000/_planefs/api/v1/system/status || exit 1
 
 CMD ["bun", "run", "apps/server/src/index.ts"]

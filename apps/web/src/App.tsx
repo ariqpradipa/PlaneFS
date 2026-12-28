@@ -2,7 +2,7 @@ import * as React from "react";
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ThemeProvider } from "next-themes";
 import { AppShell } from "@/components/shell/app-shell";
-import { TelefsLogo } from "@/components/brand/telefs-logo";
+import { PlanefsLogo } from "@/components/brand/planefs-logo";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -47,7 +47,7 @@ function ConsoleRouter() {
   // Restore density preference on boot
   React.useEffect(() => {
     try {
-      const saved = localStorage.getItem("telefs-density");
+      const saved = localStorage.getItem("planefs-density");
       if (saved === "compact" || saved === "comfortable") {
         document.documentElement.dataset.density = saved;
       }
@@ -65,11 +65,11 @@ function ConsoleRouter() {
 
   if (statusQuery.isLoading || sessionState.isPending) {
     return (
-      <div className="telefs-grid-bg flex min-h-svh flex-col items-center justify-center p-6">
-        <div className="telefs-page-enter flex w-full max-w-xs flex-col items-center gap-4 rounded-2xl border bg-card/80 p-6 shadow-xl backdrop-blur-md">
-          <TelefsLogo className="size-10" />
+      <div className="planefs-grid-bg flex min-h-svh flex-col items-center justify-center p-6">
+        <div className="planefs-page-enter flex w-full max-w-xs flex-col items-center gap-4 rounded-2xl border bg-card/80 p-6 shadow-xl backdrop-blur-md">
+          <PlanefsLogo className="size-10" />
           <div className="w-full space-y-2.5 text-center">
-            <div className="text-sm font-medium tracking-tight text-foreground">TeleFS Control Plane</div>
+            <div className="text-sm font-medium tracking-tight text-foreground">PlaneFS Control Plane</div>
             <div className="space-y-1.5 pt-1">
               <Skeleton className="mx-auto h-2 w-44 rounded-full" />
               <Skeleton className="mx-auto h-2 w-32 rounded-full" />
@@ -85,14 +85,14 @@ function ConsoleRouter() {
 
   if (statusQuery.isError || !statusQuery.data) {
     return (
-      <div className="telefs-grid-bg flex min-h-svh items-center justify-center p-4">
+      <div className="planefs-grid-bg flex min-h-svh items-center justify-center p-4">
         <div className="w-full max-w-md space-y-3">
           <Alert variant="destructive">
-            <AlertTitle>Unable to reach TeleFS API</AlertTitle>
+            <AlertTitle>Unable to reach PlaneFS API</AlertTitle>
             <AlertDescription>
               {statusQuery.error instanceof Error
                 ? statusQuery.error.message
-                : "Verify the TeleFS server or Worker is running and reachable at /_telefs/api/v1."}
+                : "Verify the PlaneFS server or Worker is running and reachable at /_planefs/api/v1."}
             </AlertDescription>
           </Alert>
           <Button size="sm" onClick={() => void statusQuery.refetch()}>
@@ -197,7 +197,7 @@ function ConsoleRouter() {
 
 export function App() {
   return (
-    <ThemeProvider attribute="class" defaultTheme="dark" storageKey="telefs-theme" enableSystem>
+    <ThemeProvider attribute="class" defaultTheme="dark" storageKey="planefs-theme" enableSystem>
       <QueryClientProvider client={queryClient}>
         <TooltipProvider>
           <RouterProvider>

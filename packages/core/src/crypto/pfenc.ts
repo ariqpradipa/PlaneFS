@@ -1,18 +1,18 @@
-// TFENC1: 3-Tier Seekable AEAD Streaming Envelope Encryption (Master KEK -> Tenant TKEK -> Object DEK)
+// PFENC1: 3-Tier Seekable AEAD Streaming Envelope Encryption (Master KEK -> Tenant TKEK -> Object DEK)
 // Uses native hardware-accelerated WebCrypto AES-256-GCM (128-bit Post-Quantum symmetric security!)
-// with NIST FIPS 203 ML-KEM-768 + AES-256-GCM Hybrid Key Wrapping (`tfk2`) by default (backward-compatible with `tfk1`).
+// with NIST FIPS 203 ML-KEM-768 + AES-256-GCM Hybrid Key Wrapping (`pfk2`) by default (backward-compatible with `pfk1`).
 // Fixed 64 KiB plaintext frames (+16 B GCM tag) enable exact O(1)-memory HTTP 206 byte-range decryption.
 
 import { base64ToBytes, bytesToBase64, hexToBytes, hmacSha256Hex, randomBytes, sha256Bytes } from "./hash.js";
 import { unwrapKeyHybridPqc, wrapKeyHybridPqc } from "./pqc.js";
 
-export const TFENC1_FRAME_SIZE = 65_536; // 64 KiB plaintext frame
-export const TFENC1_GCM_TAG_BYTES = 16;
-export const TFENC1_CIPHER_FRAME_SIZE = TFENC1_FRAME_SIZE + TFENC1_GCM_TAG_BYTES;
-export const TFENC1_HEADER_MAGIC = new Uint8Array([0x54, 0x46, 0x45, 0x31]); // "TFE1"
-export const TFENC1_HEADER_SIZE = 32; // [magic(4) | version(1) | flags(1) | frameSize(4) | reserved(6) | noncePrefix(12) | reserved2(4)]
+export const PFENC1_FRAME_SIZE = 65_536; // 64 KiB plaintext frame
+export const PFENC1_GCM_TAG_BYTES = 16;
+export const PFENC1_CIPHER_FRAME_SIZE = PFENC1_FRAME_SIZE + PFENC1_GCM_TAG_BYTES;
+export const PFENC1_HEADER_MAGIC = new Uint8Array([0x50, 0x46, 0x45, 0x31]); // "PFE1"
+export const PFENC1_HEADER_SIZE = 32; // [magic(4) | version(1) | flags(1) | frameSize(4) | reserved(6) | noncePrefix(12) | reserved2(4)]
 
-export interface TfencContext {
+export interface PfencContext {
   tenantId: string;
   bucketId: string;
   objectId: string;
@@ -24,7 +24,7 @@ export async function normalizeMasterKey(secret: string): Promise<Uint8Array> {
   if (/^[0-9a-fA-F]{64}$/.test(trimmed)) {
     return hexToBytes(trimmed);
   }
-  return await sha256Bytes(`telefs-master-kek-v1:${trimmed}`);
+  return await sha256Bytes(`planefs-master-kek-v1:${trimmed}`);
 }
 
 async function importAesGcmKey(rawKey: Uint8Array, usages: KeyUsage[]): Promise<CryptoKey> {
@@ -32,7 +32,7 @@ async function importAesGcmKey(rawKey: Uint8Array, usages: KeyUsage[]): Promise<
 }
 
 /**
- * Legacy classical AES-256-GCM key wrap (`tfk1`). Retained for migration testing & backward compatibility.
+ * Legacy classical AES-256-GCM key wrap (`pfk1`). Retained for migration testing & backward compatibility.
  */
 export async function wrapKeyBytesClassical(
   kekBytes: Uint8Array,
@@ -42,16 +42,16 @@ export async function wrapKeyBytesClassical(
   const iv = randomBytes(12);
   const key = await importAesGcmKey(kekBytes, ["encrypt"]);
   const ct = await crypto.subtle.encrypt(
-    { name: "AES-GCM", iv: iv.buffer as ArrayBuffer, additionalData: new TextEncoder().encode(`tfk1:v${kekVersion}`) },
+    { name: "AES-GCM", iv: iv.buffer as ArrayBuffer, additionalData: new TextEncoder().encode(`pfk1:v${kekVersion}`) },
     key,
     plaintextKey.slice().buffer as ArrayBuffer,
   );
-  return `tfk1:${kekVersion}:${bytesToBase64(iv)}:${bytesToBase64(new Uint8Array(ct))}`;
+  return `pfk1:${kekVersion}:${bytesToBase64(iv)}:${bytesToBase64(new Uint8Array(ct))}`;
 }
 
 /**
  * Default PQC-Ready Key Wrapper: wraps every Tenant TKEK, Object DEK, Bot Token, and S3 Secret
- * with Hybrid NIST FIPS 203 ML-KEM-768 + AES-256-GCM (`tfk2`) by default!
+ * with Hybrid NIST FIPS 203 ML-KEM-768 + AES-256-GCM (`pfk2`) by default!
  */
 export async function wrapKeyBytes(
   kekBytes: Uint8Array,
@@ -62,15 +62,15 @@ export async function wrapKeyBytes(
 }
 
 /**
- * Crypto-Agile Key Unwrapper: transparently unwraps BOTH `tfk2:` (Hybrid ML-KEM-768 + AES-256-GCM)
- * and legacy `tfk1:` (classical AES-256-GCM) wrapped envelopes with zero downtime!
+ * Crypto-Agile Key Unwrapper: transparently unwraps BOTH `pfk2:` (Hybrid ML-KEM-768 + AES-256-GCM)
+ * and legacy `pfk1:` (classical AES-256-GCM) wrapped envelopes with zero downtime!
  */
 export async function unwrapKeyBytes(kekBytes: Uint8Array, wrapped: string): Promise<Uint8Array> {
-  if (wrapped.startsWith("tfk2:")) {
+  if (wrapped.startsWith("pfk2:")) {
     return await unwrapKeyHybridPqc(kekBytes, wrapped);
   }
   const parts = wrapped.split(":");
-  if (parts.length !== 4 || parts[0] !== "tfk1") {
+  if (parts.length !== 4 || parts[0] !== "pfk1") {
     throw new Error("Invalid wrapped key format");
   }
   const kekVersion = parts[1]!;
@@ -78,17 +78,17 @@ export async function unwrapKeyBytes(kekBytes: Uint8Array, wrapped: string): Pro
   const ct = base64ToBytes(parts[3]!);
   const key = await importAesGcmKey(kekBytes, ["decrypt"]);
   const pt = await crypto.subtle.decrypt(
-    { name: "AES-GCM", iv: iv.slice().buffer as ArrayBuffer, additionalData: new TextEncoder().encode(`tfk1:v${kekVersion}`) },
+    { name: "AES-GCM", iv: iv.slice().buffer as ArrayBuffer, additionalData: new TextEncoder().encode(`pfk1:v${kekVersion}`) },
     key,
     ct.slice().buffer as ArrayBuffer,
   );
   return new Uint8Array(pt);
 }
 
-export function getWrappedKeyScheme(wrapped: string | null | undefined): "pqc-hybrid-tfk2" | "classical-tfk1" | "none" {
+export function getWrappedKeyScheme(wrapped: string | null | undefined): "pqc-hybrid-pfk2" | "classical-pfk1" | "none" {
   if (!wrapped) return "none";
-  if (wrapped.startsWith("tfk2:")) return "pqc-hybrid-tfk2";
-  if (wrapped.startsWith("tfk1:")) return "classical-tfk1";
+  if (wrapped.startsWith("pfk2:")) return "pqc-hybrid-pfk2";
+  if (wrapped.startsWith("pfk1:")) return "classical-pfk1";
   return "none";
 }
 
@@ -116,31 +116,31 @@ function buildFrameNonce(noncePrefix: Uint8Array, chunkIndex: number, frameIndex
   return nonce;
 }
 
-function buildFrameAad(ctx: TfencContext, frameIndex: number, isFinal: boolean): Uint8Array {
-  const str = `TFENC1|${ctx.tenantId}|${ctx.bucketId}|${ctx.objectId}|${ctx.chunkIndex}|${frameIndex}|${isFinal ? 1 : 0}`;
+function buildFrameAad(ctx: PfencContext, frameIndex: number, isFinal: boolean): Uint8Array {
+  const str = `PFENC1|${ctx.tenantId}|${ctx.bucketId}|${ctx.objectId}|${ctx.chunkIndex}|${frameIndex}|${isFinal ? 1 : 0}`;
   return new TextEncoder().encode(str);
 }
 
-export async function encryptChunkTfenc1(
+export async function encryptChunkPfenc1(
   dekBytes: Uint8Array,
   plaintext: Uint8Array,
-  ctx: TfencContext,
-  frameSize = TFENC1_FRAME_SIZE,
+  ctx: PfencContext,
+  frameSize = PFENC1_FRAME_SIZE,
 ): Promise<{ ciphertext: Uint8Array; storedSize: number; plaintextSize: number; frameSize: number }> {
   const noncePrefix = randomBytes(12);
   const frameCount = plaintext.length === 0 ? 1 : Math.ceil(plaintext.length / frameSize);
-  const totalOutSize = TFENC1_HEADER_SIZE + plaintext.length + frameCount * TFENC1_GCM_TAG_BYTES;
+  const totalOutSize = PFENC1_HEADER_SIZE + plaintext.length + frameCount * PFENC1_GCM_TAG_BYTES;
   const out = new Uint8Array(totalOutSize);
 
-  // Write 32-byte TFENC1 header
-  out.set(TFENC1_HEADER_MAGIC, 0);
+  // Write 32-byte PFENC1 header
+  out.set(PFENC1_HEADER_MAGIC, 0);
   out[4] = 1; // version 1
   out[5] = 1; // flags (bit 0 = PQC-ready 256-bit AES-GCM + hybrid ML-KEM-768 DEK wrapping)
   new DataView(out.buffer).setUint32(6, frameSize >>> 0, false);
   out.set(noncePrefix, 16);
 
   const key = await importAesGcmKey(dekBytes, ["encrypt"]);
-  let outOffset = TFENC1_HEADER_SIZE;
+  let outOffset = PFENC1_HEADER_SIZE;
 
   for (let frameIdx = 0; frameIdx < frameCount; frameIdx++) {
     const start = frameIdx * frameSize;
@@ -175,47 +175,47 @@ export interface CipherRangePlan {
   frameSize: number;
 }
 
-export function planTfenc1CipherRange(
+export function planPfenc1CipherRange(
   plaintextStart: number,
   plaintextEndInclusive: number,
   plaintextTotalSize: number,
-  frameSize = TFENC1_FRAME_SIZE,
+  frameSize = PFENC1_FRAME_SIZE,
 ): CipherRangePlan {
   const totalFrames = plaintextTotalSize === 0 ? 1 : Math.ceil(plaintextTotalSize / frameSize);
   const firstFrameIdx = Math.floor(plaintextStart / frameSize);
   const lastFrameIdx = Math.min(totalFrames - 1, Math.floor(plaintextEndInclusive / frameSize));
-  const cipherFrameSize = frameSize + TFENC1_GCM_TAG_BYTES;
-  const cipherStart = TFENC1_HEADER_SIZE + firstFrameIdx * cipherFrameSize;
+  const cipherFrameSize = frameSize + PFENC1_GCM_TAG_BYTES;
+  const cipherStart = PFENC1_HEADER_SIZE + firstFrameIdx * cipherFrameSize;
   const lastFramePlainBytes =
     lastFrameIdx === totalFrames - 1
       ? plaintextTotalSize - lastFrameIdx * frameSize
       : frameSize;
   const cipherEnd =
-    TFENC1_HEADER_SIZE + lastFrameIdx * cipherFrameSize + lastFramePlainBytes + TFENC1_GCM_TAG_BYTES - 1;
+    PFENC1_HEADER_SIZE + lastFrameIdx * cipherFrameSize + lastFramePlainBytes + PFENC1_GCM_TAG_BYTES - 1;
   return { cipherStart, cipherEnd, firstFrameIdx, lastFrameIdx, frameSize };
 }
 
-export async function decryptChunkRangeTfenc1(
+export async function decryptChunkRangePfenc1(
   dekBytes: Uint8Array,
   fullCiphertext: Uint8Array,
-  ctx: TfencContext,
+  ctx: PfencContext,
   rangeStart = 0,
   rangeEndInclusive?: number,
 ): Promise<Uint8Array> {
-  if (fullCiphertext.length < TFENC1_HEADER_SIZE) {
-    throw new Error("TFENC1 ciphertext too short");
+  if (fullCiphertext.length < PFENC1_HEADER_SIZE) {
+    throw new Error("PFENC1 ciphertext too short");
   }
   for (let i = 0; i < 4; i++) {
-    if (fullCiphertext[i] !== TFENC1_HEADER_MAGIC[i]) {
-      throw new Error("Invalid TFENC1 header magic");
+    if (fullCiphertext[i] !== PFENC1_HEADER_MAGIC[i]) {
+      throw new Error("Invalid PFENC1 header magic");
     }
   }
   const frameSize = new DataView(fullCiphertext.buffer, fullCiphertext.byteOffset, fullCiphertext.byteLength).getUint32(6, false);
   const noncePrefix = fullCiphertext.subarray(16, 28);
-  const cipherFrameSize = frameSize + TFENC1_GCM_TAG_BYTES;
-  const bodyLen = fullCiphertext.length - TFENC1_HEADER_SIZE;
+  const cipherFrameSize = frameSize + PFENC1_GCM_TAG_BYTES;
+  const bodyLen = fullCiphertext.length - PFENC1_HEADER_SIZE;
   const totalFrames = Math.max(1, Math.ceil(bodyLen / cipherFrameSize));
-  const totalPlaintextSize = bodyLen - totalFrames * TFENC1_GCM_TAG_BYTES;
+  const totalPlaintextSize = bodyLen - totalFrames * PFENC1_GCM_TAG_BYTES;
 
   if (totalPlaintextSize === 0) {
     return new Uint8Array(0);
@@ -232,7 +232,7 @@ export async function decryptChunkRangeTfenc1(
   let writePos = 0;
 
   for (let frameIdx = firstFrameIdx; frameIdx <= lastFrameIdx; frameIdx++) {
-    const cStart = TFENC1_HEADER_SIZE + frameIdx * cipherFrameSize;
+    const cStart = PFENC1_HEADER_SIZE + frameIdx * cipherFrameSize;
     const isFinal = frameIdx === totalFrames - 1;
     const cEnd = isFinal ? fullCiphertext.length : cStart + cipherFrameSize;
     const frameCipher = fullCiphertext.subarray(cStart, cEnd);
@@ -256,25 +256,25 @@ export async function decryptChunkRangeTfenc1(
 }
 
 /**
- * Partial-Frame Seek Decryption for TFENC1:
+ * Partial-Frame Seek Decryption for PFENC1:
  * Decrypts ONLY the exact ciphertext frames `[plan.cipherStart .. plan.cipherEnd]` fetched via HTTP/MTProto Range
- * alongside the 32-byte TFENC1 header, without ever downloading the full 16 MiB–2 GiB Telegram chunk!
+ * alongside the 32-byte PFENC1 header, without ever downloading the full 16 MiB–2 GiB Telegram chunk!
  */
-export async function decryptTfenc1PartialFrames(params: {
+export async function decryptPfenc1PartialFrames(params: {
   dekBytes: Uint8Array;
   header32: Uint8Array;
   partialCipherFrames: Uint8Array;
   plaintextTotalSize: number;
-  ctx: TfencContext;
+  ctx: PfencContext;
   rangeStart: number;
   rangeEndInclusive: number;
 }): Promise<Uint8Array> {
-  if (params.header32.length < TFENC1_HEADER_SIZE) {
-    throw new Error("TFENC1 header shorter than 32 bytes");
+  if (params.header32.length < PFENC1_HEADER_SIZE) {
+    throw new Error("PFENC1 header shorter than 32 bytes");
   }
   for (let i = 0; i < 4; i++) {
-    if (params.header32[i] !== TFENC1_HEADER_MAGIC[i]) {
-      throw new Error("Invalid TFENC1 header magic");
+    if (params.header32[i] !== PFENC1_HEADER_MAGIC[i]) {
+      throw new Error("Invalid PFENC1 header magic");
     }
   }
   const frameSize = new DataView(
@@ -289,13 +289,13 @@ export async function decryptTfenc1PartialFrames(params: {
   const end = Math.min(params.plaintextTotalSize - 1, params.rangeEndInclusive);
   if (start > end) return new Uint8Array(0);
 
-  const plan = planTfenc1CipherRange(start, end, params.plaintextTotalSize, frameSize);
+  const plan = planPfenc1CipherRange(start, end, params.plaintextTotalSize, frameSize);
   const totalFrames = Math.max(1, Math.ceil(params.plaintextTotalSize / frameSize));
-  const cipherFrameSize = frameSize + TFENC1_GCM_TAG_BYTES;
+  const cipherFrameSize = frameSize + PFENC1_GCM_TAG_BYTES;
   const expectedPartialLen = plan.cipherEnd - plan.cipherStart + 1;
   if (params.partialCipherFrames.length < expectedPartialLen) {
     throw new Error(
-      `TFENC1 partial ciphertext truncated (${params.partialCipherFrames.length} < ${expectedPartialLen})`,
+      `PFENC1 partial ciphertext truncated (${params.partialCipherFrames.length} < ${expectedPartialLen})`,
     );
   }
 

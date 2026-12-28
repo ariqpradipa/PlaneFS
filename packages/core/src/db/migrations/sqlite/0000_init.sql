@@ -1,5 +1,5 @@
--- TeleFS Initial SQLite / Cloudflare D1 Migration (0000_init.sql)
--- Includes Better Auth v1.7.x core + plugin tables AND TeleFS S3 + Telegram storage tables.
+-- PlaneFS Initial SQLite / Cloudflare D1 Migration (0000_init.sql)
+-- Includes Better Auth v1.7.x core + plugin tables AND PlaneFS S3 + Telegram storage tables.
 
 CREATE TABLE IF NOT EXISTS user (
   id TEXT PRIMARY KEY NOT NULL,
@@ -214,7 +214,7 @@ CREATE TABLE IF NOT EXISTS rate_limit (
 );
 
 -- ============================================================================
--- TeleFS Core Domain Tables
+-- PlaneFS Core Domain Tables
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS system_settings (
@@ -374,7 +374,7 @@ CREATE TABLE IF NOT EXISTS chunks (
   chunk_hash TEXT PRIMARY KEY NOT NULL,
   plaintext_size INTEGER NOT NULL,
   stored_size INTEGER NOT NULL,
-  cipher_spec TEXT NOT NULL DEFAULT 'TFENC1-AES256GCM',
+  cipher_spec TEXT NOT NULL DEFAULT 'PFENC1-AES256GCM',
   frame_size INTEGER NOT NULL DEFAULT 65536,
   ref_count INTEGER NOT NULL DEFAULT 1,
   status TEXT NOT NULL DEFAULT 'active',

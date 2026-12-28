@@ -4,7 +4,7 @@ import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 
 export default defineConfig({
-  base: "/_telefs/",
+  base: "/_planefs/",
   plugins: [react(), tailwindcss()],
   resolve: {
     alias: {
@@ -14,7 +14,7 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: {
-      "/_telefs/api": {
+      "/_planefs/api": {
         target: "http://localhost:9000",
         changeOrigin: true,
       },

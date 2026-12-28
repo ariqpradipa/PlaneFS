@@ -1,4 +1,4 @@
-# TeleFS Cloudflare Workers Local Development Secrets (.dev.vars)
+# PlaneFS Cloudflare Workers Local Development Secrets (.dev.vars)
 # Copy to .dev.vars and replace with secure random values (`openssl rand -hex 32`)
 
 BETTER_AUTH_SECRET=replace-with-32-byte-random-secret-key-at-least-32-chars
@@ -14,7 +14,7 @@ S3_BASE_DOMAINS=localhost:8787
 # VITE_TURNSTILE_SITE_KEY=
 
 # Optional: External VPS Rust Processor (works even on Cloudflare Free!)
-# TELEFS_ENGINE_URL=https://engine.yourdomain.com
+# PLANEFS_ENGINE_URL=https://engine.yourdomain.com
 
 # Optional: Telegram OIDC Login (from @BotFather)
 # TELEGRAM_OIDC_CLIENT_ID=

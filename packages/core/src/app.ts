@@ -1,21 +1,21 @@
 // Unified Zero-Collision Hono Application Factory for BOTH Cloudflare Workers and Self-Hosted Bun Docker
-// Guarantees 0% collision between S3 buckets (RFC 1123 forbids underscores) and Console/Auth/API (/_telefs/*).
+// Guarantees 0% collision between S3 buckets (RFC 1123 forbids underscores) and Console/Auth/API (/_planefs/*).
 
-import type { DeploymentProfile, SystemStatusDTO } from "@telefs/contracts";
+import type { DeploymentProfile, SystemStatusDTO } from "@planefs/contracts";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { createManagementApi } from "./api/management.js";
-import { type BetterAuthSecondaryStorage, createTelefsAuth } from "./auth/create-auth.js";
-import { normalizeMasterKey } from "./crypto/tfenc.js";
+import { type BetterAuthSecondaryStorage, createPlanefsAuth } from "./auth/create-auth.js";
+import { normalizeMasterKey } from "./crypto/pfenc.js";
 import * as sqliteSchema from "./db/schema.sqlite.js";
-import { createTelefsMcpRouter } from "./mcp/server.js";
+import { createPlanefsMcpRouter } from "./mcp/server.js";
 import { createMediaStreamRouter } from "./media/stream-router.js";
 import { createS3Handler } from "./s3/router.js";
 import { appendSignedAuditLog, applyHttpSecurityHeaders, isTrustedCsrfOrigin } from "./security/hardening.js";
-import { type EdgeCacheAdapter, type MicroR2Adapter, TelefsStorageEngine } from "./storage/engine.js";
+import { type EdgeCacheAdapter, type MicroR2Adapter, PlanefsStorageEngine } from "./storage/engine.js";
 import type { BotPoolCoordinator, TelegramTransport } from "./telegram/types.js";
 
-export interface TelefsAppOptions {
+export interface PlanefsAppOptions {
   db: any;
   dialect: "sqlite" | "pg";
   authSchema?: Record<string, any>;
@@ -38,7 +38,7 @@ export interface TelefsAppOptions {
   githubOAuth?: { clientId: string; clientSecret: string };
   googleOAuth?: { clientId: string; clientSecret: string };
   cfAccessOidc?: { teamDomain: string; clientId: string; clientSecret: string };
-  /** Serves /_telefs/* static SPA files & /_telefs/index.html fallback */
+  /** Serves /_planefs/* static SPA files & /_planefs/index.html fallback */
   serveConsoleSpa?: (req: Request) => Promise<Response>;
 }
 
@@ -66,7 +66,7 @@ function hasS3Auth(req: Request): boolean {
   return url.searchParams.has("X-Amz-Algorithm") || url.searchParams.has("AWSAccessKeyId");
 }
 
-export function createTelefsApp(opts: TelefsAppOptions) {
+export function createPlanefsApp(opts: PlanefsAppOptions) {
   const masterKeyPromise = normalizeMasterKey(opts.masterEncryptionKey);
 
   const writeSignedAudit = async (ev: {
@@ -96,7 +96,7 @@ export function createTelefsApp(opts: TelefsAppOptions) {
     }
   };
 
-  const auth = createTelefsAuth({
+  const auth = createPlanefsAuth({
     db: opts.db,
     dialect: opts.dialect,
     authSchema: opts.authSchema ?? sqliteSchema.authSchemaSqlite,
@@ -114,7 +114,7 @@ export function createTelefsApp(opts: TelefsAppOptions) {
     onAuditEvent: writeSignedAudit,
   });
 
-  const engine = new TelefsStorageEngine({
+  const engine = new PlanefsStorageEngine({
     db: opts.db,
     masterEncryptionKey: opts.masterEncryptionKey,
     defaultTransport: opts.transport,
@@ -162,7 +162,7 @@ export function createTelefsApp(opts: TelefsAppOptions) {
     deploymentProfile: opts.deploymentProfile,
   });
 
-  const mcpRouter = createTelefsMcpRouter({
+  const mcpRouter = createPlanefsMcpRouter({
     db: opts.db,
     auth,
     engine,
@@ -184,7 +184,7 @@ export function createTelefsApp(opts: TelefsAppOptions) {
   });
 
   // Strict CSRF Origin verification on all state-changing Management API requests authenticated via session cookie
-  app.use("/_telefs/api/v1/*", async (c, next) => {
+  app.use("/_planefs/api/v1/*", async (c, next) => {
     if (!isTrustedCsrfOrigin(c.req.raw, opts.baseURL)) {
       return c.json({ error: "CSRF origin validation failed" }, 403);
     }
@@ -193,7 +193,7 @@ export function createTelefsApp(opts: TelefsAppOptions) {
 
   // CORS for Management API & Better Auth (supports separate Vite dev origin during local dev)
   app.use(
-    "/_telefs/api/*",
+    "/_planefs/api/*",
     cors({
       origin: (origin, c) => {
         if (!origin) return "";
@@ -225,53 +225,53 @@ export function createTelefsApp(opts: TelefsAppOptions) {
     await next();
   });
 
-  // 0. Health check endpoint (registered before /_telefs/* SPA catch-all for Docker & Cloudflare monitors!)
-  app.get("/_telefs/healthz", (c) =>
+  // 0. Health check endpoint (registered before /_planefs/* SPA catch-all for Docker & Cloudflare monitors!)
+  app.get("/_planefs/healthz", (c) =>
     c.json({
       ok: true,
-      service: "telefs",
+      service: "planefs",
       profile: opts.deploymentProfile,
       transportMode: opts.capabilities.transportMode,
       ts: Date.now(),
     }),
   );
 
-  // 1. Better Auth routes (/_telefs/api/auth/*)
-  app.on(["GET", "POST", "OPTIONS"], "/_telefs/api/auth/*", (c) => {
+  // 1. Better Auth routes (/_planefs/api/auth/*)
+  app.on(["GET", "POST", "OPTIONS"], "/_planefs/api/auth/*", (c) => {
     return auth.handler(c.req.raw);
   });
 
-  // 2. TeleFS Management REST API (/_telefs/api/v1/*)
-  app.route("/_telefs/api/v1", mgmtApi);
+  // 2. PlaneFS Management REST API (/_planefs/api/v1/*)
+  app.route("/_planefs/api/v1", mgmtApi);
 
-  // 2.5 High-Speed Media Streaming Gateway (/_telefs/stream/:bucket/* — Video, Audio, HLS, DASH, VLC/MPV)
-  app.route("/_telefs/stream", mediaStreamRouter);
+  // 2.5 High-Speed Media Streaming Gateway (/_planefs/stream/:bucket/* — Video, Audio, HLS, DASH, VLC/MPV)
+  app.route("/_planefs/stream", mediaStreamRouter);
 
-  // 2.6 Enterprise Scoped Streamable HTTP MCP Server (/_telefs/mcp)
-  app.route("/_telefs/mcp", mcpRouter);
+  // 2.6 Enterprise Scoped Streamable HTTP MCP Server (/_planefs/mcp)
+  app.route("/_planefs/mcp", mcpRouter);
 
-  // 3. Console SPA (/_telefs & /_telefs/*)
-  app.get("/_telefs", async (c) => {
+  // 3. Console SPA (/_planefs & /_planefs/*)
+  app.get("/_planefs", async (c) => {
     if (opts.serveConsoleSpa) {
       return await opts.serveConsoleSpa(c.req.raw);
     }
-    return c.redirect("/_telefs/", 302);
+    return c.redirect("/_planefs/", 302);
   });
-  app.get("/_telefs/*", async (c) => {
+  app.get("/_planefs/*", async (c) => {
     if (opts.serveConsoleSpa) {
       return await opts.serveConsoleSpa(c.req.raw);
     }
     return c.html(
-      `<!doctype html><html><body style="font-family:system-ui;padding:2rem;background:#0a0a0a;color:#fafafa"><h1>TeleFS API Running</h1><p>Build the Console UI with <code>pnpm build:web</code> to serve the shadcn/ui dashboard at <code>/_telefs/</code>.</p></body></html>`,
+      `<!doctype html><html><body style="font-family:system-ui;padding:2rem;background:#0a0a0a;color:#fafafa"><h1>PlaneFS API Running</h1><p>Build the Console UI with <code>pnpm build:web</code> to serve the shadcn/ui dashboard at <code>/_planefs/</code>.</p></body></html>`,
     );
   });
 
   // 4. Root browser icon probes (/favicon.ico, /favicon.svg, /apple-touch-icon.png) without S3 auth -> serve Console icon
   const ROOT_ICON_MAP: Record<string, string> = {
-    "/favicon.ico": "/_telefs/favicon.ico",
-    "/favicon.svg": "/_telefs/favicon.svg",
-    "/apple-touch-icon.png": "/_telefs/apple-touch-icon.png",
-    "/apple-touch-icon-precomposed.png": "/_telefs/apple-touch-icon.png",
+    "/favicon.ico": "/_planefs/favicon.ico",
+    "/favicon.svg": "/_planefs/favicon.svg",
+    "/apple-touch-icon.png": "/_planefs/apple-touch-icon.png",
+    "/apple-touch-icon-precomposed.png": "/_planefs/apple-touch-icon.png",
   };
   for (const [rootPath, consoleAssetPath] of Object.entries(ROOT_ICON_MAP)) {
     app.get(rootPath, async (c) => {
@@ -287,7 +287,7 @@ export function createTelefsApp(opts: TelefsAppOptions) {
   // 5. Plain browser visit to "/" without S3 auth -> redirect smoothly to Console UI!
   app.get("/", async (c) => {
     if (isBrowserNavigation(c.req.raw) && !hasS3Auth(c.req.raw)) {
-      return c.redirect("/_telefs/", 302);
+      return c.redirect("/_planefs/", 302);
     }
     return await s3Handler(c);
   });

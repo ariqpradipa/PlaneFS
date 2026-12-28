@@ -7,9 +7,9 @@ export interface S3SnippetParams {
 }
 
 export function buildS3Snippets(params: S3SnippetParams) {
-  const endpoint = (params.endpoint || "https://s3.telefs.example.com").replace(/\/$/, "");
+  const endpoint = (params.endpoint || "https://s3.planefs.example.com").replace(/\/$/, "");
   const region = params.region || "auto";
-  const ak = params.accessKeyId || "TFS_YOUR_ACCESS_KEY_ID";
+  const ak = params.accessKeyId || "PFS_YOUR_ACCESS_KEY_ID";
   const sk = params.secretAccessKey || "YOUR_SECRET_ACCESS_KEY";
   const bucket = params.bucket || "my-bucket";
 
@@ -17,21 +17,21 @@ export function buildS3Snippets(params: S3SnippetParams) {
     awsCli: {
       title: "AWS CLI v2 (~/.aws/credentials & command)",
       language: "bash",
-      code: `# 1. Configure a dedicated TeleFS profile
-aws configure set aws_access_key_id "${ak}" --profile telefs
-aws configure set aws_secret_access_key "${sk}" --profile telefs
-aws configure set region "${region}" --profile telefs
-aws configure set s3.addressing_style path --profile telefs
+      code: `# 1. Configure a dedicated PlaneFS profile
+aws configure set aws_access_key_id "${ak}" --profile planefs
+aws configure set aws_secret_access_key "${sk}" --profile planefs
+aws configure set region "${region}" --profile planefs
+aws configure set s3.addressing_style path --profile planefs
 
 # 2. List buckets and sync files to Telegram-backed S3
-aws --profile telefs --endpoint-url "${endpoint}" s3 ls
-aws --profile telefs --endpoint-url "${endpoint}" s3 cp ./archive.tar.zst s3://${bucket}/backups/archive.tar.zst
-aws --profile telefs --endpoint-url "${endpoint}" s3 sync ./media s3://${bucket}/media/`,
+aws --profile planefs --endpoint-url "${endpoint}" s3 ls
+aws --profile planefs --endpoint-url "${endpoint}" s3 cp ./archive.tar.zst s3://${bucket}/backups/archive.tar.zst
+aws --profile planefs --endpoint-url "${endpoint}" s3 sync ./media s3://${bucket}/media/`,
     },
     rclone: {
       title: "~/.config/rclone/rclone.conf",
       language: "ini",
-      code: `[telefs]
+      code: `[planefs]
 type = s3
 provider = Other
 access_key_id = ${ak}
@@ -44,8 +44,8 @@ upload_concurrency = 4
 no_check_bucket = true
 
 # Test mount or copy:
-# rclone ls telefs:${bucket}
-# rclone copy ./photos telefs:${bucket}/photos --progress`,
+# rclone ls planefs:${bucket}
+# rclone copy ./photos planefs:${bucket}/photos --progress`,
     },
     restic: {
       title: "Restic Encrypted Backup Repository",
@@ -83,13 +83,13 @@ s3.upload_file("dataset.parquet", "${bucket}", "datasets/dataset.parquet")`,
       title: "s3fs-fuse (Linux / macOS Mount)",
       language: "bash",
       code: `# Store credentials securely
-echo "${ak}:${sk}" > ~/.passwd-telefs
-chmod 600 ~/.passwd-telefs
+echo "${ak}:${sk}" > ~/.passwd-planefs
+chmod 600 ~/.passwd-planefs
 
-# Mount TeleFS bucket as a local POSIX filesystem
+# Mount PlaneFS bucket as a local POSIX filesystem
 mkdir -p ~/mnt/${bucket}
 s3fs ${bucket} ~/mnt/${bucket} \\
-  -o passwd_file=~/.passwd-telefs \\
+  -o passwd_file=~/.passwd-planefs \\
   -o url=${endpoint} \\
   -o use_path_request_style \\
   -o multipart_size=16 \\
@@ -114,14 +114,14 @@ export function buildVpsProcessorCompose(jwksUrl: string): string {
   return `# Deploy this on any $3-5/mo VPS to unlock 2 GiB/chunk MTProto streaming,
 # zero-CPU-limit uploads, and 1 KiB exact Range seeking behind Cloudflare Free!
 services:
-  telefs-engine:
-    image: ghcr.io/telefs/telefs-engine:latest
+  planefs-engine:
+    image: ghcr.io/planefs/planefs-engine:latest
     restart: unless-stopped
     environment:
       PORT: "8080"
-      RUST_LOG: "info,telefs_engine=debug"
+      RUST_LOG: "info,planefs_engine=debug"
       # Verifies short-lived EdDSA JWTs minted by Better Auth on your Control Plane
-      TELEFS_JWKS_URL: "${jwksUrl}"
+      PLANEFS_JWKS_URL: "${jwksUrl}"
       # Optional: Telegram MTProto credentials from https://my.telegram.org
       TELEGRAM_API_ID: "\${TELEGRAM_API_ID:-}"
       TELEGRAM_API_HASH: "\${TELEGRAM_API_HASH:-}"
@@ -135,10 +135,10 @@ services:
     environment:
       TUNNEL_TOKEN: "\${CLOUDFLARE_TUNNEL_TOKEN}"
     depends_on:
-      - telefs-engine
+      - planefs-engine
 
 # Next steps:
 # 1. Point your Cloudflare Tunnel public hostname (e.g. https://engine-eu.yourdomain.com)
-#    to http://telefs-engine:8080 and protect it with a Cloudflare Access Service Token.
-# 2. Register https://engine-eu.yourdomain.com in TeleFS -> Super Admin -> Processor Nodes.`;
+#    to http://planefs-engine:8080 and protect it with a Cloudflare Access Service Token.
+# 2. Register https://engine-eu.yourdomain.com in PlaneFS -> Super Admin -> Processor Nodes.`;
 }

@@ -1,5 +1,5 @@
 {
-  "name": "@telefs/core",
+  "name": "@planefs/core",
   "version": "0.1.0",
   "license": "GPL-3.0-only",
   "private": true,
@@ -18,7 +18,7 @@
     "@better-auth/passkey": "1.7.32",
     "@better-auth/sso": "1.7.32",
     "@noble/post-quantum": "^0.8.1",
-    "@telefs/contracts": "workspace:*",
+    "@planefs/contracts": "workspace:*",
     "better-auth": "1.7.32",
     "drizzle-orm": "^0.45.4",
     "fast-xml-parser": "^5.12.2",

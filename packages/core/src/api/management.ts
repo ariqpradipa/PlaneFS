@@ -1,4 +1,4 @@
-// Internal TeleFS Management REST API (/_telefs/api/v1/*) + Live SSE Telemetry Stream
+// Internal PlaneFS Management REST API (/_planefs/api/v1/*) + Live SSE Telemetry Stream
 // Authenticated via Better Auth sessions (cookie or CLI Bearer) OR @better-auth/api-key REST tokens.
 // Uses disableCookieCache: true on sensitive mutations for immediate revocation & ban enforcement!
 
@@ -15,10 +15,10 @@ import {
   type SystemStatusDTO,
   updateQuotaSchema,
   updateSystemSettingsSchema,
-} from "@telefs/contracts";
+} from "@planefs/contracts";
 import { and, asc, desc, eq, inArray, isNull, like, sql } from "drizzle-orm";
 import { Hono } from "hono";
-import type { TelefsAuth } from "../auth/create-auth.js";
+import type { PlanefsAuth } from "../auth/create-auth.js";
 import {
   type BucketOperationPermission,
   canManageWorkspace,
@@ -41,7 +41,7 @@ import {
   normalizeMasterKey,
   unwrapKeyBytes,
   wrapKeyBytes,
-} from "../crypto/tfenc.js";
+} from "../crypto/pfenc.js";
 import * as schema from "../db/schema.sqlite.js";
 import { generatePresignedUrl } from "../s3/sigv4.js";
 import {
@@ -50,7 +50,7 @@ import {
   verifyAuditLogChain,
 } from "../security/hardening.js";
 import { detectMediaKind, isHlsPlaylistKey, resolveStreamingContentType, signStreamToken } from "../media/mime.js";
-import { S3DomainError, type TelefsStorageEngine } from "../storage/engine.js";
+import { S3DomainError, type PlanefsStorageEngine } from "../storage/engine.js";
 import { RustEngineTransport } from "../telegram/engine-client.js";
 import type { DecryptedBot, StorageChannelInfo } from "../telegram/types.js";
 import {
@@ -79,8 +79,8 @@ import {
 
 export interface ManagementApiDeps {
   db: any;
-  auth: TelefsAuth;
-  engine: TelefsStorageEngine;
+  auth: PlanefsAuth;
+  engine: PlanefsStorageEngine;
   masterEncryptionKey: string;
   baseURL: string;
   s3Region: string;
@@ -180,16 +180,16 @@ export function createManagementApi(deps: ManagementApiDeps) {
     return c.json({
       openapi: "3.1.0",
       info: {
-        title: "TeleFS Enterprise Management & MCP Control Plane API",
+        title: "PlaneFS Enterprise Management & MCP Control Plane API",
         version: "0.1.0",
         description:
-          "Zero-trust, three-tier RBAC (instance_admin, workspace_admin, member) Management REST API and Streamable HTTP MCP Server for TeleFS S3-compatible Telegram storage.",
+          "Zero-trust, three-tier RBAC (instance_admin, workspace_admin, member) Management REST API and Streamable HTTP MCP Server for PlaneFS S3-compatible Telegram storage.",
       },
-      servers: [{ url: `${origin}/_telefs/api/v1` }],
-      "x-telefs-mcp": {
-        endpoint: `${origin}/_telefs/mcp`,
+      servers: [{ url: `${origin}/_planefs/api/v1` }],
+      "x-planefs-mcp": {
+        endpoint: `${origin}/_planefs/mcp`,
         protocolVersions: ["2025-03-26", "2024-11-05"],
-        authHeaders: ["Authorization: Bearer tfs_mcp_<token>", "x-api-key: tfs_mcp_<token>"],
+        authHeaders: ["Authorization: Bearer pfs_mcp_<token>", "x-api-key: pfs_mcp_<token>"],
         tiers: ["instance_admin", "workspace_admin", "member"],
       },
       paths: {
@@ -486,9 +486,9 @@ export function createManagementApi(deps: ManagementApiDeps) {
           id: "bot_demo_primary",
           poolId: pool.id,
           label: "Demo Storage Bot #1",
-          username: "telefs_demo_bot",
+          username: "planefs_demo_bot",
           telegramBotId: "100001",
-          encToken: await encryptSecretString(masterKey, "100001:DEMO_BOT_TOKEN_TELEFS", 1),
+          encToken: await encryptSecretString(masterKey, "100001:DEMO_BOT_TOKEN_PLANEFS", 1),
           tokenHint: "100001:...LEFS",
           enabled: true,
           weight: 10,
@@ -1288,7 +1288,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
       .split("/")
       .map((s) => encodeURIComponent(s))
       .join("/");
-    const streamUrl = `${reqOrigin}/_telefs/stream/${encodeURIComponent(bucket.name)}/${encodedKey}?token=${encodeURIComponent(token)}`;
+    const streamUrl = `${reqOrigin}/_planefs/stream/${encodeURIComponent(bucket.name)}/${encodedKey}?token=${encodeURIComponent(token)}`;
     const thumbnailUrl = `${streamUrl}&thumb=1`;
     const downloadUrl = `${streamUrl}&download=1`;
     const expiresAt = new Date(Date.now() + expiresSeconds * 1000).toISOString();
@@ -1606,7 +1606,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
 
     return c.json({
       keys: rows
-        .filter((k: any) => !String(k.label || "").startsWith("__telefs_"))
+        .filter((k: any) => !String(k.label || "").startsWith("__planefs_"))
         .map((k: any) => ({
           accessKeyId: k.accessKeyId,
           label: k.label,
@@ -1802,7 +1802,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
         lastCheckedAt: n.lastCheckedAt,
         hasCfAccessAuth: Boolean(n.encCfAccessId),
       })),
-      jwksUrl: `${deps.baseURL.replace(/\/$/, "")}/_telefs/api/auth/jwks`,
+      jwksUrl: `${deps.baseURL.replace(/\/$/, "")}/_planefs/api/auth/jwks`,
     });
   });
 
@@ -1938,8 +1938,8 @@ export function createManagementApi(deps: ManagementApiDeps) {
     const nextVer = Number(settings.kekVersion ?? 1) + 1;
     const masterKey = await masterKeyPromise;
 
-    // Crypto-agile re-wrapping: transparently upgrades every tfk1 or older tfk2 secret envelope
-    // into a fresh NIST FIPS 203 ML-KEM-768 + AES-256-GCM hybrid `tfk2` envelope at nextVer
+    // Crypto-agile re-wrapping: transparently upgrades every pfk1 or older pfk2 secret envelope
+    // into a fresh NIST FIPS 203 ML-KEM-768 + AES-256-GCM hybrid `pfk2` envelope at nextVer
     // with ZERO Telegram chunk re-uploads and ZERO downtime!
     let rotated = 0;
 
@@ -2006,13 +2006,13 @@ export function createManagementApi(deps: ManagementApiDeps) {
       .where(eq(schema.systemSettings.id, 1));
     await logAudit(principal, "security:rotate_kek_pqc", `v${nextVer}`, "ok", {
       rotated,
-      envelopeScheme: "tfk2:mlkem768-aes256gcm",
+      envelopeScheme: "pfk2:mlkem768-aes256gcm",
     });
-    return c.json({ ok: true, kekVersion: nextVer, rotated, envelopeScheme: "tfk2:mlkem768-aes256gcm" });
+    return c.json({ ok: true, kekVersion: nextVer, rotated, envelopeScheme: "pfk2:mlkem768-aes256gcm" });
   });
 
   // ==========================================================================
-  // 9. REAL-TIME SSE STREAM (/_telefs/api/v1/events)
+  // 9. REAL-TIME SSE STREAM (/_planefs/api/v1/events)
   // ==========================================================================
   api.get("/events", async (c) => {
     const principal = await requireAuth(c.req.raw);
@@ -2056,7 +2056,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
     if (err instanceof S3DomainError) {
       return c.json({ error: err.message, code: err.code }, err.status as any);
     }
-    console.error("[TeleFS Management API Error]", err);
+    console.error("[PlaneFS Management API Error]", err);
     return c.json({ error: err.message || "Internal Server Error" }, 500);
   });
 

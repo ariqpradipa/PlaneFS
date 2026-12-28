@@ -286,7 +286,7 @@ export function TelegramView({ isAdmin }: TelegramViewProps) {
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `telefs-metadata-${new Date().toISOString().slice(0, 10)}.json`;
+      a.download = `planefs-metadata-${new Date().toISOString().slice(0, 10)}.json`;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
@@ -333,7 +333,7 @@ export function TelegramView({ isAdmin }: TelegramViewProps) {
           ))}
         </div>
       ) : pools.length > 0 ? (
-        <div className="telefs-stagger grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+        <div className="planefs-stagger grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
           {pools.map((p) => (
             <Card key={p.id} size="sm" className="hover:ring-foreground/20">
               <CardHeader className="pb-1">
@@ -613,7 +613,7 @@ export function TelegramView({ isAdmin }: TelegramViewProps) {
                   Zero-Lock-In Disaster Recovery
                 </CardTitle>
                 <CardDescription>
-                  Pin a TFENC1-encrypted portable snapshot of your entire D1/SQLite/PostgreSQL metadata index directly
+                  Pin a PFENC1-encrypted portable snapshot of your entire D1/SQLite/PostgreSQL metadata index directly
                   into your Telegram Manifest channel, or download an offline portable JSON archive.
                 </CardDescription>
               </CardHeader>
@@ -807,7 +807,7 @@ export function TelegramView({ isAdmin }: TelegramViewProps) {
                 <FieldLabel htmlFor="ch-title">Channel Title</FieldLabel>
                 <Input
                   id="ch-title"
-                  placeholder="TeleFS Primary Vault"
+                  placeholder="PlaneFS Primary Vault"
                   value={chTitle}
                   onChange={(e) => setChTitle(e.target.value)}
                   required
@@ -948,7 +948,7 @@ export function TelegramView({ isAdmin }: TelegramViewProps) {
           <AlertDialogHeader>
             <AlertDialogTitle>Remove channel &quot;{deleteChannel?.title}&quot;?</AlertDialogTitle>
             <AlertDialogDescription>
-              Removing a channel stops TeleFS from routing new chunks to it. Messages inside Telegram are not deleted.
+              Removing a channel stops PlaneFS from routing new chunks to it. Messages inside Telegram are not deleted.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

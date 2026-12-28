@@ -27,28 +27,28 @@ pub struct AuthConfig {
 
 impl AuthConfig {
     pub fn from_env() -> Self {
-        let is_production = std::env::var("TELEFS_ENV")
+        let is_production = std::env::var("PLANEFS_ENV")
             .or_else(|_| std::env::var("RUST_ENV"))
             .or_else(|_| std::env::var("NODE_ENV"))
             .map(|v| v.trim().eq_ignore_ascii_case("production"))
             .unwrap_or(false);
-        let raw_dev_no_auth = std::env::var("TELEFS_DEV_NO_AUTH")
+        let raw_dev_no_auth = std::env::var("PLANEFS_DEV_NO_AUTH")
             .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(false);
         if raw_dev_no_auth && is_production {
-            panic!("SECURITY FATAL: TELEFS_DEV_NO_AUTH cannot be enabled when TELEFS_ENV/RUST_ENV/NODE_ENV=production");
+            panic!("SECURITY FATAL: PLANEFS_DEV_NO_AUTH cannot be enabled when PLANEFS_ENV/RUST_ENV/NODE_ENV=production");
         }
         let dev_no_auth = raw_dev_no_auth;
-        let jwks_url = std::env::var("TELEFS_JWKS_URL")
+        let jwks_url = std::env::var("PLANEFS_JWKS_URL")
             .ok()
             .filter(|v| !v.trim().is_empty());
-        let issuer = std::env::var("TELEFS_JWT_ISSUER")
+        let issuer = std::env::var("PLANEFS_JWT_ISSUER")
             .ok()
             .filter(|v| !v.trim().is_empty());
-        let audience = std::env::var("TELEFS_JWT_AUDIENCE")
+        let audience = std::env::var("PLANEFS_JWT_AUDIENCE")
             .ok()
             .filter(|v| !v.trim().is_empty());
-        let ttl_secs = std::env::var("TELEFS_JWKS_TTL_SECS")
+        let ttl_secs = std::env::var("PLANEFS_JWKS_TTL_SECS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(300);
@@ -322,10 +322,10 @@ pub async fn require_auth(
             next.run(req).await
         }
         Err(AuthError::NotConfigured) => {
-            warn!("TELEFS_JWKS_URL is not configured and TELEFS_DEV_NO_AUTH is disabled");
+            warn!("PLANEFS_JWKS_URL is not configured and PLANEFS_DEV_NO_AUTH is disabled");
             (
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "error": "Engine auth not configured (set TELEFS_JWKS_URL or TELEFS_DEV_NO_AUTH=1)" })),
+                Json(json!({ "error": "Engine auth not configured (set PLANEFS_JWKS_URL or PLANEFS_DEV_NO_AUTH=1)" })),
             )
                 .into_response()
         }
@@ -372,7 +372,7 @@ mod tests {
                 "kty": "OKP",
                 "crv": "Ed25519",
                 "alg": "EdDSA",
-                "kid": "telefs-test-ed25519",
+                "kid": "planefs-test-ed25519",
                 "x": x_b64
             }]
         }))
@@ -383,7 +383,7 @@ mod tests {
             AuthConfig {
                 jwks_url: None,
                 dev_no_auth: false,
-                issuer: Some("https://telefs.example.com".to_string()),
+                issuer: Some("https://planefs.example.com".to_string()),
                 audience: None,
                 jwks_cache_ttl: Duration::from_secs(300),
             },
@@ -395,16 +395,16 @@ mod tests {
             .as_secs();
 
         let mut header = Header::new(Algorithm::EdDSA);
-        header.kid = Some("telefs-test-ed25519".to_string());
+        header.kid = Some("planefs-test-ed25519".to_string());
 
         let enc_key = EncodingKey::from_ed_der(&pkcs8_der);
         let valid_token = encode(
             &header,
             &VerifiedClaims {
                 sub: Some("user_123".to_string()),
-                iss: Some("https://telefs.example.com".to_string()),
+                iss: Some("https://planefs.example.com".to_string()),
                 exp: Some(now + 300),
-                email: Some("admin@telefs.dev".to_string()),
+                email: Some("admin@planefs.dev".to_string()),
                 role: Some("admin".to_string()),
             },
             &enc_key,
@@ -420,7 +420,7 @@ mod tests {
             &header,
             &VerifiedClaims {
                 sub: Some("user_123".to_string()),
-                iss: Some("https://telefs.example.com".to_string()),
+                iss: Some("https://planefs.example.com".to_string()),
                 exp: Some(now - 120),
                 email: None,
                 role: None,

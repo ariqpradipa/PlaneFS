@@ -3,7 +3,7 @@
 // (including 2025+ STREAMING-*-TRAILER + CRC32/CRC32C/CRC64NVME), Zero-Copy Multipart & Copy, Versioning, CORS,
 // Tagging, Lifecycle, Bucket Policies, Object Lock WORM, SSE-S3/SSE-C, and Telegram FloodWait -> 503 SlowDown.
 
-import type { DeploymentProfile } from "@telefs/contracts";
+import type { DeploymentProfile } from "@planefs/contracts";
 import { and, asc, desc, eq, gt, like, sql } from "drizzle-orm";
 import type { Context } from "hono";
 import {
@@ -26,7 +26,7 @@ import {
   timingSafeEqualString,
 } from "../crypto/hash.js";
 import * as schema from "../db/schema.sqlite.js";
-import { S3DomainError, type TelefsStorageEngine } from "../storage/engine.js";
+import { S3DomainError, type PlanefsStorageEngine } from "../storage/engine.js";
 import { TelegramFloodWaitError } from "../telegram/types.js";
 import { isStreamableMediaKey, resolveStreamingContentType } from "../media/mime.js";
 import { decodeAwsChunkedPayload, stripAwsChunkedEncoding } from "./aws-chunked.js";
@@ -58,7 +58,7 @@ import {
 } from "./xml.js";
 
 export interface S3GatewayOptions {
-  engine: TelefsStorageEngine;
+  engine: PlanefsStorageEngine;
   masterEncryptionKey: string;
   region?: string;
   baseDomains?: string[];
@@ -255,13 +255,13 @@ export function createS3Handler(opts: S3GatewayOptions) {
     const method = req.method.toUpperCase();
     const url = new URL(req.url);
     const requestId = generateRequestId();
-    const hostId = bytesToBase64(new TextEncoder().encode(`telefs-${requestId}`));
+    const hostId = bytesToBase64(new TextEncoder().encode(`planefs-${requestId}`));
 
     const baseHeaders = () => {
       const h = new Headers();
       h.set("x-amz-request-id", requestId);
       h.set("x-amz-id-2", hostId);
-      h.set("server", "TeleFS");
+      h.set("server", "PlaneFS");
       h.set("date", formatHttpDate(Date.now()));
       return h;
     };
@@ -742,7 +742,7 @@ export function createS3Handler(opts: S3GatewayOptions) {
         if (sp.has("acl")) {
           if (!authorizeBucket(bucket, "read", "s3:GetBucketAcl")) return errorResp("AccessDenied", "Access Denied", 403);
           if (method === "PUT") return new Response(null, { status: 200, headers: baseHeaders() });
-          return xmlResp(buildAclShimXml(bucket.ownerOrgId ?? bucket.ownerUserId, "telefs-owner"));
+          return xmlResp(buildAclShimXml(bucket.ownerOrgId ?? bucket.ownerUserId, "planefs-owner"));
         }
 
         if (sp.has("encryption")) {
@@ -1172,7 +1172,7 @@ export function createS3Handler(opts: S3GatewayOptions) {
               size: row.size,
               storageClass: row.storageClass,
               ownerId: bucket.ownerOrgId ?? bucket.ownerUserId,
-              ownerName: "telefs",
+              ownerName: "planefs",
             });
             lastReturnedKey = row.key;
           }
@@ -1446,7 +1446,7 @@ export function createS3Handler(opts: S3GatewayOptions) {
         const version = await opts.engine.getObjectVersion(bucket.id, key, sp.get("versionId"));
         if (!version || version.isDeleteMarker) return errorResp("NoSuchKey", "The specified key does not exist.", 404, { bucket: bucketName, key });
         if (method === "PUT") return new Response(null, { status: 200, headers: baseHeaders() });
-        return xmlResp(buildAclShimXml(bucket.ownerOrgId ?? bucket.ownerUserId, "telefs-owner"));
+        return xmlResp(buildAclShimXml(bucket.ownerOrgId ?? bucket.ownerUserId, "planefs-owner"));
       }
 
       if (sp.has("retention")) {
@@ -1807,7 +1807,7 @@ export function createS3Handler(opts: S3GatewayOptions) {
           retryAfter: err.retryAfterSeconds,
         });
       }
-      console.error("[TeleFS S3 Error]", err);
+      console.error("[PlaneFS S3 Error]", err);
       return errorResp("InternalError", err instanceof Error ? err.message : "Internal Server Error", 500, {
         bucket: bucketName ?? undefined,
         key: key ?? undefined,

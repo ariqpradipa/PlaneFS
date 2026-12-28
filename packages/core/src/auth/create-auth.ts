@@ -16,9 +16,9 @@ import {
 import { apiKey } from "@better-auth/api-key";
 import { passkey } from "@better-auth/passkey";
 import { sso } from "@better-auth/sso";
-import { ac, telefsRoles } from "@telefs/contracts/permissions";
-import { createTelefsPasswordHasher } from "../crypto/password.js";
-import { generateRandomKeyBytes, normalizeMasterKey, wrapKeyBytes } from "../crypto/tfenc.js";
+import { ac, planefsRoles } from "@planefs/contracts/permissions";
+import { createPlanefsPasswordHasher } from "../crypto/password.js";
+import { generateRandomKeyBytes, normalizeMasterKey, wrapKeyBytes } from "../crypto/pfenc.js";
 import { and, count, eq, gt, isNull } from "drizzle-orm";
 import * as sqliteSchema from "../db/schema.sqlite.js";
 
@@ -30,7 +30,7 @@ export interface BetterAuthSecondaryStorage {
   increment?: (key: string, ttl?: number) => Promise<number> | number;
 }
 
-export interface TelefsAuthDeps {
+export interface PlanefsAuthDeps {
   db: any;
   dialect: "sqlite" | "pg";
   authSchema: Record<string, any>;
@@ -56,8 +56,8 @@ export interface TelefsAuthDeps {
   }) => Promise<void>;
 }
 
-export function createTelefsAuth(deps: TelefsAuthDeps) {
-  const passwordHasher = createTelefsPasswordHasher({
+export function createPlanefsAuth(deps: PlanefsAuthDeps) {
+  const passwordHasher = createPlanefsPasswordHasher({
     algorithm: deps.passwordAlgorithm ?? "pbkdf2",
   });
 
@@ -107,7 +107,7 @@ export function createTelefsAuth(deps: TelefsAuthDeps) {
     }),
     organization({
       ac,
-      roles: telefsRoles,
+      roles: planefsRoles,
       teams: { enabled: true },
       dynamicAccessControl: { enabled: true },
       schema: {
@@ -141,7 +141,7 @@ export function createTelefsAuth(deps: TelefsAuthDeps) {
       },
     }),
     twoFactor({
-      issuer: "TeleFS",
+      issuer: "PlaneFS",
     }),
     passkey({
       rpID: (() => {
@@ -151,11 +151,11 @@ export function createTelefsAuth(deps: TelefsAuthDeps) {
           return "localhost";
         }
       })(),
-      rpName: "TeleFS",
+      rpName: "PlaneFS",
       origin: deps.baseURL,
     }),
     apiKey({
-      defaultPrefix: "tfs_mgmt_",
+      defaultPrefix: "pfs_mgmt_",
       enableSessionForAPIKeys: false,
       enableMetadata: true,
       rateLimit: {
@@ -165,7 +165,7 @@ export function createTelefsAuth(deps: TelefsAuthDeps) {
       },
     }),
     deviceAuthorization({
-      verificationUri: "/_telefs/device",
+      verificationUri: "/_planefs/device",
       expiresIn: "15m",
       interval: "5s",
     }),
@@ -204,9 +204,9 @@ export function createTelefsAuth(deps: TelefsAuthDeps) {
   })();
 
   return betterAuth({
-    appName: "TeleFS",
+    appName: "PlaneFS",
     baseURL: deps.baseURL,
-    basePath: "/_telefs/api/auth",
+    basePath: "/_planefs/api/auth",
     secret: deps.authSecret,
     trustedOrigins: (request) => {
       const origins = new Set<string>([
@@ -502,4 +502,4 @@ export function createTelefsAuth(deps: TelefsAuthDeps) {
   });
 }
 
-export type TelefsAuth = ReturnType<typeof createTelefsAuth>;
+export type PlanefsAuth = ReturnType<typeof createPlanefsAuth>;

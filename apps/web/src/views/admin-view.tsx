@@ -1,6 +1,6 @@
 import * as React from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import type { RegistrationMode, SystemStatusDTO } from "@telefs/contracts";
+import type { RegistrationMode, SystemStatusDTO } from "@planefs/contracts";
 import {
   ActivityIcon,
   BanIcon,
@@ -483,7 +483,7 @@ export function AdminView({ isAdmin, currentUserId, status }: AdminViewProps) {
   const invitations = invitationsQuery.data?.invitations ?? [];
   const quotas = quotasQuery.data?.quotas ?? [];
   const nodes = nodesQuery.data?.nodes ?? [];
-  const jwksUrl = nodesQuery.data?.jwksUrl || `${window.location.origin}/_telefs/api/auth/jwks`;
+  const jwksUrl = nodesQuery.data?.jwksUrl || `${window.location.origin}/_planefs/api/auth/jwks`;
 
   const capabilitiesList = [
     { label: "D1 / SQLite", active: status.capabilities.hasD1 || status.capabilities.databaseDialect === "sqlite" },
@@ -947,7 +947,7 @@ export function AdminView({ isAdmin, currentUserId, status }: AdminViewProps) {
                   </Field>
 
                   <div className="flex items-center justify-between rounded-lg border p-3">
-                    <span className="text-sm font-medium">Default TFENC1 Encryption on New Buckets</span>
+                    <span className="text-sm font-medium">Default PFENC1 Encryption on New Buckets</span>
                     <Switch
                       checked={defaultEnc}
                       onCheckedChange={(v) => setSettingsDraft((d) => ({ ...d, defaultEncryptionEnabled: v }))}
@@ -1608,7 +1608,7 @@ export function AdminView({ isAdmin, currentUserId, status }: AdminViewProps) {
           <AlertDialogHeader>
             <AlertDialogTitle>Remove processor node &quot;{deleteNodeTarget?.name}&quot;?</AlertDialogTitle>
             <AlertDialogDescription>
-              TeleFS will stop routing MTProto chunk streaming and thumbnail generation to{" "}
+              PlaneFS will stop routing MTProto chunk streaming and thumbnail generation to{" "}
               <span className="font-mono">{deleteNodeTarget?.baseUrl}</span>. Existing Telegram chunks remain intact.
             </AlertDialogDescription>
           </AlertDialogHeader>

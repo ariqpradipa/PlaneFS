@@ -17,14 +17,14 @@ import { Button } from "@/components/ui/button";
 import { Slider } from "@/components/ui/slider";
 import { copyToClipboard, formatBytes } from "@/lib/format";
 
-export interface TelefsImageViewerProps {
+export interface PlanefsImageViewerProps {
   src: string;
   filename: string;
   contentType: string;
   sizeBytes: number;
 }
 
-export function TelefsImageViewer({ src, filename, contentType, sizeBytes }: TelefsImageViewerProps) {
+export function PlanefsImageViewer({ src, filename, contentType, sizeBytes }: PlanefsImageViewerProps) {
   const [zoom, setZoom] = React.useState(100);
   const [rotation, setRotation] = React.useState(0);
   const [checkerboard, setCheckerboard] = React.useState(false);

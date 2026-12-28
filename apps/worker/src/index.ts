@@ -1,14 +1,14 @@
 // Cloudflare Workers Native Entrypoint (Free Zero-Card, Free + Micro-R2, Free + VPS Processor, AND Paid + Containers!)
 // Utilizes runtime capability detection for D1, SQLite Durable Objects, KV, R2, Queues, Workflows, Containers, Assets & Cache API.
 
-import type { DeploymentProfile } from "@telefs/contracts";
+import type { DeploymentProfile } from "@planefs/contracts";
 import {
   assertStrongRuntimeSecrets,
   type BetterAuthSecondaryStorage,
   BotApiTransport,
   type BotLease,
   type BotPoolCoordinator,
-  createTelefsApp,
+  createPlanefsApp,
   type DecryptedBot,
   type EdgeCacheAdapter,
   MemoryTelegramTransport,
@@ -17,7 +17,7 @@ import {
   sqliteSchema,
   TelegramFloodWaitError,
   type TelegramTransport,
-} from "@telefs/core";
+} from "@planefs/core";
 import { drizzle } from "drizzle-orm/d1";
 
 export interface CloudflareWorkerEnv {
@@ -27,7 +27,7 @@ export interface CloudflareWorkerEnv {
   AUTH_KV?: KVNamespace;
   R2_MICRO?: R2Bucket;
   GC_QUEUE?: Queue;
-  TELEFS_ENGINE_CONTAINER?: DurableObjectNamespace;
+  PLANEFS_ENGINE_CONTAINER?: DurableObjectNamespace;
   ANALYTICS?: AnalyticsEngineDataset;
 
   // Required Secrets
@@ -36,12 +36,12 @@ export interface CloudflareWorkerEnv {
   MASTER_ENCRYPTION_KEY: string;
 
   // Optional Vars / Secrets
-  TELEFS_ALLOW_INSECURE_DEV?: string;
+  PLANEFS_ALLOW_INSECURE_DEV?: string;
   S3_REGION?: string;
   S3_BASE_DOMAINS?: string;
-  TELEFS_PLAN?: "free" | "paid";
-  TELEFS_TRANSPORT_MODE?: "telegram" | "memory";
-  TELEFS_ENGINE_URL?: string;
+  PLANEFS_PLAN?: "free" | "paid";
+  PLANEFS_TRANSPORT_MODE?: "telegram" | "memory";
+  PLANEFS_ENGINE_URL?: string;
   TURNSTILE_SECRET_KEY?: string;
   TELEGRAM_OIDC_CLIENT_ID?: string;
   TELEGRAM_OIDC_CLIENT_SECRET?: string;
@@ -263,7 +263,7 @@ function createEdgeCacheAdapter(origin: string): EdgeCacheAdapter {
     async get(key) {
       if (!cache) return null;
       try {
-        const res = await cache.match(new Request(`${origin}/__telefs_edge_cache__/${key}`));
+        const res = await cache.match(new Request(`${origin}/__planefs_edge_cache__/${key}`));
         if (!res) return null;
         return new Uint8Array(await res.arrayBuffer());
       } catch {
@@ -274,7 +274,7 @@ function createEdgeCacheAdapter(origin: string): EdgeCacheAdapter {
       if (!cache) return;
       try {
         await cache.put(
-          new Request(`${origin}/__telefs_edge_cache__/${key}`),
+          new Request(`${origin}/__planefs_edge_cache__/${key}`),
           new Response(value.slice().buffer as ArrayBuffer, {
             headers: {
               "cache-control": "public, max-age=31536000, immutable",
@@ -303,12 +303,12 @@ function createKvSecondaryStorage(kv: KVNamespace): BetterAuthSecondaryStorage {
   };
 }
 
-function buildWorkerTelefs(env: CloudflareWorkerEnv, reqOrigin: string, waitUntil?: (p: Promise<unknown>) => void) {
+function buildWorkerPlanefs(env: CloudflareWorkerEnv, reqOrigin: string, waitUntil?: (p: Promise<unknown>) => void) {
   const db = drizzle(env.DB, { schema: sqliteSchema.fullSchemaSqlite });
   const baseURL = (env.BETTER_AUTH_URL || reqOrigin).replace(/\/$/, "");
-  const isPaid = env.TELEFS_PLAN === "paid" || Boolean(env.TELEFS_ENGINE_CONTAINER);
+  const isPaid = env.PLANEFS_PLAN === "paid" || Boolean(env.PLANEFS_ENGINE_CONTAINER);
   const hasR2 = Boolean(env.R2_MICRO);
-  const hasExternalProcessor = Boolean(env.TELEFS_ENGINE_URL);
+  const hasExternalProcessor = Boolean(env.PLANEFS_ENGINE_URL);
 
   const deploymentProfile: DeploymentProfile = isPaid
     ? "cloudflare-paid"
@@ -319,11 +319,11 @@ function buildWorkerTelefs(env: CloudflareWorkerEnv, reqOrigin: string, waitUnti
         : "cloudflare-free";
 
   let transport: TelegramTransport;
-  if (env.TELEFS_TRANSPORT_MODE === "memory") {
+  if (env.PLANEFS_TRANSPORT_MODE === "memory") {
     transport = new MemoryTelegramTransport();
-  } else if (env.TELEFS_ENGINE_URL) {
+  } else if (env.PLANEFS_ENGINE_URL) {
     transport = new RustEngineTransport({
-      baseUrl: env.TELEFS_ENGINE_URL,
+      baseUrl: env.PLANEFS_ENGINE_URL,
       cfAccessClientId: env.CF_ACCESS_CLIENT_ID ?? null,
       cfAccessClientSecret: env.CF_ACCESS_CLIENT_SECRET ?? null,
     });
@@ -342,10 +342,10 @@ function buildWorkerTelefs(env: CloudflareWorkerEnv, reqOrigin: string, waitUnti
   assertStrongRuntimeSecrets({
     authSecret: env.BETTER_AUTH_SECRET,
     masterEncryptionKey: env.MASTER_ENCRYPTION_KEY,
-    allowInsecureDev: env.TELEFS_ALLOW_INSECURE_DEV === "1",
+    allowInsecureDev: env.PLANEFS_ALLOW_INSECURE_DEV === "1",
   });
 
-  return createTelefsApp({
+  return createPlanefsApp({
     db,
     dialect: "sqlite",
     authSchema: sqliteSchema.authSchemaSqlite,
@@ -362,7 +362,7 @@ function buildWorkerTelefs(env: CloudflareWorkerEnv, reqOrigin: string, waitUnti
       hasR2,
       hasQueues: Boolean(env.GC_QUEUE),
       hasWorkflows: true,
-      hasContainers: Boolean(env.TELEFS_ENGINE_CONTAINER),
+      hasContainers: Boolean(env.PLANEFS_ENGINE_CONTAINER),
       hasExternalProcessor,
       hasTurnstile: Boolean(env.TURNSTILE_SECRET_KEY),
       hasTelegramOidc: Boolean(env.TELEGRAM_OIDC_CLIENT_ID),
@@ -370,7 +370,7 @@ function buildWorkerTelefs(env: CloudflareWorkerEnv, reqOrigin: string, waitUnti
       maxSingleRequestBytes: 100 * 1024 * 1024, // Cloudflare Free/Pro 100 MB request cap (larger files use S3 Multipart!)
       recommendedPartSizeBytes: 16 * 1024 * 1024,
       databaseDialect: "sqlite",
-      transportMode: env.TELEFS_TRANSPORT_MODE === "memory" ? "memory" : "telegram",
+      transportMode: env.PLANEFS_TRANSPORT_MODE === "memory" ? "memory" : "telegram",
     },
     transport,
     coordinator,
@@ -405,8 +405,8 @@ function buildWorkerTelefs(env: CloudflareWorkerEnv, reqOrigin: string, waitUnti
         return new Response("Static assets binding missing. Run `pnpm build:web` before deploying.", { status: 404 });
       }
       const url = new URL(req.url);
-      // Assets are built with Vite `base: "/_telefs/"` -> strip /_telefs prefix to match dist/ root
-      const assetPath = url.pathname.replace(/^\/_telefs\/?/, "/");
+      // Assets are built with Vite `base: "/_planefs/"` -> strip /_planefs prefix to match dist/ root
+      const assetPath = url.pathname.replace(/^\/_planefs\/?/, "/");
       const assetReq = new Request(new URL(assetPath || "/index.html", url.origin), req);
       const res = await env.ASSETS.fetch(assetReq);
       if (res.status !== 404) return res;
@@ -419,17 +419,17 @@ function buildWorkerTelefs(env: CloudflareWorkerEnv, reqOrigin: string, waitUnti
 export default {
   async fetch(request: Request, env: CloudflareWorkerEnv, ctx: ExecutionContext): Promise<Response> {
     const reqOrigin = new URL(request.url).origin;
-    const { app } = buildWorkerTelefs(env, reqOrigin, (p) => ctx.waitUntil(p));
+    const { app } = buildWorkerPlanefs(env, reqOrigin, (p) => ctx.waitUntil(p));
     return await app.fetch(request, env, ctx);
   },
 
   async scheduled(_event: ScheduledEvent, env: CloudflareWorkerEnv, ctx: ExecutionContext): Promise<void> {
-    const { engine } = buildWorkerTelefs(env, env.BETTER_AUTH_URL || "https://telefs.workers.dev", (p) => ctx.waitUntil(p));
+    const { engine } = buildWorkerPlanefs(env, env.BETTER_AUTH_URL || "https://planefs.workers.dev", (p) => ctx.waitUntil(p));
     ctx.waitUntil(engine.runGcSweep(false));
   },
 
   async queue(batch: MessageBatch<{ kind: string }>, env: CloudflareWorkerEnv, ctx: ExecutionContext): Promise<void> {
-    const { engine } = buildWorkerTelefs(env, env.BETTER_AUTH_URL || "https://telefs.workers.dev", (p) => ctx.waitUntil(p));
+    const { engine } = buildWorkerPlanefs(env, env.BETTER_AUTH_URL || "https://planefs.workers.dev", (p) => ctx.waitUntil(p));
     for (const msg of batch.messages) {
       try {
         if (msg.body?.kind === "gc_chunks") {

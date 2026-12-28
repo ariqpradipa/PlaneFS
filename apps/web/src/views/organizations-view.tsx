@@ -1,6 +1,6 @@
 import * as React from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { telefsRoles, telefsStatement, type TelefsOrgRole } from "@telefs/contracts/permissions";
+import { planefsRoles, planefsStatement, type PlanefsOrgRole } from "@planefs/contracts/permissions";
 import {
   Building2Icon,
   CheckIcon,
@@ -63,7 +63,7 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { authClient } from "@/lib/auth-client";
 
-const ROLE_LIST: TelefsOrgRole[] = ["owner", "admin", "uploader", "readonly"];
+const ROLE_LIST: PlanefsOrgRole[] = ["owner", "admin", "uploader", "readonly"];
 const RESOURCE_KEYS = ["bucket", "object", "s3Key", "telegramPool", "quota", "processorNode"] as const;
 
 export function OrganizationsView() {
@@ -83,7 +83,7 @@ export function OrganizationsView() {
   // Invite Member Dialog
   const [inviteOpen, setInviteOpen] = React.useState(false);
   const [inviteEmail, setInviteEmail] = React.useState("");
-  const [inviteRole, setInviteRole] = React.useState<TelefsOrgRole>("uploader");
+  const [inviteRole, setInviteRole] = React.useState<PlanefsOrgRole>("uploader");
   const [inviting, setInviting] = React.useState(false);
 
   // Create Team Dialog & Destructive confirmations
@@ -176,7 +176,7 @@ export function OrganizationsView() {
     }
   };
 
-  const handleUpdateRole = async (memberId: string, role: TelefsOrgRole) => {
+  const handleUpdateRole = async (memberId: string, role: PlanefsOrgRole) => {
     if (!activeOrg?.id) return;
     try {
       const res = await authClient.organization.updateMemberRole({
@@ -275,7 +275,7 @@ export function OrganizationsView() {
         <div>
           <h1 className="text-xl font-semibold tracking-tight">Organizations, Teams &amp; RBAC</h1>
           <p className="text-sm text-muted-foreground">
-            Multi-tenant workspace isolation with per-organization TFENC1 wrapping keys and fine-grained Better Auth
+            Multi-tenant workspace isolation with per-organization PFENC1 wrapping keys and fine-grained Better Auth
             roles.
           </p>
         </div>
@@ -286,7 +286,7 @@ export function OrganizationsView() {
       </div>
 
       {/* Organization Selector Cards */}
-      <div className="telefs-stagger grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+      <div className="planefs-stagger grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
         <Card
           size="sm"
           className={!activeOrg ? "ring-2 ring-primary" : "cursor-pointer hover:bg-muted/40 hover:ring-foreground/20"}
@@ -406,7 +406,7 @@ export function OrganizationsView() {
                       <TableCell>
                         <Select
                           value={m.role}
-                          onValueChange={(v) => v && void handleUpdateRole(m.id, v as TelefsOrgRole)}
+                          onValueChange={(v) => v && void handleUpdateRole(m.id, v as PlanefsOrgRole)}
                         >
                           <SelectTrigger size="sm" className="w-36 capitalize">
                             <SelectValue />
@@ -558,10 +558,10 @@ export function OrganizationsView() {
               <CardHeader className="border-b py-4">
                 <CardTitle className="flex items-center gap-2 text-base">
                   <ShieldCheckIcon className="size-4 text-emerald-500" />
-                  TeleFS Organization RBAC Matrix
+                  PlaneFS Organization RBAC Matrix
                 </CardTitle>
                 <CardDescription>
-                  Enforced via Better Auth Access Control (<span className="font-mono">@telefs/contracts/permissions</span>)
+                  Enforced via Better Auth Access Control (<span className="font-mono">@planefs/contracts/permissions</span>)
                 </CardDescription>
               </CardHeader>
               <Table>
@@ -577,7 +577,7 @@ export function OrganizationsView() {
                 </TableHeader>
                 <TableBody>
                   {RESOURCE_KEYS.map((resource) => {
-                    const allActions = telefsStatement[resource] as readonly string[];
+                    const allActions = planefsStatement[resource] as readonly string[];
                     return (
                       <TableRow key={resource}>
                         <TableCell>
@@ -585,7 +585,7 @@ export function OrganizationsView() {
                           <div className="text-[11px] text-muted-foreground">{allActions.join(", ")}</div>
                         </TableCell>
                         {ROLE_LIST.map((roleName) => {
-                          const roleObj = telefsRoles[roleName];
+                          const roleObj = planefsRoles[roleName];
                           const allowed = ((roleObj.statements as Record<string, readonly string[]>)[resource] ?? []);
                           return (
                             <TableCell key={roleName}>
@@ -621,7 +621,7 @@ export function OrganizationsView() {
             <DialogHeader>
               <DialogTitle>Create Organization</DialogTitle>
               <DialogDescription>
-                Provisions an isolated workspace with its own wrapped TFENC1 tenant encryption key.
+                Provisions an isolated workspace with its own wrapped PFENC1 tenant encryption key.
               </DialogDescription>
             </DialogHeader>
             <FieldGroup className="my-4">
@@ -683,7 +683,7 @@ export function OrganizationsView() {
               </Field>
               <Field>
                 <FieldLabel>Organization Role</FieldLabel>
-                <Select value={inviteRole} onValueChange={(v) => v && setInviteRole(v as TelefsOrgRole)}>
+                <Select value={inviteRole} onValueChange={(v) => v && setInviteRole(v as PlanefsOrgRole)}>
                   <SelectTrigger className="w-full capitalize">
                     <SelectValue />
                   </SelectTrigger>

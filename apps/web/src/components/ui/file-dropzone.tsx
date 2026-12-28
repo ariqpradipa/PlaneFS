@@ -20,7 +20,7 @@ function FileDropzone({
   accept,
   disabled = false,
   title = "Drop files to upload to Telegram S3",
-  description = "Supports resumable multipart uploads with automatic TFENC1 encryption",
+  description = "Supports resumable multipart uploads with automatic PFENC1 encryption",
   compact = false,
   className,
 }: FileDropzoneProps) {

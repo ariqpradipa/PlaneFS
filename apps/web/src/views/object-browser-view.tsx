@@ -80,8 +80,8 @@ import {
 } from "@/components/ui/empty";
 import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { FileDropzone } from "@/components/ui/file-dropzone";
-import { TelefsImageViewer } from "@/components/image-viewer";
-import { TelefsMediaPlayer } from "@/components/media-player";
+import { PlanefsImageViewer } from "@/components/image-viewer";
+import { PlanefsMediaPlayer } from "@/components/media-player";
 import { Input } from "@/components/ui/input";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
 import { Progress } from "@/components/ui/progress";
@@ -464,7 +464,7 @@ export function ObjectBrowserView({ bucket }: ObjectBrowserViewProps) {
             <BreadcrumbList>
               <BreadcrumbItem>
                 <BreadcrumbLink
-                  href={`/_telefs/buckets/${encodeURIComponent(bucket)}`}
+                  href={`/_planefs/buckets/${encodeURIComponent(bucket)}`}
                   className="font-mono font-medium"
                   onClick={(e) => {
                     e.preventDefault();
@@ -739,7 +739,7 @@ export function ObjectBrowserView({ bucket }: ObjectBrowserViewProps) {
                           </Badge>
                         )}
                         {obj.encrypted && (
-                          <LockIcon className="size-3 text-emerald-500" aria-label="TFENC1 Encrypted" />
+                          <LockIcon className="size-3 text-emerald-500" aria-label="PFENC1 Encrypted" />
                         )}
                       </div>
                     </TableCell>
@@ -838,7 +838,7 @@ export function ObjectBrowserView({ bucket }: ObjectBrowserViewProps) {
               .split("/")
               .map((s) => encodeURIComponent(s))
               .join("/");
-            const thumbSrc = `/_telefs/stream/${encodeURIComponent(bucket)}/${encodedKey}?thumb=1&w=320&h=180`;
+            const thumbSrc = `/_planefs/stream/${encodeURIComponent(bucket)}/${encodedKey}?thumb=1&w=320&h=180`;
             return (
               <Card key={obj.key} size="sm" className="group overflow-hidden transition-colors hover:bg-muted/30">
                 <CardContent className="space-y-3">
@@ -972,7 +972,7 @@ export function ObjectBrowserView({ bucket }: ObjectBrowserViewProps) {
           <SheetHeader className="border-b px-5 py-4">
             <SheetTitle className="truncate pr-8 font-mono text-sm">{inspectTarget?.key}</SheetTitle>
             <SheetDescription className="text-xs">
-              Telegram chunk topology, TFENC1 envelope specs, metadata, and versions.
+              Telegram chunk topology, PFENC1 envelope specs, metadata, and versions.
             </SheetDescription>
           </SheetHeader>
 
@@ -1007,7 +1007,7 @@ export function ObjectBrowserView({ bucket }: ObjectBrowserViewProps) {
                       <div>
                         <div className="text-muted-foreground">Encryption</div>
                         <div className="font-mono font-medium text-emerald-500">
-                          {detail.encryptionAlgorithm || "TFENC1"}
+                          {detail.encryptionAlgorithm || "PFENC1"}
                         </div>
                       </div>
                       <div>
@@ -1358,7 +1358,7 @@ export function ObjectBrowserView({ bucket }: ObjectBrowserViewProps) {
                 const cat = getFileCategory(previewTarget.key, previewTarget.contentType);
                 if (cat === "image") {
                   return (
-                    <TelefsImageViewer
+                    <PlanefsImageViewer
                       key={previewTarget.key}
                       src={previewUrl}
                       filename={previewTarget.name}
@@ -1369,7 +1369,7 @@ export function ObjectBrowserView({ bucket }: ObjectBrowserViewProps) {
                 }
                 if (cat === "video") {
                   return (
-                    <TelefsMediaPlayer
+                    <PlanefsMediaPlayer
                       key={previewTarget.key}
                       kind="video"
                       src={previewUrl}
@@ -1384,7 +1384,7 @@ export function ObjectBrowserView({ bucket }: ObjectBrowserViewProps) {
                 }
                 if (cat === "audio") {
                   return (
-                    <TelefsMediaPlayer
+                    <PlanefsMediaPlayer
                       key={previewTarget.key}
                       kind="audio"
                       src={previewUrl}

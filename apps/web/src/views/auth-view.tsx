@@ -1,5 +1,5 @@
 import * as React from "react";
-import type { SystemStatusDTO } from "@telefs/contracts";
+import type { SystemStatusDTO } from "@planefs/contracts";
 import {
   CheckCircle2Icon,
   DatabaseIcon,
@@ -17,7 +17,7 @@ import {
 } from "lucide-react";
 import { useTheme } from "next-themes";
 import { toast } from "sonner";
-import { TelefsLogo } from "@/components/brand/telefs-logo";
+import { PlanefsLogo } from "@/components/brand/planefs-logo";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -140,7 +140,7 @@ export function AuthView({ mode, status, isAuthenticated, userEmail, onAuthSucce
     setSubmitting(true);
     try {
       const res = await authClient.signUp.email({
-        name: name.trim() || email.split("@")[0] || "TeleFS User",
+        name: name.trim() || email.split("@")[0] || "PlaneFS User",
         email: email.trim(),
         password,
       });
@@ -237,14 +237,14 @@ export function AuthView({ mode, status, isAuthenticated, userEmail, onAuthSucce
   // Dedicated RFC 8628 CLI Device Authorization Page (/device)
   if (mode === "device") {
     return (
-      <div className="telefs-grid-bg flex min-h-svh flex-col items-center justify-center p-6">
-        <Card className="telefs-page-enter w-full max-w-md shadow-2xl">
+      <div className="planefs-grid-bg flex min-h-svh flex-col items-center justify-center p-6">
+        <Card className="planefs-page-enter w-full max-w-md shadow-2xl">
           <CardHeader className="space-y-3 text-center">
             <div className="mx-auto flex items-center gap-2">
-              <TelefsLogo className="size-9" />
+              <PlanefsLogo className="size-9" />
             </div>
             <div className="space-y-1">
-              <CardTitle className="text-xl">Authorize TeleFS CLI Device</CardTitle>
+              <CardTitle className="text-xl">Authorize PlaneFS CLI Device</CardTitle>
               <CardDescription>
                 RFC 8628 Device Flow · Enter the 8-character code shown in your terminal.
               </CardDescription>
@@ -256,7 +256,7 @@ export function AuthView({ mode, status, isAuthenticated, userEmail, onAuthSucce
                 <LockIcon className="size-4" />
                 <AlertTitle>Sign in required</AlertTitle>
                 <AlertDescription>
-                  Sign in to your TeleFS account first to approve or deny this CLI session.
+                  Sign in to your PlaneFS account first to approve or deny this CLI session.
                 </AlertDescription>
               </Alert>
             ) : deviceDecision === "approved" ? (
@@ -372,11 +372,11 @@ export function AuthView({ mode, status, isAuthenticated, userEmail, onAuthSucce
   return (
     <div className="grid min-h-svh lg:grid-cols-2">
       {/* Left Architectural Brand & Security Panel (Desktop) */}
-      <div className="telefs-grid-bg relative hidden flex-col justify-between border-r bg-muted/20 p-10 lg:flex xl:p-14">
+      <div className="planefs-grid-bg relative hidden flex-col justify-between border-r bg-muted/20 p-10 lg:flex xl:p-14">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2.5">
-            <TelefsLogo className="size-8" />
-            <span className="text-lg font-semibold tracking-tight">TeleFS</span>
+            <PlanefsLogo className="size-8" />
+            <span className="text-lg font-semibold tracking-tight">PlaneFS</span>
             <Badge variant="outline" className="ml-1 font-mono text-[10px]">
               v{status.version}
             </Badge>
@@ -403,7 +403,7 @@ export function AuthView({ mode, status, isAuthenticated, userEmail, onAuthSucce
                 <ShieldCheckIcon className="size-4 text-emerald-500" />
               </div>
               <div className="space-y-0.5">
-                <div className="text-sm font-medium text-foreground">Post-Quantum &amp; TFENC1 Ready</div>
+                <div className="text-sm font-medium text-foreground">Post-Quantum &amp; PFENC1 Ready</div>
                 <div className="text-xs leading-relaxed text-muted-foreground">
                   {status.securityPosture?.kemAlgorithm ?? "ML-KEM-768 (FIPS 203) + AES-256-GCM"} key wrapping with{" "}
                   {status.securityPosture?.signatureAlgorithm ?? "ML-DSA-65"} signed audit chains.
@@ -457,11 +457,11 @@ export function AuthView({ mode, status, isAuthenticated, userEmail, onAuthSucce
           </Button>
         </div>
 
-        <div className="telefs-page-enter w-full max-w-[420px] space-y-5">
+        <div className="planefs-page-enter w-full max-w-[420px] space-y-5">
           <div className="flex flex-col items-center gap-2 text-center lg:items-start lg:text-left">
             <div className="flex items-center gap-2.5 lg:hidden">
-              <TelefsLogo className="size-8" />
-              <span className="text-xl font-semibold tracking-tight">TeleFS</span>
+              <PlanefsLogo className="size-8" />
+              <span className="text-xl font-semibold tracking-tight">PlaneFS</span>
               <Badge variant="outline" className="font-mono text-[10px]">
                 v{status.version}
               </Badge>
@@ -472,7 +472,7 @@ export function AuthView({ mode, status, isAuthenticated, userEmail, onAuthSucce
                 : !status.initialized
                   ? "Initialize instance administrator"
                   : tab === "login"
-                    ? "Sign in to TeleFS"
+                    ? "Sign in to PlaneFS"
                     : "Create your account"}
             </h2>
             <p className="text-sm text-muted-foreground">
@@ -726,7 +726,7 @@ export function AuthView({ mode, status, isAuthenticated, userEmail, onAuthSucce
                             </InputGroupAddon>
                           </InputGroup>
                           <FieldDescription>
-                            A dedicated TFENC1 tenant encryption key (TKEK) is wrapped automatically.
+                            A dedicated PFENC1 tenant encryption key (TKEK) is wrapped automatically.
                           </FieldDescription>
                         </Field>
                       </FieldGroup>
@@ -744,7 +744,7 @@ export function AuthView({ mode, status, isAuthenticated, userEmail, onAuthSucce
           <div className="flex items-center justify-center gap-2.5 text-xs text-muted-foreground lg:hidden">
             <span>{deploymentProfileLabel(status.deploymentProfile)}</span>
             <span>·</span>
-            <span>TFENC1 + ML-KEM-768</span>
+            <span>PFENC1 + ML-KEM-768</span>
           </div>
         </div>
       </div>

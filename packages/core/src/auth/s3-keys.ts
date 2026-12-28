@@ -1,8 +1,8 @@
 // Envelope-encrypted S3 SigV4 Access Keys linked to Better Auth user / organization + scoped IAM evaluator
-import type { S3KeyScopeRule } from "@telefs/contracts";
+import type { S3KeyScopeRule } from "@planefs/contracts";
 import { and, eq, isNull } from "drizzle-orm";
 import { bytesToBase64, randomBytes, randomHex } from "../crypto/hash.js";
-import { decryptSecretString, encryptSecretString, normalizeMasterKey } from "../crypto/tfenc.js";
+import { decryptSecretString, encryptSecretString, normalizeMasterKey } from "../crypto/pfenc.js";
 import * as schema from "../db/schema.sqlite.js";
 
 export interface ResolvedS3Credential {
@@ -17,14 +17,14 @@ export interface ResolvedS3Credential {
 }
 
 export function generateAccessKeyId(): string {
-  // AWS-compatible 20-char uppercase alphanumeric starting with TFSA
+  // AWS-compatible 20-char uppercase alphanumeric starting with PFSA
   const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
   const bytes = randomBytes(16);
   let suffix = "";
   for (let i = 0; i < 16; i++) {
     suffix += alphabet[bytes[i]! % alphabet.length];
   }
-  return `TFSA${suffix}`;
+  return `PFSA${suffix}`;
 }
 
 export function generateSecretAccessKey(): string {

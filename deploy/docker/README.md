@@ -1,6 +1,6 @@
-# TeleFS — Self-Hosted Docker Stack
+# PlaneFS — Self-Hosted Docker Stack
 
-Run the entire TeleFS control plane, S3 API, Admin Console, and high-throughput Rust `telefs-engine` (with `ffmpeg` thumbnails & Reed-Solomon erasure coding) on any Linux server, NAS, or VPS.
+Run the entire PlaneFS control plane, S3 API, Admin Console, and high-throughput Rust `planefs-engine` (with `ffmpeg` thumbnails & Reed-Solomon erasure coding) on any Linux server, NAS, or VPS.
 
 ## Quickstart (SQLite + Local LRU Cache + Rust Engine)
 
@@ -14,11 +14,11 @@ BETTER_AUTH_URL=http://localhost:9000
 S3_BASE_DOMAINS=localhost:9000
 EOF
 
-# 2. Build and start TeleFS + Rust engine
+# 2. Build and start PlaneFS + Rust engine
 docker compose up -d --build
 
 # 3. Open the Admin Console & First-Run Setup Wizard
-open http://localhost:9000/_telefs/
+open http://localhost:9000/_planefs/
 ```
 
 ## Optional Production Profiles
@@ -28,13 +28,13 @@ Enable PostgreSQL for multi-node HA metadata and Redis for Better Auth secondary
 
 ```bash
 # Add to deploy/docker/.env:
-# DATABASE_URL=postgres://telefs:telefs-change-me@postgres:5432/telefs
+# DATABASE_URL=postgres://planefs:planefs-change-me@postgres:5432/planefs
 # REDIS_URL=redis://redis:6379
 docker compose --profile postgres --profile redis up -d
 ```
 
 ### Local Telegram Bot API (2,000 MB Chunks)
-Bypass Telegram Cloud Bot API's 20 MB download cap by running a local Bot API server alongside `telefs-engine`:
+Bypass Telegram Cloud Bot API's 20 MB download cap by running a local Bot API server alongside `planefs-engine`:
 
 ```bash
 # Add to deploy/docker/.env:
@@ -46,7 +46,7 @@ docker compose --profile local-bot-api up -d
 
 ## Seamless Cloudflare <-> Docker Migration
 
-Because `TELEFS_PASSWORD_ALGO=pbkdf2` (default) and `TFENC1` envelope encryption are 100% identical across Cloudflare Workers and Docker:
+Because `PLANEFS_PASSWORD_ALGO=pbkdf2` (default) and `PFENC1` envelope encryption are 100% identical across Cloudflare Workers and Docker:
 
 ```bash
 # Export portable metadata from your existing deployment

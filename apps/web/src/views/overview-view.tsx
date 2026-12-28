@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import type { SystemStatusDTO } from "@telefs/contracts";
+import type { SystemStatusDTO } from "@planefs/contracts";
 import {
   ActivityIcon,
   ArrowUpRightIcon,
@@ -182,7 +182,7 @@ export function OverviewView({ status }: OverviewViewProps) {
       </div>
 
       {/* 4 KPI Cards */}
-      <div className="telefs-stagger grid gap-4 md:grid-cols-2 xl:grid-cols-4">
+      <div className="planefs-stagger grid gap-4 md:grid-cols-2 xl:grid-cols-4">
         <Card className="hover:ring-foreground/20">
           <CardHeader className="pb-2">
             <CardDescription className="flex items-center justify-between">
@@ -574,13 +574,13 @@ export function OverviewView({ status }: OverviewViewProps) {
               <div className="flex items-center justify-between gap-2">
                 <span className="text-muted-foreground">MCP Endpoint</span>
                 <div className="flex items-center gap-1">
-                  <span className="max-w-40 truncate font-mono text-foreground">/_telefs/mcp</span>
+                  <span className="max-w-40 truncate font-mono text-foreground">/_planefs/mcp</span>
                   <Button
                     variant="ghost"
                     size="icon-xs"
                     aria-label="Copy MCP endpoint"
                     onClick={() => {
-                      void copyToClipboard(`${(status.s3Endpoint || window.location.origin).replace(/\/$/, "")}/_telefs/mcp`);
+                      void copyToClipboard(`${(status.s3Endpoint || window.location.origin).replace(/\/$/, "")}/_planefs/mcp`);
                       toast.success("Copied MCP endpoint URL");
                     }}
                   >

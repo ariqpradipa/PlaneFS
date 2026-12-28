@@ -64,7 +64,7 @@ export function CommandPalette({ open, onOpenChange, isAdmin }: CommandPalettePr
     <CommandDialog
       open={open}
       onOpenChange={onOpenChange}
-      title="TeleFS Command Palette"
+      title="PlaneFS Command Palette"
       description="Jump to any bucket, module, or action"
     >
       <Command>

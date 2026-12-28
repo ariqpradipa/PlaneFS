@@ -1,13 +1,13 @@
 import * as React from "react";
 import { cn } from "@/lib/utils";
 
-interface TelefsLogoProps {
+interface PlanefsLogoProps {
   className?: string;
   /** "tile" renders the obsidian squircle app icon; "mark" renders the standalone transparent emblem. */
   variant?: "tile" | "mark";
 }
 
-export function TelefsLogo({ className, variant = "tile" }: TelefsLogoProps) {
+export function PlanefsLogo({ className, variant = "tile" }: PlanefsLogoProps) {
   const uid = React.useId().replace(/:/g, "");
   const bgId = `${uid}-bg`;
   const glowId = `${uid}-glow`;

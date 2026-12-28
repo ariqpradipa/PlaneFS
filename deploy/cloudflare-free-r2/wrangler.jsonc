@@ -1,9 +1,9 @@
 {
-  // TeleFS — Cloudflare Workers Free + Opt-In Bounded Micro-R2 Staging & Hot Cache
+  // PlaneFS — Cloudflare Workers Free + Opt-In Bounded Micro-R2 Staging & Hot Cache
   // R2 is strictly capped below 8 GiB in the UI with a 24-hour staging lifecycle rule,
   // keeping you inside Cloudflare R2's 10 GB/mo free allowance while Telegram holds multi-TB blobs.
   "$schema": "../../apps/worker/node_modules/wrangler/config-schema.json",
-  "name": "telefs",
+  "name": "planefs",
   "main": "../../apps/worker/src/index.ts",
   "compatibility_date": "2026-08-04",
   "compatibility_flags": ["nodejs_compat"],
@@ -14,12 +14,12 @@
     "directory": "../../apps/web/dist",
     "binding": "ASSETS",
     "not_found_handling": "none",
-    "run_worker_first": ["/*", "!/_telefs/assets/*"]
+    "run_worker_first": ["/*", "!/_planefs/assets/*"]
   },
   "d1_databases": [
     {
       "binding": "DB",
-      "database_name": "telefs-db",
+      "database_name": "planefs-db",
       "database_id": "00000000-0000-0000-0000-000000000000",
       "migrations_dir": "../../packages/core/src/db/migrations/sqlite"
     }
@@ -28,7 +28,7 @@
   "r2_buckets": [
     {
       "binding": "R2_MICRO",
-      "bucket_name": "telefs-r2-micro"
+      "bucket_name": "planefs-r2-micro"
     }
   ],
   "durable_objects": {
@@ -50,12 +50,12 @@
     "producers": [
       {
         "binding": "GC_QUEUE",
-        "queue": "telefs-gc"
+        "queue": "planefs-gc"
       }
     ],
     "consumers": [
       {
-        "queue": "telefs-gc",
+        "queue": "planefs-gc",
         "max_batch_size": 10,
         "max_batch_timeout": 10,
         "max_retries": 3
@@ -64,19 +64,19 @@
   },
   "workflows": [
     {
-      "name": "telefs-background-workflow",
-      "binding": "TELEFS_WORKFLOW",
-      "class_name": "TelefsBackgroundWorkflow"
+      "name": "planefs-background-workflow",
+      "binding": "PLANEFS_WORKFLOW",
+      "class_name": "PlanefsBackgroundWorkflow"
     }
   ],
   "triggers": {
     "crons": ["*/15 * * * *"]
   },
   "vars": {
-    "TELEFS_PLAN": "free",
+    "PLANEFS_PLAN": "free",
     "R2_CACHE_CAP_BYTES": "8589934592",
     "S3_REGION": "us-east-1",
-    "TELEFS_TRANSPORT_MODE": "telegram",
-    "TELEFS_PASSWORD_ALGO": "pbkdf2"
+    "PLANEFS_TRANSPORT_MODE": "telegram",
+    "PLANEFS_PASSWORD_ALGO": "pbkdf2"
   }
 }

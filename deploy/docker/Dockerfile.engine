@@ -1,9 +1,9 @@
 # syntax=docker/dockerfile:1.7
-# Multi-stage Rust `telefs-engine` + ffmpeg minimal Debian slim image
-# Used for Docker Compose sidecar, External VPS Processor, and Cloudflare Paid Containers (ghcr.io/telefs/telefs-engine).
+# Multi-stage Rust `planefs-engine` + ffmpeg minimal Debian slim image
+# Used for Docker Compose sidecar, External VPS Processor, and Cloudflare Paid Containers (ghcr.io/planefs/planefs-engine).
 
 FROM rust:1-slim-bookworm AS builder
-WORKDIR /usr/src/telefs-engine
+WORKDIR /usr/src/planefs-engine
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config ca-certificates && \
@@ -17,32 +17,32 @@ RUN mkdir -p src && \
     cargo build --release && \
     rm -rf src
 
-# Build real telefs-engine release binary
+# Build real planefs-engine release binary
 COPY apps/engine-rs/src ./src
 RUN touch src/main.rs src/lib.rs && \
-    cargo build --release --bin telefs-engine && \
-    strip target/release/telefs-engine
+    cargo build --release --bin planefs-engine && \
+    strip target/release/planefs-engine
 
 FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl ffmpeg && \
     rm -rf /var/lib/apt/lists/* && \
-    groupadd --system telefs && \
-    useradd --system --gid telefs --no-create-home telefs
+    groupadd --system planefs && \
+    useradd --system --gid planefs --no-create-home planefs
 
-COPY --from=builder /usr/src/telefs-engine/target/release/telefs-engine /usr/local/bin/telefs-engine
+COPY --from=builder /usr/src/planefs-engine/target/release/planefs-engine /usr/local/bin/planefs-engine
 
-ENV TELEFS_ENGINE_HOST=0.0.0.0 \
-    TELEFS_ENGINE_PORT=8080 \
-    TELEFS_ENGINE_MODE=telegram \
+ENV PLANEFS_ENGINE_HOST=0.0.0.0 \
+    PLANEFS_ENGINE_PORT=8080 \
+    PLANEFS_ENGINE_MODE=telegram \
     TELEGRAM_API_BASE=https://api.telegram.org \
-    RUST_LOG=telefs_engine=info,tower_http=info
+    RUST_LOG=planefs_engine=info,tower_http=info
 
-USER telefs
+USER planefs
 EXPOSE 8080
 
 HEALTHCHECK --interval=20s --timeout=5s --start-period=10s --retries=3 \
   CMD curl -fsS http://127.0.0.1:8080/health || exit 1
 
-ENTRYPOINT ["/usr/local/bin/telefs-engine"]
+ENTRYPOINT ["/usr/local/bin/planefs-engine"]

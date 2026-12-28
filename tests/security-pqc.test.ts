@@ -1,6 +1,6 @@
 // Enterprise Security-by-Default & Post-Quantum Cryptography (PQC) Verification Suite
 // Tests:
-// 1. NIST FIPS 203 ML-KEM-768 + AES-256-GCM hybrid key wrapping (`tfk2`), tamper rejection, and legacy `tfk1` migration
+// 1. NIST FIPS 203 ML-KEM-768 + AES-256-GCM hybrid key wrapping (`pfk2`), tamper rejection, and legacy `pfk1` migration
 // 2. NIST FIPS 204 ML-DSA-65 digital signatures for tamper-evident audit chains & Telegram DR manifest snapshots
 // 3. Fail-closed secret validation, SSRF cloud IMDS/scheme blocking, CSRF cross-origin blocking, and strict HTTP security headers
 
@@ -10,7 +10,7 @@ import {
   appendSignedAuditLog,
   applySqliteSchemaSync,
   assertStrongRuntimeSecrets,
-  createTelefsApp,
+  createPlanefsApp,
   generateRandomKeyBytes,
   getPqcPublicKeyFingerprints,
   getWrappedKeyScheme,
@@ -24,7 +24,7 @@ import {
   verifyPqcMlDsa65,
   wrapKeyBytes,
   wrapKeyBytesClassical,
-} from "@telefs/core";
+} from "@planefs/core";
 import { eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/bun-sqlite";
 
@@ -32,14 +32,14 @@ const TEST_MASTER_KEY = "c4e7a901f2b83d465a7e19c30b8d4f2a617395b2d4e8f0a1c3b5d7e
 const TEST_AUTH_SECRET = "9f8e7d6c5b4a392817162534435261708998a7b6c5d4e3f20112233445566778";
 
 describe("Post-Quantum Cryptography (NIST FIPS 203 ML-KEM-768 & FIPS 204 ML-DSA-65)", () => {
-  it("wraps keys in PQC Hybrid tfk2 by default, rejects tampering, and transparently unwraps legacy tfk1", async () => {
+  it("wraps keys in PQC Hybrid pfk2 by default, rejects tampering, and transparently unwraps legacy pfk1", async () => {
     const masterKey = await normalizeMasterKey(TEST_MASTER_KEY);
     const dek = generateRandomKeyBytes();
 
-    // Default wrapKeyBytes MUST use NIST FIPS 203 ML-KEM-768 + AES-256-GCM (`tfk2`)
+    // Default wrapKeyBytes MUST use NIST FIPS 203 ML-KEM-768 + AES-256-GCM (`pfk2`)
     const pqcWrapped = await wrapKeyBytes(masterKey, dek, 1);
-    expect(pqcWrapped.startsWith("tfk2:1:mlkem768-aes256gcm:")).toBe(true);
-    expect(getWrappedKeyScheme(pqcWrapped)).toBe("pqc-hybrid-tfk2");
+    expect(pqcWrapped.startsWith("pfk2:1:mlkem768-aes256gcm:")).toBe(true);
+    expect(getWrappedKeyScheme(pqcWrapped)).toBe("pqc-hybrid-pfk2");
 
     // Round-trip unwrap matches bit-for-bit
     const unwrapped = await unwrapKeyBytes(masterKey, pqcWrapped);
@@ -54,16 +54,16 @@ describe("Post-Quantum Cryptography (NIST FIPS 203 ML-KEM-768 & FIPS 204 ML-DSA-
     const tamperedKem = `${parts[0]}:${parts[1]}:${parts[2]}:AAAA${parts[3]!.slice(4)}:${parts[4]}:${parts[5]}`;
     await expect(unwrapKeyBytes(masterKey, tamperedKem)).rejects.toThrow();
 
-    // Backward compatibility: legacy `tfk1` classical envelope still unwraps seamlessly
+    // Backward compatibility: legacy `pfk1` classical envelope still unwraps seamlessly
     const legacyWrapped = await wrapKeyBytesClassical(masterKey, dek, 1);
-    expect(legacyWrapped.startsWith("tfk1:1:")).toBe(true);
-    expect(getWrappedKeyScheme(legacyWrapped)).toBe("classical-tfk1");
+    expect(legacyWrapped.startsWith("pfk1:1:")).toBe(true);
+    expect(getWrappedKeyScheme(legacyWrapped)).toBe("classical-pfk1");
     expect(await unwrapKeyBytes(masterKey, legacyWrapped)).toEqual(dek);
   });
 
   it("signs and verifies canonical payloads with NIST FIPS 204 ML-DSA-65 and exposes deterministic PK fingerprints", async () => {
     const masterKey = await normalizeMasterKey(TEST_MASTER_KEY);
-    const msg = "TELEFS-MANIFEST-V1|deadbeef";
+    const msg = "PLANEFS-MANIFEST-V1|deadbeef";
     const sig = await signPqcMlDsa65(masterKey, msg);
     expect(sig.length).toBeGreaterThan(4000); // ML-DSA-65 signature is 3,309 raw bytes (~4,412 b64 chars)
 
@@ -84,7 +84,7 @@ describe("Defense-in-Depth Security Controls (Secrets, SSRF, CSRF, Security Head
   let db: any;
   let server: ReturnType<typeof Bun.serve>;
   let baseURL: string;
-  let engine: ReturnType<typeof createTelefsApp>["engine"];
+  let engine: ReturnType<typeof createPlanefsApp>["engine"];
 
   beforeAll(() => {
     sqlite = new Database(":memory:");
@@ -98,7 +98,7 @@ describe("Defense-in-Depth Security Controls (Secrets, SSRF, CSRF, Security Head
     });
     baseURL = `http://127.0.0.1:${server.port}`;
 
-    const created = createTelefsApp({
+    const created = createPlanefsApp({
       db,
       dialect: "sqlite",
       authSchema: sqliteSchema.authSchemaSqlite,
@@ -129,7 +129,7 @@ describe("Defense-in-Depth Security Controls (Secrets, SSRF, CSRF, Security Head
     engine = created.engine;
   });
 
-  let appRef: ReturnType<typeof createTelefsApp>["app"];
+  let appRef: ReturnType<typeof createPlanefsApp>["app"];
 
   afterAll(() => {
     server.stop(true);
@@ -172,11 +172,11 @@ describe("Defense-in-Depth Security Controls (Secrets, SSRF, CSRF, Security Head
     // Legitimate deployments pass cleanly
     expect(validateOutboundUrlForSsrf("https://engine-eu.yourdomain.com").ok).toBe(true);
     expect(validateOutboundUrlForSsrf("http://127.0.0.1:8090").ok).toBe(true);
-    expect(validateOutboundUrlForSsrf("http://telefs-engine:8080").ok).toBe(true);
+    expect(validateOutboundUrlForSsrf("http://planefs-engine:8080").ok).toBe(true);
   });
 
   it("attaches strict HTTP security headers, exposes PQC posture, and blocks cross-origin cookie CSRF", async () => {
-    const statusRes = await fetch(`${baseURL}/_telefs/api/v1/system/status`);
+    const statusRes = await fetch(`${baseURL}/_planefs/api/v1/system/status`);
     expect(statusRes.status).toBe(200);
     expect(statusRes.headers.get("x-content-type-options")).toBe("nosniff");
     expect(statusRes.headers.get("x-frame-options")).toBe("DENY");
@@ -190,7 +190,7 @@ describe("Defense-in-Depth Security Controls (Secrets, SSRF, CSRF, Security Head
     expect(status.securityPosture.kemPublicKeyFingerprint).toBeTruthy();
 
     // Cross-origin POST to Management API without Bearer/API-Key MUST be blocked with 403 CSRF!
-    const csrfRes = await fetch(`${baseURL}/_telefs/api/v1/buckets`, {
+    const csrfRes = await fetch(`${baseURL}/_planefs/api/v1/buckets`, {
       method: "POST",
       headers: {
         "content-type": "application/json",
@@ -204,12 +204,12 @@ describe("Defense-in-Depth Security Controls (Secrets, SSRF, CSRF, Security Head
 
   it("maintains an ML-DSA-65 signed tamper-evident audit chain and detects DB row tampering", async () => {
     const masterKey = await normalizeMasterKey(TEST_MASTER_KEY);
-    await appendSignedAuditLog({ db, masterKey, actorEmail: "admin@telefs.dev", action: "test:event_1", target: "t1" });
-    await appendSignedAuditLog({ db, masterKey, actorEmail: "admin@telefs.dev", action: "test:event_2", target: "t2" });
+    await appendSignedAuditLog({ db, masterKey, actorEmail: "admin@planefs.dev", action: "test:event_1", target: "t1" });
+    await appendSignedAuditLog({ db, masterKey, actorEmail: "admin@planefs.dev", action: "test:event_2", target: "t2" });
     const third = await appendSignedAuditLog({
       db,
       masterKey,
-      actorEmail: "admin@telefs.dev",
+      actorEmail: "admin@planefs.dev",
       action: "test:event_3",
       target: "t3",
     });

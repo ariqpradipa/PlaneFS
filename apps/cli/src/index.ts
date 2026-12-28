@@ -2,10 +2,10 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import type { OverviewMetricsDTO, SystemStatusDTO } from "@telefs/contracts";
+import type { OverviewMetricsDTO, SystemStatusDTO } from "@planefs/contracts";
 
 const CLI_VERSION = "0.1.0";
-const DEFAULT_CLIENT_ID = "telefs-cli";
+const DEFAULT_CLIENT_ID = "planefs-cli";
 
 interface StoredCredentials {
   baseUrl: string;
@@ -99,13 +99,13 @@ function getBoolFlag(flags: Record<string, string | boolean>, key: string): bool
 }
 
 function getCredentialsPath(): string {
-  if (process.env.TELEFS_CREDENTIALS_PATH) {
-    return resolve(process.env.TELEFS_CREDENTIALS_PATH);
+  if (process.env.PLANEFS_CREDENTIALS_PATH) {
+    return resolve(process.env.PLANEFS_CREDENTIALS_PATH);
   }
   const configBase = process.env.XDG_CONFIG_HOME
     ? resolve(process.env.XDG_CONFIG_HOME)
     : join(homedir(), ".config");
-  return join(configBase, "telefs", "credentials.json");
+  return join(configBase, "planefs", "credentials.json");
 }
 
 function loadCredentials(): StoredCredentials | null {
@@ -156,16 +156,16 @@ function resolveConnection(flags: Record<string, string | boolean>, requireAuth:
   token: string | null;
 } {
   const creds = loadCredentials();
-  const rawUrl = getStringFlag(flags, "url") ?? process.env.TELEFS_URL ?? creds?.baseUrl;
+  const rawUrl = getStringFlag(flags, "url") ?? process.env.PLANEFS_URL ?? creds?.baseUrl;
   if (!rawUrl) {
     throw new Error(
-      "No TeleFS endpoint configured. Run `telefs login --url https://your-telefs.example.com` or pass `--url`.",
+      "No PlaneFS endpoint configured. Run `planefs login --url https://your-planefs.example.com` or pass `--url`.",
     );
   }
-  const token = getStringFlag(flags, "token") ?? process.env.TELEFS_TOKEN ?? creds?.accessToken ?? null;
+  const token = getStringFlag(flags, "token") ?? process.env.PLANEFS_TOKEN ?? creds?.accessToken ?? null;
   if (requireAuth && !token) {
     throw new Error(
-      "Authentication required. Run `telefs login --url <baseUrl>` or pass `--token <bearer>`.",
+      "Authentication required. Run `planefs login --url <baseUrl>` or pass `--token <bearer>`.",
     );
   }
   return { baseUrl: normalizeBaseUrl(rawUrl), token };
@@ -257,15 +257,15 @@ async function readErrorMessage(resp: Response): Promise<string> {
 }
 
 async function cmdLogin(flags: Record<string, string | boolean>): Promise<void> {
-  const rawUrl = getStringFlag(flags, "url") ?? process.env.TELEFS_URL;
+  const rawUrl = getStringFlag(flags, "url") ?? process.env.PLANEFS_URL;
   if (!rawUrl) {
-    throw new Error("Missing required `--url <baseUrl>`. Example: telefs login --url https://telefs.example.com");
+    throw new Error("Missing required `--url <baseUrl>`. Example: planefs login --url https://planefs.example.com");
   }
   const baseUrl = normalizeBaseUrl(rawUrl);
   const clientId = getStringFlag(flags, "client-id") ?? DEFAULT_CLIENT_ID;
 
   console.log(`${ansi.cyan}Initiating Better Auth RFC 8628 Device Authorization Flow...${ansi.reset}`);
-  const codeResp = await apiFetch(baseUrl, "/_telefs/api/auth/device/code", {
+  const codeResp = await apiFetch(baseUrl, "/_planefs/api/auth/device/code", {
     method: "POST",
     body: {
       client_id: clientId,
@@ -293,14 +293,14 @@ async function cmdLogin(flags: Record<string, string | boolean>): Promise<void> 
   const displayCode = formatUserCode(deviceData.user_code);
   const verifyUrl =
     deviceData.verification_uri_complete ??
-    `${baseUrl}/_telefs/device?user_code=${encodeURIComponent(deviceData.user_code)}`;
+    `${baseUrl}/_planefs/device?user_code=${encodeURIComponent(deviceData.user_code)}`;
   const expiresInSec = deviceData.expires_in ?? 900;
   let intervalSec = Math.max(2, deviceData.interval ?? 5);
 
   console.log("");
   console.log(
     renderBox([
-      "TeleFS CLI Device Sign-In",
+      "PlaneFS CLI Device Sign-In",
       "",
       `User Code:  ${displayCode}`,
       `Verify URL: ${verifyUrl}`,
@@ -316,7 +316,7 @@ async function cmdLogin(flags: Record<string, string | boolean>): Promise<void> 
   while (Date.now() < deadline) {
     await sleep(intervalSec * 1000);
 
-    const tokenResp = await apiFetch(baseUrl, "/_telefs/api/auth/device/token", {
+    const tokenResp = await apiFetch(baseUrl, "/_planefs/api/auth/device/token", {
       method: "POST",
       body: {
         grant_type: "urn:ietf:params:oauth:grant-type:device_code",
@@ -372,7 +372,7 @@ async function cmdLogin(flags: Record<string, string | boolean>): Promise<void> 
       throw new Error("Authorization request was denied by the user.");
     }
     if (errCode === "expired_token") {
-      throw new Error("Device authorization code expired. Please run `telefs login` again.");
+      throw new Error("Device authorization code expired. Please run `planefs login` again.");
     }
     throw new Error(
       `Device token exchange failed (${tokenResp.status}): ${payload.error_description ?? errCode ?? "unknown error"}`,
@@ -387,8 +387,8 @@ async function cmdStatus(flags: Record<string, string | boolean>): Promise<void>
   const asJson = getBoolFlag(flags, "json");
 
   const [statusResp, overviewResp] = await Promise.all([
-    apiFetch(baseUrl, "/_telefs/api/v1/system/status", { token }),
-    token ? apiFetch(baseUrl, "/_telefs/api/v1/overview", { token }) : Promise.resolve(null),
+    apiFetch(baseUrl, "/_planefs/api/v1/system/status", { token }),
+    token ? apiFetch(baseUrl, "/_planefs/api/v1/overview", { token }) : Promise.resolve(null),
   ]);
 
   if (!statusResp.ok) {
@@ -403,12 +403,12 @@ async function cmdStatus(flags: Record<string, string | boolean>): Promise<void>
     if (overviewResp.ok) {
       overview = (await overviewResp.json()) as OverviewMetricsDTO;
     } else if (overviewResp.status === 401 || overviewResp.status === 403) {
-      overviewNote = "Session expired or unauthorized — run `telefs login` for detailed cluster metrics.";
+      overviewNote = "Session expired or unauthorized — run `planefs login` for detailed cluster metrics.";
     } else {
       overviewNote = `Overview metrics unavailable (HTTP ${overviewResp.status}).`;
     }
   } else {
-    overviewNote = "Not signed in — run `telefs login --url <baseUrl>` for bot pool & storage metrics.";
+    overviewNote = "Not signed in — run `planefs login --url <baseUrl>` for bot pool & storage metrics.";
   }
 
   if (asJson) {
@@ -416,7 +416,7 @@ async function cmdStatus(flags: Record<string, string | boolean>): Promise<void>
     return;
   }
 
-  console.log(`${ansi.bold}${ansi.cyan}TeleFS System Status${ansi.reset} ${ansi.dim}(${baseUrl})${ansi.reset}`);
+  console.log(`${ansi.bold}${ansi.cyan}PlaneFS System Status${ansi.reset} ${ansi.dim}(${baseUrl})${ansi.reset}`);
   console.log("");
   console.log(`  ${ansi.bold}Profile:${ansi.reset}         ${status.deploymentProfile} (v${status.version})`);
   console.log(`  ${ansi.bold}Initialized:${ansi.reset}     ${status.initialized ? `${ansi.green}yes${ansi.reset}` : `${ansi.yellow}pending setup${ansi.reset}`}`);
@@ -501,7 +501,7 @@ async function cmdBuckets(flags: Record<string, string | boolean>): Promise<void
   const { baseUrl, token } = resolveConnection(flags, true);
   const asJson = getBoolFlag(flags, "json");
 
-  const resp = await apiFetch(baseUrl, "/_telefs/api/v1/buckets", { token });
+  const resp = await apiFetch(baseUrl, "/_planefs/api/v1/buckets", { token });
   if (!resp.ok) {
     throw new Error(`Failed to list buckets (${resp.status}): ${await readErrorMessage(resp)}`);
   }
@@ -530,7 +530,7 @@ async function cmdBuckets(flags: Record<string, string | boolean>): Promise<void
       b.name,
       b.ownerType ?? "user",
       b.versioning ?? "disabled",
-      b.encryptionEnabled === false ? "off" : "TFENC1",
+      b.encryptionEnabled === false ? "off" : "PFENC1",
       `${b.replicationFactor ?? 1}x`,
       b.objectCount !== undefined ? String(b.objectCount) : "-",
       b.totalBytes !== undefined ? formatBytes(b.totalBytes) : "-",
@@ -550,11 +550,11 @@ async function cmdExportMeta(flags: Record<string, string | boolean>): Promise<v
   const { baseUrl, token } = resolveConnection(flags, true);
   const outArg = getStringFlag(flags, "out");
   if (!outArg) {
-    throw new Error("Missing required `--out <file>`. Example: telefs export-meta --out backup.json");
+    throw new Error("Missing required `--out <file>`. Example: planefs export-meta --out backup.json");
   }
   const outPath = resolve(outArg);
 
-  const resp = await apiFetch(baseUrl, "/_telefs/api/v1/admin/export-meta", { token });
+  const resp = await apiFetch(baseUrl, "/_planefs/api/v1/admin/export-meta", { token });
   if (!resp.ok) {
     throw new Error(`Metadata export failed (${resp.status}): ${await readErrorMessage(resp)}`);
   }
@@ -572,7 +572,7 @@ async function cmdExportMeta(flags: Record<string, string | boolean>): Promise<v
   writeFileSync(outPath, serialized, "utf8");
 
   console.log(`${ansi.green}✓ Portable metadata snapshot exported${ansi.reset}`);
-  console.log(`  Format:  ${snapshot.format ?? "telefs-metadata-v1"}`);
+  console.log(`  Format:  ${snapshot.format ?? "planefs-metadata-v1"}`);
   console.log(`  Buckets: ${snapshot.buckets?.length ?? 0}`);
   console.log(`  Objects: ${snapshot.objectVersions?.length ?? 0}`);
   console.log(`  Chunks:  ${snapshot.chunks?.length ?? 0}`);
@@ -583,7 +583,7 @@ async function cmdImportMeta(flags: Record<string, string | boolean>): Promise<v
   const { baseUrl, token } = resolveConnection(flags, true);
   const inArg = getStringFlag(flags, "in");
   if (!inArg) {
-    throw new Error("Missing required `--in <file>`. Example: telefs import-meta --in backup.json");
+    throw new Error("Missing required `--in <file>`. Example: planefs import-meta --in backup.json");
   }
   const inPath = resolve(inArg);
   if (!existsSync(inPath)) {
@@ -597,7 +597,7 @@ async function cmdImportMeta(flags: Record<string, string | boolean>): Promise<v
     throw new Error(`Failed to parse JSON snapshot ${inPath}: ${err instanceof Error ? err.message : String(err)}`);
   }
 
-  const resp = await apiFetch(baseUrl, "/_telefs/api/v1/admin/import-meta", {
+  const resp = await apiFetch(baseUrl, "/_planefs/api/v1/admin/import-meta", {
     method: "POST",
     token,
     body: snapshot,
@@ -624,9 +624,9 @@ async function cmdSnapshot(flags: Record<string, string | boolean>): Promise<voi
   const asJson = getBoolFlag(flags, "json");
 
   const candidatePaths = [
-    "/_telefs/api/v1/telegram/snapshot",
-    "/_telefs/api/v1/admin/snapshots",
-    "/_telefs/api/v1/admin/snapshot",
+    "/_planefs/api/v1/telegram/snapshot",
+    "/_planefs/api/v1/admin/snapshots",
+    "/_planefs/api/v1/admin/snapshot",
   ];
 
   let resp: Response | null = null;
@@ -677,10 +677,10 @@ async function cmdSnapshot(flags: Record<string, string | boolean>): Promise<voi
 }
 
 function printHelp(): void {
-  console.log(`${ansi.bold}${ansi.cyan}telefs${ansi.reset} v${CLI_VERSION} — TeleFS Distributed S3-over-Telegram CLI
+  console.log(`${ansi.bold}${ansi.cyan}planefs${ansi.reset} v${CLI_VERSION} — PlaneFS Distributed S3-over-Telegram CLI
 
 ${ansi.bold}USAGE${ansi.reset}
-  telefs <command> [options]
+  planefs <command> [options]
 
 ${ansi.bold}COMMANDS${ansi.reset}
   login --url <baseUrl>             Authenticate via Better Auth RFC 8628 Device Flow
@@ -691,19 +691,19 @@ ${ansi.bold}COMMANDS${ansi.reset}
   snapshot                          Trigger an encrypted manifest snapshot pinned to Telegram
 
 ${ansi.bold}GLOBAL OPTIONS${ansi.reset}
-  --url, -u <baseUrl>               Override TeleFS base URL (or set TELEFS_URL)
-  --token, -t <bearer>              Override Bearer token (or set TELEFS_TOKEN)
+  --url, -u <baseUrl>               Override PlaneFS base URL (or set PLANEFS_URL)
+  --token, -t <bearer>              Override Bearer token (or set PLANEFS_TOKEN)
   --json, -j                        Output raw JSON (status, buckets, snapshot)
   --help, -h                        Show this help message
   --version, -v                     Show CLI version
 
 ${ansi.bold}EXAMPLES${ansi.reset}
-  telefs login --url https://storage.example.com
-  telefs status
-  telefs buckets
-  telefs export-meta --out telefs-backup.json
-  telefs import-meta --in telefs-backup.json --url https://new-host.example.com
-  telefs snapshot
+  planefs login --url https://storage.example.com
+  planefs status
+  planefs buckets
+  planefs export-meta --out planefs-backup.json
+  planefs import-meta --in planefs-backup.json --url https://new-host.example.com
+  planefs snapshot
 `);
 }
 
@@ -711,7 +711,7 @@ async function main(): Promise<void> {
   const { command, flags } = parseArgs(process.argv.slice(2));
 
   if (getBoolFlag(flags, "version") || command === "version") {
-    console.log(`telefs v${CLI_VERSION}`);
+    console.log(`planefs v${CLI_VERSION}`);
     return;
   }
   if (!command || command === "help" || getBoolFlag(flags, "help")) {
@@ -739,7 +739,7 @@ async function main(): Promise<void> {
       await cmdSnapshot(flags);
       break;
     default:
-      throw new Error(`Unknown command "${command}". Run \`telefs --help\` for usage.`);
+      throw new Error(`Unknown command "${command}". Run \`planefs --help\` for usage.`);
   }
 }
 

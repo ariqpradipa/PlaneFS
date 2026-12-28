@@ -1,4 +1,4 @@
-//! Axum HTTP router for `telefs-engine`: health, chunk streaming (PUT/GET Range/DELETE),
+//! Axum HTTP router for `planefs-engine`: health, chunk streaming (PUT/GET Range/DELETE),
 //! bot probing, Reed-Solomon erasure coding, and ffmpeg/SVG/PNG thumbnail generation.
 
 use axum::body::Body;
@@ -23,8 +23,8 @@ use tower_http::trace::TraceLayer;
 
 use crate::auth::{require_auth, JwksVerifier};
 use crate::crypto::{
-    decrypt_chunk_range_tfenc1, decrypt_tfenc1_partial_frames, plan_tfenc1_cipher_range,
-    TfencContext, TFENC1_FRAME_SIZE,
+    decrypt_chunk_range_pfenc1, decrypt_pfenc1_partial_frames, plan_pfenc1_cipher_range,
+    PfencContext, PFENC1_FRAME_SIZE,
 };
 use crate::erasure::{encode_stripe, reconstruct_stripe};
 use crate::telegram::{EngineMode, TelegramEngine, TelegramError};
@@ -110,7 +110,7 @@ async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         "security_posture": {
             "pqc_ready": true,
             "aes_256_gcm_pq_128bit": true,
-            "tfenc1_pqc_wrapped_dek_compatible": true,
+            "pfenc1_pqc_wrapped_dek_compatible": true,
             "tls_rustls_tls13": true,
             "jwks_auth_enforced": !state.auth.is_dev_no_auth()
         },
@@ -123,9 +123,9 @@ async fn upload_chunk(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let bot_token = header_str(&headers, "x-telefs-bot-token").unwrap_or_default();
-    let chat_id = header_str(&headers, "x-telefs-chat-id").unwrap_or_default();
-    let filename = header_str(&headers, "x-telefs-filename").unwrap_or("chunk.bin");
+    let bot_token = header_str(&headers, "x-planefs-bot-token").unwrap_or_default();
+    let chat_id = header_str(&headers, "x-planefs-chat-id").unwrap_or_default();
+    let filename = header_str(&headers, "x-planefs-filename").unwrap_or("chunk.bin");
 
     match state
         .telegram
@@ -142,8 +142,8 @@ async fn download_chunk(
     Path((chat_id, message_id)): Path<(String, i64)>,
     headers: HeaderMap,
 ) -> Response {
-    let bot_token = header_str(&headers, "x-telefs-bot-token").unwrap_or_default();
-    let file_id = header_str(&headers, "x-telefs-file-id");
+    let bot_token = header_str(&headers, "x-planefs-bot-token").unwrap_or_default();
+    let file_id = header_str(&headers, "x-planefs-file-id");
     let range_header = header_str(&headers, "range");
 
     match state
@@ -182,7 +182,7 @@ async fn delete_chunk(
     Path((chat_id, message_id)): Path<(String, i64)>,
     headers: HeaderMap,
 ) -> Response {
-    let bot_token = header_str(&headers, "x-telefs-bot-token").unwrap_or_default();
+    let bot_token = header_str(&headers, "x-planefs-bot-token").unwrap_or_default();
 
     match state
         .telegram
@@ -208,7 +208,7 @@ async fn test_bot(
     headers: HeaderMap,
     body: Bytes,
 ) -> impl IntoResponse {
-    let token = header_str(&headers, "x-telefs-bot-token")
+    let token = header_str(&headers, "x-planefs-bot-token")
         .map(str::to_string)
         .or_else(|| {
             serde_json::from_slice::<TestBotBody>(&body)
@@ -390,7 +390,7 @@ async fn generate_thumbnail(
             query.filename.unwrap_or_else(|| "object".to_string()),
             query
                 .content_type
-                .or_else(|| header_str(&headers, "x-telefs-content-type").map(str::to_string))
+                .or_else(|| header_str(&headers, "x-planefs-content-type").map(str::to_string))
                 .unwrap_or_else(|| "application/octet-stream".to_string()),
             query.width.unwrap_or(320).clamp(32, 1280),
             query.height.unwrap_or(180).clamp(32, 1280),
@@ -405,7 +405,7 @@ async fn generate_thumbnail(
             return Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "image/png")
-                .header("x-telefs-thumbnail-engine", "ffmpeg")
+                .header("x-planefs-thumbnail-engine", "ffmpeg")
                 .body(Body::from(png_bytes))
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
         }
@@ -416,7 +416,7 @@ async fn generate_thumbnail(
         return Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "image/png")
-            .header("x-telefs-thumbnail-engine", "placeholder-png")
+            .header("x-planefs-thumbnail-engine", "placeholder-png")
             .body(Body::from(png))
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
@@ -425,7 +425,7 @@ async fn generate_thumbnail(
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "image/svg+xml; charset=utf-8")
-        .header("x-telefs-thumbnail-engine", "placeholder-svg")
+        .header("x-planefs-thumbnail-engine", "placeholder-svg")
         .body(Body::from(svg))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
@@ -433,8 +433,8 @@ async fn generate_thumbnail(
 async fn run_ffmpeg_thumbnail(input_bytes: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
     let unique = rand::random::<u64>();
     let dir = std::env::temp_dir();
-    let in_path = dir.join(format!("telefs_thumb_in_{unique}.bin"));
-    let out_path = dir.join(format!("telefs_thumb_out_{unique}.png"));
+    let in_path = dir.join(format!("planefs_thumb_in_{unique}.bin"));
+    let out_path = dir.join(format!("planefs_thumb_out_{unique}.png"));
 
     if tokio::fs::write(&in_path, input_bytes).await.is_err() {
         return None;
@@ -641,26 +641,26 @@ async fn fetch_and_decrypt_stream_chunk(
         return Ok(Bytes::new());
     }
 
-    let is_tfenc1 = chunk.cipher_spec == "TFENC1-AES256GCM";
+    let is_pfenc1 = chunk.cipher_spec == "PFENC1-AES256GCM";
     let slice_len = chunk.slice_end_inclusive - chunk.slice_start + 1;
-    let use_partial_seek = is_tfenc1
+    let use_partial_seek = is_pfenc1
         && chunk
             .plaintext_size
             .map(|total| total > 256 * 1024 && slice_len * 2 <= total)
             .unwrap_or(false);
 
     let mut dek = [0u8; 32];
-    if is_tfenc1 {
+    if is_pfenc1 {
         let dek_vec = chunk
             .dek_b64
             .as_deref()
             .and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok())
             .filter(|v| v.len() == 32)
-            .ok_or_else(|| std::io::Error::other("Invalid TFENC1 DEK"))?;
+            .ok_or_else(|| std::io::Error::other("Invalid PFENC1 DEK"))?;
         dek.copy_from_slice(&dek_vec);
     }
 
-    let ctx = TfencContext {
+    let ctx = PfencContext {
         tenant_id: chunk.tenant_id,
         bucket_id: chunk.bucket_id,
         object_id: chunk.object_id,
@@ -670,11 +670,11 @@ async fn fetch_and_decrypt_stream_chunk(
     // Partial-frame range seek fast path: downloads ONLY 32B header + exact 64 KiB encrypted frames!
     if use_partial_seek {
         if let Some(plaintext_total) = chunk.plaintext_size {
-            let plan = plan_tfenc1_cipher_range(
+            let plan = plan_pfenc1_cipher_range(
                 chunk.slice_start,
                 chunk.slice_end_inclusive,
                 plaintext_total,
-                TFENC1_FRAME_SIZE,
+                PFENC1_FRAME_SIZE,
             );
             let frames_range = format!("bytes={}-{}", plan.cipher_start, plan.cipher_end);
             for rep in &chunk.replicas {
@@ -697,7 +697,7 @@ async fn fetch_and_decrypt_stream_chunk(
                     )
                     .await;
                 if let (Ok(hdr), Ok(frames)) = (hdr_res, frames_res) {
-                    if let Ok(plain) = decrypt_tfenc1_partial_frames(
+                    if let Ok(plain) = decrypt_pfenc1_partial_frames(
                         &dek,
                         &hdr.bytes,
                         &frames.bytes,
@@ -742,8 +742,8 @@ async fn fetch_and_decrypt_stream_chunk(
         ));
     };
 
-    if is_tfenc1 {
-        let plain = decrypt_chunk_range_tfenc1(
+    if is_pfenc1 {
+        let plain = decrypt_chunk_range_pfenc1(
             &dek,
             &raw_bytes,
             &ctx,
@@ -760,7 +760,7 @@ async fn fetch_and_decrypt_stream_chunk(
 }
 
 /// Streams arbitrarily many Telegram chunks (e.g. a 10+ GB movie or archive) in ONE single HTTP
-/// response with a 3-chunk concurrent prefetch pipeline, partial-frame TFENC1 seek decryption,
+/// response with a 3-chunk concurrent prefetch pipeline, partial-frame PFENC1 seek decryption,
 /// and bounded O(1) memory backpressure!
 async fn stream_object(
     State(state): State<Arc<AppState>>,
@@ -787,7 +787,7 @@ async fn stream_object(
             )
                 .into_response();
         }
-        if c.cipher_spec == "TFENC1-AES256GCM" {
+        if c.cipher_spec == "PFENC1-AES256GCM" {
             let valid_dek = c
                 .dek_b64
                 .as_deref()
@@ -797,7 +797,7 @@ async fn stream_object(
             if !valid_dek {
                 return (
                     StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": "Invalid or missing 32-byte base64 dek_b64 for TFENC1 chunk" })),
+                    Json(json!({ "error": "Invalid or missing 32-byte base64 dek_b64 for PFENC1 chunk" })),
                 )
                     .into_response();
             }

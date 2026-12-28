@@ -3,13 +3,13 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>TeleFS — S3-Compatible Telegram Object Storage</title>
+    <title>PlaneFS — S3-Compatible Telegram Object Storage</title>
     <meta
       name="description"
       content="Enterprise, multi-tenant, S3-compatible object storage backed by Telegram with post-quantum encryption, streaming media support, and scoped MCP automation."
     />
-    <meta name="application-name" content="TeleFS" />
-    <meta name="apple-mobile-web-app-title" content="TeleFS" />
+    <meta name="application-name" content="PlaneFS" />
+    <meta name="apple-mobile-web-app-title" content="PlaneFS" />
     <meta name="theme-color" content="#09090b" media="(prefers-color-scheme: dark)" />
     <meta name="theme-color" content="#fafafa" media="(prefers-color-scheme: light)" />
 
@@ -23,16 +23,16 @@
 
     <!-- OpenGraph / Social Card -->
     <meta property="og:type" content="website" />
-    <meta property="og:title" content="TeleFS — S3-Compatible Telegram Object Storage" />
+    <meta property="og:title" content="PlaneFS — S3-Compatible Telegram Object Storage" />
     <meta
       property="og:description"
-      content="Enterprise S3-compatible object storage backed by Telegram. Cloudflare Workers native & self-hosted Docker, post-quantum TFENC1 encryption, and scoped MCP control plane."
+      content="Enterprise S3-compatible object storage backed by Telegram. Cloudflare Workers native & self-hosted Docker, post-quantum PFENC1 encryption, and scoped MCP control plane."
     />
     <meta property="og:image" content="%BASE_URL%og-image.png" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="TeleFS — S3-Compatible Telegram Object Storage" />
+    <meta name="twitter:title" content="PlaneFS — S3-Compatible Telegram Object Storage" />
     <meta
       name="twitter:description"
       content="Enterprise S3-compatible object storage backed by Telegram with post-quantum encryption and scoped MCP control plane."
@@ -42,7 +42,7 @@
     <script>
       (() => {
         try {
-          const t = localStorage.getItem("telefs-theme") || "dark";
+          const t = localStorage.getItem("planefs-theme") || "dark";
           const dark = t === "dark" || (t === "system" && matchMedia("(prefers-color-scheme: dark)").matches);
           document.documentElement.classList.toggle("dark", dark);
         } catch {}

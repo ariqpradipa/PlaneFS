@@ -128,8 +128,8 @@ export class MemoryTelegramTransport implements TelegramTransport {
     return {
       ok: token.length >= 10,
       botId: prefix,
-      username: `telefs_demo_${prefix.slice(0, 6)}_bot`,
-      firstName: "TeleFS Demo Bot",
+      username: `planefs_demo_${prefix.slice(0, 6)}_bot`,
+      firstName: "PlaneFS Demo Bot",
       latencyMs: 2,
     };
   }

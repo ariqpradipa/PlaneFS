@@ -134,9 +134,9 @@ export const ALL_SCOPE_PERMISSIONS = [
 ] as const;
 
 export const scopePermissionSchema = z.enum(ALL_SCOPE_PERMISSIONS);
-export type TelefsScopePermission = z.infer<typeof scopePermissionSchema>;
+export type PlanefsScopePermission = z.infer<typeof scopePermissionSchema>;
 
-export const READ_ONLY_PERMISSIONS: readonly TelefsScopePermission[] = [
+export const READ_ONLY_PERMISSIONS: readonly PlanefsScopePermission[] = [
   "system:read",
   "users:read",
   "workspaces:read",
@@ -150,7 +150,7 @@ export const READ_ONLY_PERMISSIONS: readonly TelefsScopePermission[] = [
   "audit:read",
 ];
 
-export const MEMBER_MAX_PERMISSIONS: readonly TelefsScopePermission[] = [
+export const MEMBER_MAX_PERMISSIONS: readonly PlanefsScopePermission[] = [
   "workspaces:read",
   "buckets:read",
   "objects:read",
@@ -162,7 +162,7 @@ export const MEMBER_MAX_PERMISSIONS: readonly TelefsScopePermission[] = [
   "s3keys:manage",
 ];
 
-export const WORKSPACE_ADMIN_MAX_PERMISSIONS: readonly TelefsScopePermission[] = [
+export const WORKSPACE_ADMIN_MAX_PERMISSIONS: readonly PlanefsScopePermission[] = [
   ...MEMBER_MAX_PERMISSIONS,
   "workspaces:members",
   "buckets:write",
@@ -172,9 +172,9 @@ export const WORKSPACE_ADMIN_MAX_PERMISSIONS: readonly TelefsScopePermission[] =
   "mcp:manage",
 ];
 
-export const INSTANCE_ADMIN_MAX_PERMISSIONS: readonly TelefsScopePermission[] = [...ALL_SCOPE_PERMISSIONS];
+export const INSTANCE_ADMIN_MAX_PERMISSIONS: readonly PlanefsScopePermission[] = [...ALL_SCOPE_PERMISSIONS];
 
-export const TIER_MAX_PERMISSIONS: Record<AccessTier, readonly TelefsScopePermission[]> = {
+export const TIER_MAX_PERMISSIONS: Record<AccessTier, readonly PlanefsScopePermission[]> = {
   instance_admin: INSTANCE_ADMIN_MAX_PERMISSIONS,
   workspace_admin: WORKSPACE_ADMIN_MAX_PERMISSIONS,
   member: MEMBER_MAX_PERMISSIONS,
@@ -214,7 +214,7 @@ export interface ScopedTokenDTO {
   organizationId: string | null;
   allowedBuckets: string[];
   allowedPrefixes: string[];
-  permissions: TelefsScopePermission[];
+  permissions: PlanefsScopePermission[];
   readOnly: boolean;
   enabled: boolean;
   ownerUserId: string;
@@ -236,7 +236,7 @@ export interface WhoAmIDTO {
   readOnly: boolean;
   allowedBuckets: string[] | null;
   allowedPrefixes: string[] | null;
-  permissions: TelefsScopePermission[];
+  permissions: PlanefsScopePermission[];
   workspaces: Array<{
     id: string;
     name: string;

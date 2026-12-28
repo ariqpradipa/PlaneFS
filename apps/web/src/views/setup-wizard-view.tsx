@@ -1,5 +1,5 @@
 import * as React from "react";
-import type { RegistrationMode, SystemStatusDTO } from "@telefs/contracts";
+import type { RegistrationMode, SystemStatusDTO } from "@planefs/contracts";
 import {
   ArrowLeftIcon,
   ArrowRightIcon,
@@ -14,7 +14,7 @@ import {
   ZapIcon,
 } from "lucide-react";
 import { toast } from "sonner";
-import { TelefsLogo } from "@/components/brand/telefs-logo";
+import { PlanefsLogo } from "@/components/brand/planefs-logo";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -137,7 +137,7 @@ export function SetupWizardView({ status, onCompleted }: SetupWizardViewProps) {
         firstBucketName: firstBucketName.trim().toLowerCase() || undefined,
       });
       setResult({ bucket: res.bucket, initialS3Key: res.initialS3Key });
-      toast.success("TeleFS initialized and ready!");
+      toast.success("PlaneFS initialized and ready!");
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Setup failed");
     } finally {
@@ -156,13 +156,13 @@ export function SetupWizardView({ status, onCompleted }: SetupWizardViewProps) {
     : "";
 
   return (
-    <div className="telefs-grid-bg flex min-h-svh flex-col items-center justify-center p-6 py-12">
-      <div className="telefs-page-enter w-full max-w-2xl space-y-6">
+    <div className="planefs-grid-bg flex min-h-svh flex-col items-center justify-center p-6 py-12">
+      <div className="planefs-page-enter w-full max-w-2xl space-y-6">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
-            <TelefsLogo className="size-9" />
+            <PlanefsLogo className="size-9" />
             <div>
-              <h1 className="text-lg font-semibold tracking-tight">TeleFS Initial Configuration</h1>
+              <h1 className="text-lg font-semibold tracking-tight">PlaneFS Initial Configuration</h1>
               <p className="text-xs text-muted-foreground">
                 Configure access policy, Telegram storage pool, Micro-R2 cache, and initial S3 bucket.
               </p>
@@ -215,13 +215,13 @@ export function SetupWizardView({ status, onCompleted }: SetupWizardViewProps) {
           </div>
         )}
 
-        <Card key={result ? "done" : `step-${step}`} className="telefs-page-enter shadow-2xl">
+        <Card key={result ? "done" : `step-${step}`} className="planefs-page-enter shadow-2xl">
           {result ? (
             <>
               <CardHeader>
                 <div className="flex items-center gap-2 text-emerald-500">
                   <CheckCircle2Icon className="size-5" />
-                  <CardTitle>TeleFS Instance Ready</CardTitle>
+                  <CardTitle>PlaneFS Instance Ready</CardTitle>
                 </div>
                 <CardDescription>
                   Save your one-time initial S3 credentials below. The secret key cannot be retrieved again.
@@ -275,7 +275,7 @@ export function SetupWizardView({ status, onCompleted }: SetupWizardViewProps) {
               </CardContent>
               <CardFooter className="justify-end">
                 <Button onClick={() => void onCompleted()} className="gap-1.5">
-                  Enter TeleFS Console
+                  Enter PlaneFS Console
                   <ArrowRightIcon className="size-4" />
                 </Button>
               </CardFooter>
@@ -285,7 +285,7 @@ export function SetupWizardView({ status, onCompleted }: SetupWizardViewProps) {
               <CardHeader>
                 <CardTitle>1. Access &amp; Registration Mode</CardTitle>
                 <CardDescription>
-                  Control how additional users can join this TeleFS deployment. You can change this anytime in Super
+                  Control how additional users can join this PlaneFS deployment. You can change this anytime in Super
                   Admin.
                 </CardDescription>
               </CardHeader>
@@ -489,7 +489,7 @@ export function SetupWizardView({ status, onCompleted }: SetupWizardViewProps) {
               <CardHeader>
                 <CardTitle className="flex items-center gap-2">
                   <ZapIcon className="size-4 text-violet-500" />
-                  3. Micro-R2 Hot Cache &amp; TFENC1 Encryption
+                  3. Micro-R2 Hot Cache &amp; PFENC1 Encryption
                 </CardTitle>
                 <CardDescription>
                   Amplify Cloudflare R2&apos;s free 10 GB tier into terabytes of Telegram storage with hot-chunk LRU
@@ -504,7 +504,7 @@ export function SetupWizardView({ status, onCompleted }: SetupWizardViewProps) {
                       <div className="text-xs text-muted-foreground">
                         {status.capabilities.hasR2
                           ? "Cloudflare R2 binding detected on this instance."
-                          : "No R2 binding detected — TeleFS will run in Pure Telegram + D1 Inline mode."}
+                          : "No R2 binding detected — PlaneFS will run in Pure Telegram + D1 Inline mode."}
                       </div>
                     </div>
                     <Switch
@@ -534,7 +534,7 @@ export function SetupWizardView({ status, onCompleted }: SetupWizardViewProps) {
 
                 <Alert>
                   <ShieldCheckIcon className="size-4 text-emerald-500" />
-                  <AlertTitle>TFENC1 Envelope Encryption Enabled by Default</AlertTitle>
+                  <AlertTitle>PFENC1 Envelope Encryption Enabled by Default</AlertTitle>
                   <AlertDescription className="text-xs">
                     Every chunk uploaded to Telegram is encrypted using AES-256-GCM with unique 96-bit nonces and
                     HKDF-derived per-chunk subkeys bound to Tenant, Bucket, Object, and Chunk index AAD. Telegram never

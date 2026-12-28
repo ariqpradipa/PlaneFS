@@ -1,16 +1,16 @@
-// High-Speed Media Streaming Gateway (`/_telefs/stream/:bucket/*`)
+// High-Speed Media Streaming Gateway (`/_planefs/stream/:bucket/*`)
 // Built for Video, Audio, Movies, Music, HLS (.m3u8), DASH (.mpd), Subtitles (.vtt/.srt),
 // and external players (VLC, MPV, IINA, Infuse, Kodi, Jellyfin, Safari AVPlayer, Chrome, Firefox):
-// - Instant timestamp seeking via RFC 9110 Range + If-Range + TFENC1 64 KiB frame decryption
+// - Instant timestamp seeking via RFC 9110 Range + If-Range + PFENC1 64 KiB frame decryption
 // - Bounded 2-chunk parallel read-ahead prefetch for smooth 2x–3x playback speed & high-bitrate 4K
 // - Adaptive 16 MiB sliding-window HTTP 206 on Cloudflare Free (unlimited movie length in $0 plan!)
 // - Prefix-scoped HMAC-SHA-256 streaming tokens with automatic HLS (.m3u8) segment rewriting
 
-import type { DeploymentProfile } from "@telefs/contracts";
+import type { DeploymentProfile } from "@planefs/contracts";
 import { and, eq } from "drizzle-orm";
 import { Hono } from "hono";
-import type { TelefsAuth } from "../auth/create-auth.js";
-import { normalizeMasterKey } from "../crypto/tfenc.js";
+import type { PlanefsAuth } from "../auth/create-auth.js";
+import { normalizeMasterKey } from "../crypto/pfenc.js";
 import * as schema from "../db/schema.sqlite.js";
 import {
   evaluateBucketPolicy,
@@ -19,7 +19,7 @@ import {
   parseHttpRangeHeader,
 } from "../s3/conditionals.js";
 import { formatHttpDate, quoteEtag } from "../s3/xml.js";
-import { S3DomainError, type TelefsStorageEngine } from "../storage/engine.js";
+import { S3DomainError, type PlanefsStorageEngine } from "../storage/engine.js";
 import {
   detectMediaKind,
   isHlsPlaylistKey,
@@ -37,8 +37,8 @@ import { RustEngineTransport } from "../telegram/engine-client.js";
 
 export interface MediaStreamRouterDeps {
   db: any;
-  auth: TelefsAuth;
-  engine: TelefsStorageEngine;
+  auth: PlanefsAuth;
+  engine: PlanefsStorageEngine;
   masterEncryptionKey: string;
   deploymentProfile: DeploymentProfile;
   /** Optional explicit open-range window override (default: 16 MiB on CF Free without VPS, unlimited otherwise) */
@@ -90,8 +90,8 @@ export function createMediaStreamRouter(deps: MediaStreamRouterDeps) {
     const method = req.method.toUpperCase();
     const url = new URL(req.url);
     const bucketName = decodeURIComponent(c.req.param("bucket") ?? "");
-    const prefixBase = `/_telefs/stream/${encodeURIComponent(bucketName)}/`;
-    const rawPrefixBase = `/_telefs/stream/${bucketName}/`;
+    const prefixBase = `/_planefs/stream/${encodeURIComponent(bucketName)}/`;
+    const rawPrefixBase = `/_planefs/stream/${bucketName}/`;
     const rawKey = url.pathname.startsWith(prefixBase)
       ? url.pathname.slice(prefixBase.length)
       : url.pathname.startsWith(rawPrefixBase)
@@ -135,7 +135,7 @@ export function createMediaStreamRouter(deps: MediaStreamRouterDeps) {
       authorized = true;
     }
 
-    // (2) Scoped API / MCP Token (`x-api-key` or `Authorization: Bearer tfs_mcp_...` / `tfs_mgmt_...`)
+    // (2) Scoped API / MCP Token (`x-api-key` or `Authorization: Bearer pfs_mcp_...` / `pfs_mgmt_...`)
     //     OR Better Auth session cookie / CLI Bearer — strictly enforced via zero-trust RBAC!
     if (!authorized) {
       const hasScopedKey = Boolean(extractScopedApiKeyFromRequest(req));
@@ -202,7 +202,7 @@ export function createMediaStreamRouter(deps: MediaStreamRouterDeps) {
     h.set("content-type", contentType);
     h.set("etag", quoteEtag(version.etag));
     h.set("last-modified", formatHttpDate(version.createdAt));
-    h.set("x-telefs-media-kind", mediaKind);
+    h.set("x-planefs-media-kind", mediaKind);
     h.set(
       "content-disposition",
       wantDownload
@@ -233,7 +233,7 @@ export function createMediaStreamRouter(deps: MediaStreamRouterDeps) {
         return new Response(read.stream, { status: 200, headers: h });
       }
 
-      // Otherwise delegate to Rust `telefs-engine` if available (ffmpeg frame/image extraction or PNG/SVG fallback)
+      // Otherwise delegate to Rust `planefs-engine` if available (ffmpeg frame/image extraction or PNG/SVG fallback)
       try {
         const poolCtx = await deps.engine.resolvePoolContext(bucket);
         if (poolCtx.transport instanceof RustEngineTransport) {

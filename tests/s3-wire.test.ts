@@ -39,7 +39,7 @@ import {
   applySqliteSchemaSync,
   createS3AccessKeyRecord,
   createS3Handler,
-  createTelefsApp,
+  createPlanefsApp,
   decodeAwsChunkedPayload,
   hmacSha256Hex,
   md5Hex,
@@ -49,7 +49,7 @@ import {
   sqliteSchema,
   deriveSigV4SigningKey,
   EMPTY_SHA256_HEX,
-} from "@telefs/core";
+} from "@planefs/core";
 import { eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/bun-sqlite";
 
@@ -63,7 +63,7 @@ let transport: MemoryTelegramTransport;
 let accessKeyId: string;
 let secretAccessKey: string;
 let sqlite: Database;
-let engineRef: ReturnType<typeof createTelefsApp>["engine"];
+let engineRef: ReturnType<typeof createPlanefsApp>["engine"];
 
 describe("Full S3 Protocol Compatibility Suite (@aws-sdk/client-s3 v3 2025/2026 + Wire Contracts)", () => {
   beforeAll(async () => {
@@ -74,7 +74,7 @@ describe("Full S3 Protocol Compatibility Suite (@aws-sdk/client-s3 v3 2025/2026 
     transport = new MemoryTelegramTransport({ maxChunkBytes: 64 * 1024 });
 
     let baseUrlHolder = "http://127.0.0.1:0";
-    const { app, engine } = createTelefsApp({
+    const { app, engine } = createPlanefsApp({
       db,
       dialect: "sqlite",
       authSchema: sqliteSchema.authSchemaSqlite,
@@ -113,13 +113,13 @@ describe("Full S3 Protocol Compatibility Suite (@aws-sdk/client-s3 v3 2025/2026 
     endpoint = baseUrlHolder;
 
     // Bootstrap admin user via Better Auth
-    const signup = await fetch(`${endpoint}/_telefs/api/auth/sign-up/email`, {
+    const signup = await fetch(`${endpoint}/_planefs/api/auth/sign-up/email`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ name: "S3 Tester", email: "s3@telefs.dev", password: "TestPassword123!" }),
+      body: JSON.stringify({ name: "S3 Tester", email: "s3@planefs.dev", password: "TestPassword123!" }),
     });
     expect(signup.status).toBe(200);
-    const [u] = await db.select().from(sqliteSchema.user).where(eq(sqliteSchema.user.email, "s3@telefs.dev"));
+    const [u] = await db.select().from(sqliteSchema.user).where(eq(sqliteSchema.user.email, "s3@planefs.dev"));
     const keyRec = await createS3AccessKeyRecord({
       db,
       masterEncryptionKey: MASTER_KEY,
@@ -180,14 +180,14 @@ describe("Full S3 Protocol Compatibility Suite (@aws-sdk/client-s3 v3 2025/2026 
   it("stores small objects inline and multi-chunk objects encrypted in Telegram with exact Range, Conditional, Metadata, and Tag support", async () => {
     // 1. Small inline object (< 16 KiB) -> 0 Telegram uploads!
     const uploadsBeforeInline = transport.uploadCount;
-    const smallBody = new TextEncoder().encode("hello telefs inline!");
+    const smallBody = new TextEncoder().encode("hello planefs inline!");
     const putSmall = await s3.send(
       new PutObjectCommand({
         Bucket: "alpha-bucket",
         Key: "docs/hello.txt",
         Body: smallBody,
         ContentType: "text/plain",
-        Metadata: { author: "encore", project: "telefs" },
+        Metadata: { author: "encore", project: "planefs" },
         Tagging: "tier=hot&team=core",
       }),
     );

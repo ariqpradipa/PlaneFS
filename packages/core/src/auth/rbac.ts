@@ -1,5 +1,5 @@
 // Zero-Trust Three-Tier RBAC & Scoped Token Engine
-// Shared across BOTH TeleFS Management REST API (/_telefs/api/v1/*) AND Streamable HTTP MCP Server (/_telefs/mcp).
+// Shared across BOTH PlaneFS Management REST API (/_planefs/api/v1/*) AND Streamable HTTP MCP Server (/_planefs/mcp).
 // Security invariant:
 //   EffectivePermissions = LiveUserAndOrgRolePermissions ∩ ScopedTokenPolicy ∩ ReadOnlyKillSwitch
 // Never trusts cached cookies on mutations; re-validates live DB user ban state, instance role, and org membership
@@ -12,17 +12,17 @@ import {
   READ_ONLY_PERMISSIONS,
   type ScopedTokenPolicy,
   scopedTokenPolicySchema,
-  type TelefsScopePermission,
+  type PlanefsScopePermission,
   TIER_MAX_PERMISSIONS,
   WORKSPACE_ADMIN_MAX_PERMISSIONS,
-} from "@telefs/contracts";
+} from "@planefs/contracts";
 import { and, eq } from "drizzle-orm";
 import * as schema from "../db/schema.sqlite.js";
-import type { TelefsAuth } from "./create-auth.js";
+import type { PlanefsAuth } from "./create-auth.js";
 
-const READ_ONLY_SET = new Set<TelefsScopePermission>(READ_ONLY_PERMISSIONS);
+const READ_ONLY_SET = new Set<PlanefsScopePermission>(READ_ONLY_PERMISSIONS);
 
-const ORG_ROLE_PERMISSIONS: Record<string, readonly TelefsScopePermission[]> = {
+const ORG_ROLE_PERMISSIONS: Record<string, readonly PlanefsScopePermission[]> = {
   owner: WORKSPACE_ADMIN_MAX_PERMISSIONS,
   admin: WORKSPACE_ADMIN_MAX_PERMISSIONS,
   uploader: [
@@ -55,7 +55,7 @@ const ORG_ROLE_PERMISSIONS: Record<string, readonly TelefsScopePermission[]> = {
 };
 
 // Personal (non-workspace) account owners can manage their own personal buckets, objects, and S3/MCP tokens
-const PERSONAL_USER_PERMISSIONS: readonly TelefsScopePermission[] = [
+const PERSONAL_USER_PERMISSIONS: readonly PlanefsScopePermission[] = [
   "workspaces:read",
   "workspaces:manage",
   "buckets:read",
@@ -96,7 +96,7 @@ export interface ResolvedPrincipal {
   readOnly: boolean;
   allowedBuckets: string[] | null;
   allowedPrefixes: string[] | null;
-  permissions: Set<TelefsScopePermission>;
+  permissions: Set<PlanefsScopePermission>;
   memberships: WorkspaceMembershipInfo[];
 }
 
@@ -106,7 +106,7 @@ export function extractScopedApiKeyFromRequest(req: Request): string | null {
   const authHeader = req.headers.get("authorization")?.trim();
   if (authHeader && /^Bearer\s+/i.test(authHeader)) {
     const token = authHeader.replace(/^Bearer\s+/i, "").trim();
-    if (token.startsWith("tfs_mcp_") || token.startsWith("tfs_mgmt_")) {
+    if (token.startsWith("pfs_mcp_") || token.startsWith("pfs_mgmt_")) {
       return token;
     }
   }
@@ -124,23 +124,23 @@ export function parseStoredTokenPolicy(rawMetadata: unknown, prefix?: string | n
     }
   }
   if (!obj || typeof obj !== "object") return null;
-  const candidate = "telefsScope" in (obj as Record<string, unknown>) ? (obj as Record<string, unknown>).telefsScope : obj;
+  const candidate = "planefsScope" in (obj as Record<string, unknown>) ? (obj as Record<string, unknown>).planefsScope : obj;
   const parsed = scopedTokenPolicySchema.safeParse(candidate);
   if (!parsed.success) return null;
   return {
     ...parsed.data,
-    kind: prefix === "tfs_mcp_" ? "mcp" : parsed.data.kind,
+    kind: prefix === "pfs_mcp_" ? "mcp" : parsed.data.kind,
   };
 }
 
 function intersectPermissions(
-  liveRolePerms: Iterable<TelefsScopePermission>,
+  liveRolePerms: Iterable<PlanefsScopePermission>,
   tokenPolicy: ScopedTokenPolicy | null,
-): Set<TelefsScopePermission> {
-  const result = new Set<TelefsScopePermission>(liveRolePerms);
+): Set<PlanefsScopePermission> {
+  const result = new Set<PlanefsScopePermission>(liveRolePerms);
   if (tokenPolicy) {
-    const tierCap = new Set<TelefsScopePermission>(TIER_MAX_PERMISSIONS[tokenPolicy.tier]);
-    const tokenGranted = new Set<TelefsScopePermission>(tokenPolicy.permissions);
+    const tierCap = new Set<PlanefsScopePermission>(TIER_MAX_PERMISSIONS[tokenPolicy.tier]);
+    const tokenGranted = new Set<PlanefsScopePermission>(tokenPolicy.permissions);
     for (const p of Array.from(result)) {
       if (!tierCap.has(p) || !tokenGranted.has(p)) {
         result.delete(p);
@@ -160,7 +160,7 @@ function computeLivePermissionsForContext(params: {
   activeOrganizationId: string | null;
   activeOrganizationRole: string | null;
   tokenTier?: AccessTier | null;
-}): { effectiveTier: AccessTier; livePerms: readonly TelefsScopePermission[] } {
+}): { effectiveTier: AccessTier; livePerms: readonly PlanefsScopePermission[] } {
   const { instanceRole, activeOrganizationId, activeOrganizationRole, tokenTier } = params;
 
   // Token explicitly capped to member or workspace_admin MUST NOT elevate to instance_admin!
@@ -206,13 +206,13 @@ function computeLivePermissionsForContext(params: {
 }
 
 /**
- * Authenticates a request via Scoped MCP/API Token (`Authorization: Bearer tfs_mcp_...` / `x-api-key`)
+ * Authenticates a request via Scoped MCP/API Token (`Authorization: Bearer pfs_mcp_...` / `x-api-key`)
  * OR Better Auth session (cookie / CLI Bearer), re-hydrating LIVE DB user + org membership roles.
  */
 export async function resolveRequestPrincipal(params: {
   req: Request;
   db: any;
-  auth: TelefsAuth;
+  auth: PlanefsAuth;
   disableCookieCache?: boolean;
 }): Promise<ResolvedPrincipal | null> {
   const { req, db, auth, disableCookieCache = false } = params;
@@ -244,11 +244,11 @@ export async function resolveRequestPrincipal(params: {
       tokenId = keyRec.id ?? null;
       tokenPolicy = parseStoredTokenPolicy(keyRec.metadata, keyRec.prefix);
       authMethod =
-        rawApiKey.startsWith("tfs_mcp_") || keyRec.prefix === "tfs_mcp_" || tokenPolicy?.kind === "mcp"
+        rawApiKey.startsWith("pfs_mcp_") || keyRec.prefix === "pfs_mcp_" || tokenPolicy?.kind === "mcp"
           ? "mcp_token"
           : "api_key";
 
-      // Fail-closed: `tfs_mcp_` tokens MUST carry a valid parsed scope policy!
+      // Fail-closed: `pfs_mcp_` tokens MUST carry a valid parsed scope policy!
       if (authMethod === "mcp_token" && !tokenPolicy) {
         return null;
       }
@@ -301,9 +301,9 @@ export async function resolveRequestPrincipal(params: {
 
   // Determine effective active workspace:
   // 1. If token policy locks an organizationId, caller is STRICTLY pinned to that workspace (cannot override via header!)
-  // 2. Otherwise check explicit `x-telefs-workspace` header (only if caller is member or instance admin)
+  // 2. Otherwise check explicit `x-planefs-workspace` header (only if caller is member or instance admin)
   // 3. Otherwise fall back to session activeOrganizationId
-  const headerWorkspace = req.headers.get("x-telefs-workspace")?.trim() || null;
+  const headerWorkspace = req.headers.get("x-planefs-workspace")?.trim() || null;
   let activeOrganizationId: string | null = null;
   if (tokenPolicy?.organizationId) {
     activeOrganizationId = tokenPolicy.organizationId;
@@ -362,7 +362,7 @@ export async function resolveRequestPrincipal(params: {
   };
 }
 
-export function hasPermission(principal: ResolvedPrincipal, perm: TelefsScopePermission): boolean {
+export function hasPermission(principal: ResolvedPrincipal, perm: PlanefsScopePermission): boolean {
   return principal.permissions.has(perm);
 }
 
@@ -516,7 +516,7 @@ export function validateAndClampTokenPolicy(params: {
   organizationId?: string | null;
   allowedBuckets?: string[];
   allowedPrefixes?: string[];
-  permissions?: TelefsScopePermission[];
+  permissions?: PlanefsScopePermission[];
   readOnly?: boolean;
 }): { ok: true; policy: ScopedTokenPolicy } | { ok: false; error: string } {
   const { caller, kind, tier, allowedBuckets, allowedPrefixes, readOnly = false } = params;
@@ -559,18 +559,18 @@ export function validateAndClampTokenPolicy(params: {
   }
 
   // Determine maximum permissions allowed for this requested tier + caller's live role in that target context
-  const tierMax = new Set<TelefsScopePermission>(TIER_MAX_PERMISSIONS[tier]);
-  let contextMax: Set<TelefsScopePermission>;
+  const tierMax = new Set<PlanefsScopePermission>(TIER_MAX_PERMISSIONS[tier]);
+  let contextMax: Set<PlanefsScopePermission>;
   if (tier === "instance_admin") {
-    contextMax = new Set<TelefsScopePermission>(INSTANCE_ADMIN_MAX_PERMISSIONS);
+    contextMax = new Set<PlanefsScopePermission>(INSTANCE_ADMIN_MAX_PERMISSIONS);
   } else if (tier === "workspace_admin") {
-    contextMax = new Set<TelefsScopePermission>(WORKSPACE_ADMIN_MAX_PERMISSIONS);
+    contextMax = new Set<PlanefsScopePermission>(WORKSPACE_ADMIN_MAX_PERMISSIONS);
   } else if (targetOrgId && !isInstanceAdmin(caller)) {
     const role = getOrgRoleForPrincipal(caller, targetOrgId) ?? "readonly";
     const orgAllowed = ORG_ROLE_PERMISSIONS[role.toLowerCase()] ?? ORG_ROLE_PERMISSIONS.readonly!;
-    contextMax = new Set<TelefsScopePermission>(orgAllowed.filter((p) => tierMax.has(p)));
+    contextMax = new Set<PlanefsScopePermission>(orgAllowed.filter((p) => tierMax.has(p)));
   } else {
-    contextMax = new Set<TelefsScopePermission>(MEMBER_MAX_PERMISSIONS);
+    contextMax = new Set<PlanefsScopePermission>(MEMBER_MAX_PERMISSIONS);
   }
 
   // If caller is authenticated via a scoped token, intersect with caller's own permissions too
@@ -581,7 +581,7 @@ export function validateAndClampTokenPolicy(params: {
   }
 
   const requested = params.permissions && params.permissions.length > 0 ? params.permissions : Array.from(contextMax);
-  const effective: TelefsScopePermission[] = [];
+  const effective: PlanefsScopePermission[] = [];
   for (const p of requested) {
     if (!tierMax.has(p) || !contextMax.has(p)) {
       return {

@@ -17,10 +17,10 @@ importers:
       '@aws-sdk/s3-request-presigner':
         specifier: ^3.1197.0
         version: 3.1197.0
-      '@telefs/contracts':
+      '@planefs/contracts':
         specifier: workspace:*
         version: link:packages/contracts
-      '@telefs/core':
+      '@planefs/core':
         specifier: workspace:*
         version: link:packages/core
       '@types/bun':
@@ -44,7 +44,7 @@ importers:
 
   apps/cli:
     dependencies:
-      '@telefs/contracts':
+      '@planefs/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
       zod:
@@ -63,10 +63,10 @@ importers:
 
   apps/server:
     dependencies:
-      '@telefs/contracts':
+      '@planefs/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
-      '@telefs/core':
+      '@planefs/core':
         specifier: workspace:*
         version: link:../../packages/core
       drizzle-orm:
@@ -109,6 +109,9 @@ importers:
       '@fontsource-variable/geist':
         specifier: ^6.0.1
         version: 6.0.1
+      '@planefs/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
       '@tanstack/react-query':
         specifier: ^5.109.0
         version: 5.109.0(@types/react@19.3.4)(react@19.3.1)
@@ -118,9 +121,6 @@ importers:
       '@tanstack/react-virtual':
         specifier: ^3.15.4
         version: 3.15.4(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
-      '@telefs/contracts':
-        specifier: workspace:*
-        version: link:../../packages/contracts
       better-auth:
         specifier: 1.7.32
         version: 1.7.32(@opentelemetry/api@1.9.1)(@types/react@19.3.4)(drizzle-kit@0.31.11)(drizzle-orm@0.45.4(@cloudflare/workers-types@5.20261223.1)(@opentelemetry/api@1.9.1)(@types/pg@8.23.1)(bun-types@1.5.0)(kysely@0.29.10)(pg@8.23.1))(pg@8.23.1)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(vitest@5.1.2(@opentelemetry/api@1.9.1)(@types/node@26.6.12)(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)))
@@ -215,10 +215,10 @@ importers:
 
   apps/worker:
     dependencies:
-      '@telefs/contracts':
+      '@planefs/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
-      '@telefs/core':
+      '@planefs/core':
         specifier: workspace:*
         version: link:../../packages/core
       drizzle-orm:
@@ -268,7 +268,7 @@ importers:
       '@noble/post-quantum':
         specifier: ^0.8.1
         version: 0.8.1
-      '@telefs/contracts':
+      '@planefs/contracts':
         specifier: workspace:*
         version: link:../contracts
       better-auth:

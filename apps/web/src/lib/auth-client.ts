@@ -1,7 +1,7 @@
 import { apiKeyClient } from "@better-auth/api-key/client";
 import { passkeyClient } from "@better-auth/passkey/client";
 import { ssoClient } from "@better-auth/sso/client";
-import { ac, telefsRoles } from "@telefs/contracts/permissions";
+import { ac, planefsRoles } from "@planefs/contracts/permissions";
 import {
   adminClient,
   deviceAuthorizationClient,
@@ -14,12 +14,12 @@ import { navigate } from "./router";
 
 export const authClient = createAuthClient({
   baseURL: typeof window !== "undefined" ? window.location.origin : "http://localhost:9000",
-  basePath: "/_telefs/api/auth",
+  basePath: "/_planefs/api/auth",
   plugins: [
     adminClient(),
     organizationClient({
       ac,
-      roles: telefsRoles,
+      roles: planefsRoles,
       teams: { enabled: true },
       dynamicAccessControl: { enabled: true },
     }),
@@ -36,4 +36,4 @@ export const authClient = createAuthClient({
   ],
 });
 
-export type TelefsSessionData = typeof authClient.$Infer.Session;
+export type PlanefsSessionData = typeof authClient.$Infer.Session;

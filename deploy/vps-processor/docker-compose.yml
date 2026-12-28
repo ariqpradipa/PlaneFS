@@ -1,24 +1,24 @@
-# TeleFS External VPS Processor + Free Cloudflare Tunnel (`cloudflared`)
+# PlaneFS External VPS Processor + Free Cloudflare Tunnel (`cloudflared`)
 # Attach any cheap/free VPS, Raspberry Pi, or homelab to a Cloudflare Workers Free ($0/mo)
-# TeleFS control plane with ZERO open firewall ports!
+# PlaneFS control plane with ZERO open firewall ports!
 
 services:
-  telefs-engine:
-    image: ${TELEFS_ENGINE_IMAGE:-ghcr.io/telefs/telefs-engine:latest}
+  planefs-engine:
+    image: ${PLANEFS_ENGINE_IMAGE:-ghcr.io/planefs/planefs-engine:latest}
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.engine
     restart: unless-stopped
     environment:
-      TELEFS_ENGINE_HOST: "0.0.0.0"
-      TELEFS_ENGINE_PORT: "8080"
-      TELEFS_ENGINE_MODE: "${TELEFS_ENGINE_MODE:-telegram}"
-      # Verifies short-lived EdDSA/RS256 JWTs issued by your TeleFS Better Auth control plane
-      TELEFS_JWKS_URL: "${TELEFS_JWKS_URL:?Set TELEFS_JWKS_URL to https://<your-telefs>/_telefs/api/auth/jwks}"
-      TELEFS_JWT_ISSUER: "${TELEFS_JWT_ISSUER:-}"
+      PLANEFS_ENGINE_HOST: "0.0.0.0"
+      PLANEFS_ENGINE_PORT: "8080"
+      PLANEFS_ENGINE_MODE: "${PLANEFS_ENGINE_MODE:-telegram}"
+      # Verifies short-lived EdDSA/RS256 JWTs issued by your PlaneFS Better Auth control plane
+      PLANEFS_JWKS_URL: "${PLANEFS_JWKS_URL:?Set PLANEFS_JWKS_URL to https://<your-planefs>/_planefs/api/auth/jwks}"
+      PLANEFS_JWT_ISSUER: "${PLANEFS_JWT_ISSUER:-}"
       TELEGRAM_API_BASE: "${TELEGRAM_API_BASE:-https://api.telegram.org}"
-      TELEFS_MAX_BODY_BYTES: "${TELEFS_MAX_BODY_BYTES:-536870912}"
-      RUST_LOG: "${RUST_LOG:-telefs_engine=info,tower_http=info}"
+      PLANEFS_MAX_BODY_BYTES: "${PLANEFS_MAX_BODY_BYTES:-536870912}"
+      RUST_LOG: "${RUST_LOG:-planefs_engine=info,tower_http=info}"
     # Intentionally NO host `ports:` published — traffic enters exclusively via cloudflared Tunnel!
     expose:
       - "8080"
@@ -31,7 +31,7 @@ services:
       retries: 3
       start_period: 10s
     networks:
-      - telefs_edge
+      - planefs_edge
 
   cloudflared:
     image: cloudflare/cloudflared:latest
@@ -40,12 +40,12 @@ services:
     environment:
       TUNNEL_TOKEN: "${CLOUDFLARED_TUNNEL_TOKEN:?Set CLOUDFLARED_TUNNEL_TOKEN from Cloudflare Zero Trust Dashboard}"
     depends_on:
-      telefs-engine:
+      planefs-engine:
         condition: service_healthy
     security_opt:
       - no-new-privileges:true
     networks:
-      - telefs_edge
+      - planefs_edge
 
   # Optional: Local Telegram Bot API server unlocks up to 2,000 MB chunks!
   # Start with: docker compose --profile local-bot-api up -d
@@ -63,11 +63,11 @@ services:
     expose:
       - "8081"
     networks:
-      - telefs_edge
+      - planefs_edge
 
 volumes:
   bot_api_data:
 
 networks:
-  telefs_edge:
+  planefs_edge:
     driver: bridge

@@ -1,13 +1,13 @@
 {
-  "name": "@telefs/deploy-cloudflare-paid",
+  "name": "@planefs/deploy-cloudflare-paid",
   "version": "0.1.0",
   "private": true,
-  "description": "Cloudflare Workers Paid Pro deployment kit for TeleFS with KV, bounded R2, pre-built GHCR Rust Container, 14-day Queue retention, and elevated CPU/subrequest limits",
+  "description": "Cloudflare Workers Paid Pro deployment kit for PlaneFS with KV, bounded R2, pre-built GHCR Rust Container, 14-day Queue retention, and elevated CPU/subrequest limits",
   "scripts": {
-    "build": "pnpm --filter @telefs/web build",
+    "build": "pnpm --filter @planefs/web build",
     "dev": "wrangler dev",
-    "r2:lifecycle": "wrangler r2 bucket lifecycle add telefs-r2-micro staging-24h --prefix staging/ --expire-days 1 --force",
-    "queues:retention": "wrangler queues update telefs-gc --message-retention-period-secs 1209600",
+    "r2:lifecycle": "wrangler r2 bucket lifecycle add planefs-r2-micro staging-24h --prefix staging/ --expire-days 1 --force",
+    "queues:retention": "wrangler queues update planefs-gc --message-retention-period-secs 1209600",
     "deploy": "wrangler d1 migrations apply DB --remote && wrangler deploy"
   },
   "cloudflare": {
@@ -20,12 +20,12 @@
       "BETTER_AUTH_URL": {
         "type": "secret",
         "required": true,
-        "description": "Public HTTPS origin of your TeleFS deployment (e.g., https://storage.yourdomain.com)"
+        "description": "Public HTTPS origin of your PlaneFS deployment (e.g., https://storage.yourdomain.com)"
       },
       "MASTER_ENCRYPTION_KEY": {
         "type": "secret",
         "required": true,
-        "description": "64-char hex (32-byte) Master KEK for TFENC1 3-tier envelope encryption (generate with: openssl rand -hex 32)"
+        "description": "64-char hex (32-byte) Master KEK for PFENC1 3-tier envelope encryption (generate with: openssl rand -hex 32)"
       },
       "TURNSTILE_SECRET_KEY": {
         "type": "secret",

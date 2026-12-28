@@ -1,6 +1,6 @@
 // Self-Hosted Production Bun Server (Zero Cloudflare Lock-In!)
 // Runs on bun:sqlite (WAL mode) OR PostgreSQL (DATABASE_URL), serves bundled 100% shadcn/ui SPA,
-// includes bounded local disk LRU micro-cache, optional Rust telefs-engine sidecar, GC scheduler, & /metrics.
+// includes bounded local disk LRU micro-cache, optional Rust planefs-engine sidecar, GC scheduler, & /metrics.
 
 import { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
@@ -10,31 +10,31 @@ import {
   applySqliteSchemaSync,
   assertStrongRuntimeSecrets,
   BotApiTransport,
-  createTelefsApp,
+  createPlanefsApp,
   MemoryTelegramTransport,
   type MicroR2Adapter,
   RustEngineTransport,
   sqliteSchema,
   type TelegramTransport,
-} from "@telefs/core";
+} from "@planefs/core";
 import { drizzle as drizzleBunSqlite } from "drizzle-orm/bun-sqlite";
 
 const PORT = Number(process.env.PORT || "9000");
 const HOST = process.env.HOST || "0.0.0.0";
 const BETTER_AUTH_URL = (process.env.BETTER_AUTH_URL || `http://localhost:${PORT}`).replace(/\/$/, "");
-const SQLITE_PATH = process.env.SQLITE_PATH || path.resolve(process.cwd(), "data/telefs.db");
+const SQLITE_PATH = process.env.SQLITE_PATH || path.resolve(process.cwd(), "data/planefs.db");
 const LOCAL_CACHE_DIR = process.env.LOCAL_CACHE_DIR || path.resolve(process.cwd(), "data/cache");
 const WEB_DIST_DIR =
-  process.env.TELEFS_WEB_DIST || path.resolve(import.meta.dir, "../../web/dist");
-const TRANSPORT_MODE = (process.env.TELEFS_TRANSPORT_MODE || "telegram").toLowerCase();
-const ENGINE_URL = process.env.TELEFS_ENGINE_URL || "";
+  process.env.PLANEFS_WEB_DIST || path.resolve(import.meta.dir, "../../web/dist");
+const TRANSPORT_MODE = (process.env.PLANEFS_TRANSPORT_MODE || "telegram").toLowerCase();
+const ENGINE_URL = process.env.PLANEFS_ENGINE_URL || "";
 
 // Ensure data & cache directories exist with owner-only permissions
 fs.mkdirSync(path.dirname(SQLITE_PATH), { recursive: true, mode: 0o700 });
 fs.mkdirSync(LOCAL_CACHE_DIR, { recursive: true, mode: 0o700 });
 
 // Secure-by-default secret resolution: NEVER use hardcoded fallback keys!
-// If env vars are omitted, either fail closed (TELEFS_REQUIRE_ENV_SECRETS=1) or auto-provision
+// If env vars are omitted, either fail closed (PLANEFS_REQUIRE_ENV_SECRETS=1) or auto-provision
 // cryptographically random 256-bit secrets once into a mode-0600 local keyfile next to SQLite.
 function resolveRuntimeSecrets(): { authSecret: string; masterEncryptionKey: string } {
   const envAuth = process.env.BETTER_AUTH_SECRET?.trim();
@@ -43,12 +43,12 @@ function resolveRuntimeSecrets(): { authSecret: string; masterEncryptionKey: str
     assertStrongRuntimeSecrets({
       authSecret: envAuth,
       masterEncryptionKey: envMaster,
-      allowInsecureDev: process.env.TELEFS_ALLOW_INSECURE_DEV === "1",
+      allowInsecureDev: process.env.PLANEFS_ALLOW_INSECURE_DEV === "1",
     });
     return { authSecret: envAuth, masterEncryptionKey: envMaster };
   }
 
-  if (process.env.TELEFS_REQUIRE_ENV_SECRETS === "1") {
+  if (process.env.PLANEFS_REQUIRE_ENV_SECRETS === "1") {
     assertStrongRuntimeSecrets({ authSecret: envAuth, masterEncryptionKey: envMaster, allowInsecureDev: false });
   }
 
@@ -75,7 +75,7 @@ function resolveRuntimeSecrets(): { authSecret: string; masterEncryptionKey: str
   } catch {
     // ignore on non-POSIX filesystems
   }
-  console.log(`[TeleFS Security] Provisioned fresh 256-bit random secrets at ${keyFile} (mode 0600). Back up this file safely!`);
+  console.log(`[PlaneFS Security] Provisioned fresh 256-bit random secrets at ${keyFile} (mode 0600). Back up this file safely!`);
   return { authSecret: generated.BETTER_AUTH_SECRET, masterEncryptionKey: generated.MASTER_ENCRYPTION_KEY };
 }
 
@@ -155,11 +155,11 @@ async function serveConsoleSpa(req: Request): Promise<Response> {
   const url = new URL(req.url);
   if (!fs.existsSync(WEB_DIST_DIR)) {
     return new Response(
-      `<!doctype html><html><body style="font-family:system-ui;padding:2rem;background:#0a0a0a;color:#fafafa"><h1>TeleFS Server Ready</h1><p>Run <code>pnpm build:web</code> to build the 100% shadcn/ui Console SPA into <code>apps/web/dist</code>.</p></body></html>`,
+      `<!doctype html><html><body style="font-family:system-ui;padding:2rem;background:#0a0a0a;color:#fafafa"><h1>PlaneFS Server Ready</h1><p>Run <code>pnpm build:web</code> to build the 100% shadcn/ui Console SPA into <code>apps/web/dist</code>.</p></body></html>`,
       { status: 200, headers: { "content-type": "text/html; charset=utf-8" } },
     );
   }
-  const rel = url.pathname.replace(/^\/_telefs\/?/, "") || "index.html";
+  const rel = url.pathname.replace(/^\/_planefs\/?/, "") || "index.html";
   const resolved = path.resolve(WEB_DIST_DIR, rel);
   const safeTarget = resolved.startsWith(path.resolve(WEB_DIST_DIR)) && fs.existsSync(resolved) && fs.statSync(resolved).isFile()
     ? resolved
@@ -182,7 +182,7 @@ async function serveConsoleSpa(req: Request): Promise<Response> {
   });
 }
 
-const { app, engine } = createTelefsApp({
+const { app, engine } = createPlanefsApp({
   db,
   dialect: "sqlite",
   authSchema: sqliteSchema.authSchemaSqlite,
@@ -211,7 +211,7 @@ const { app, engine } = createTelefsApp({
   },
   transport,
   microR2: createLocalDiskCacheAdapter(LOCAL_CACHE_DIR),
-  passwordAlgorithm: process.env.TELEFS_PASSWORD_ALGO === "argon2id" ? "argon2id" : "pbkdf2",
+  passwordAlgorithm: process.env.PLANEFS_PASSWORD_ALGO === "argon2id" ? "argon2id" : "pbkdf2",
   turnstileSecretKey: process.env.TURNSTILE_SECRET_KEY,
   telegramOidc:
     process.env.TELEGRAM_OIDC_CLIENT_ID && process.env.TELEGRAM_OIDC_CLIENT_SECRET
@@ -230,7 +230,7 @@ const { app, engine } = createTelefsApp({
 
 // Periodic background GC sweeper (every 10 minutes)
 const gcInterval = setInterval(() => {
-  void engine.runGcSweep(false).catch((err) => console.error("[TeleFS GC Error]", err));
+  void engine.runGcSweep(false).catch((err) => console.error("[PlaneFS GC Error]", err));
 }, 10 * 60 * 1000);
 
 const server = Bun.serve({
@@ -240,10 +240,10 @@ const server = Bun.serve({
   fetch: (req) => app.fetch(req),
 });
 
-console.log(`[TeleFS] Self-hosted server listening on http://${HOST}:${server.port}`);
-console.log(`[TeleFS] Console UI:  ${BETTER_AUTH_URL}/_telefs/`);
-console.log(`[TeleFS] S3 Endpoint: ${BETTER_AUTH_URL}/`);
-console.log(`[TeleFS] Mode:        ${TRANSPORT_MODE}${ENGINE_URL ? ` + engine(${ENGINE_URL})` : ""}`);
+console.log(`[PlaneFS] Self-hosted server listening on http://${HOST}:${server.port}`);
+console.log(`[PlaneFS] Console UI:  ${BETTER_AUTH_URL}/_planefs/`);
+console.log(`[PlaneFS] S3 Endpoint: ${BETTER_AUTH_URL}/`);
+console.log(`[PlaneFS] Mode:        ${TRANSPORT_MODE}${ENGINE_URL ? ` + engine(${ENGINE_URL})` : ""}`);
 
 const shutdown = () => {
   clearInterval(gcInterval);

@@ -1,12 +1,12 @@
 {
-  "name": "@telefs/deploy-cloudflare-free-r2",
+  "name": "@planefs/deploy-cloudflare-free-r2",
   "version": "0.1.0",
   "private": true,
-  "description": "Cloudflare Workers Free + bounded opt-in R2 micro-cache (<8 GiB cap, 24h staging lifecycle) deployment kit for TeleFS",
+  "description": "Cloudflare Workers Free + bounded opt-in R2 micro-cache (<8 GiB cap, 24h staging lifecycle) deployment kit for PlaneFS",
   "scripts": {
-    "build": "pnpm --filter @telefs/web build",
+    "build": "pnpm --filter @planefs/web build",
     "dev": "wrangler dev",
-    "r2:lifecycle": "wrangler r2 bucket lifecycle add telefs-r2-micro staging-24h --prefix staging/ --expire-days 1 --force",
+    "r2:lifecycle": "wrangler r2 bucket lifecycle add planefs-r2-micro staging-24h --prefix staging/ --expire-days 1 --force",
     "deploy": "wrangler d1 migrations apply DB --remote && wrangler deploy"
   },
   "cloudflare": {
@@ -19,14 +19,14 @@
       "BETTER_AUTH_URL": {
         "type": "secret",
         "required": true,
-        "description": "Public HTTPS origin of your TeleFS deployment (e.g., https://telefs.your-subdomain.workers.dev)"
+        "description": "Public HTTPS origin of your PlaneFS deployment (e.g., https://planefs.your-subdomain.workers.dev)"
       },
       "MASTER_ENCRYPTION_KEY": {
         "type": "secret",
         "required": true,
-        "description": "64-char hex (32-byte) Master KEK for TFENC1 3-tier envelope encryption (generate with: openssl rand -hex 32)"
+        "description": "64-char hex (32-byte) Master KEK for PFENC1 3-tier envelope encryption (generate with: openssl rand -hex 32)"
       },
-      "TELEFS_ENGINE_URL": {
+      "PLANEFS_ENGINE_URL": {
         "type": "secret",
         "required": false,
         "description": "Optional external VPS Rust processor URL (via free Cloudflare Tunnel)"

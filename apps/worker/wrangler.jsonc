@@ -1,6 +1,6 @@
 {
   "$schema": "../../node_modules/wrangler/config-schema.json",
-  "name": "telefs",
+  "name": "planefs",
   "main": "src/index.ts",
   "compatibility_date": "2026-08-04",
   "compatibility_flags": ["nodejs_compat"],
@@ -8,12 +8,12 @@
     "directory": "../web/dist",
     "binding": "ASSETS",
     "not_found_handling": "none",
-    "run_worker_first": ["/*", "!/_telefs/assets/*"]
+    "run_worker_first": ["/*", "!/_planefs/assets/*"]
   },
   "d1_databases": [
     {
       "binding": "DB",
-      "database_name": "telefs-db",
+      "database_name": "planefs-db",
       "database_id": "00000000-0000-0000-0000-000000000000",
       "migrations_dir": "../../packages/core/src/db/migrations/sqlite"
     }
@@ -37,7 +37,7 @@
   },
   "vars": {
     "S3_REGION": "us-east-1",
-    "TELEFS_PLAN": "free",
-    "TELEFS_TRANSPORT_MODE": "telegram"
+    "PLANEFS_PLAN": "free",
+    "PLANEFS_TRANSPORT_MODE": "telegram"
   }
 }

@@ -1,4 +1,4 @@
-# TeleFS Self-Hosted Full Stack
+# PlaneFS Self-Hosted Full Stack
 # Default (SQLite + local LRU disk cache + Rust engine):
 #   docker compose up -d
 # With PostgreSQL and/or Redis:
@@ -7,14 +7,14 @@
 #   docker compose --profile local-bot-api up -d
 
 services:
-  telefs:
+  planefs:
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile
-    image: ${TELEFS_IMAGE:-ghcr.io/telefs/telefs:latest}
+    image: ${PLANEFS_IMAGE:-ghcr.io/planefs/planefs:latest}
     restart: unless-stopped
     ports:
-      - "${TELEFS_PORT:-9000}:9000"
+      - "${PLANEFS_PORT:-9000}:9000"
     environment:
       NODE_ENV: production
       HOST: "0.0.0.0"
@@ -22,40 +22,40 @@ services:
       BETTER_AUTH_SECRET: "${BETTER_AUTH_SECRET:?Set BETTER_AUTH_SECRET (openssl rand -hex 32)}"
       BETTER_AUTH_URL: "${BETTER_AUTH_URL:-http://localhost:9000}"
       MASTER_ENCRYPTION_KEY: "${MASTER_ENCRYPTION_KEY:?Set MASTER_ENCRYPTION_KEY (openssl rand -hex 32)}"
-      SQLITE_PATH: "${SQLITE_PATH:-/app/data/telefs.db}"
+      SQLITE_PATH: "${SQLITE_PATH:-/app/data/planefs.db}"
       DATABASE_URL: "${DATABASE_URL:-}"
       REDIS_URL: "${REDIS_URL:-}"
       LOCAL_CACHE_DIR: "/app/data/cache"
       LOCAL_CACHE_MAX_BYTES: "${LOCAL_CACHE_MAX_BYTES:-1073741824}"
       S3_REGION: "${S3_REGION:-us-east-1}"
       S3_BASE_DOMAINS: "${S3_BASE_DOMAINS:-localhost:9000}"
-      TELEFS_TRANSPORT_MODE: "${TELEFS_TRANSPORT_MODE:-telegram}"
-      TELEFS_ENGINE_URL: "${TELEFS_ENGINE_URL:-http://telefs-engine:8080}"
-      TELEFS_PASSWORD_ALGO: "${TELEFS_PASSWORD_ALGO:-pbkdf2}"
+      PLANEFS_TRANSPORT_MODE: "${PLANEFS_TRANSPORT_MODE:-telegram}"
+      PLANEFS_ENGINE_URL: "${PLANEFS_ENGINE_URL:-http://planefs-engine:8080}"
+      PLANEFS_PASSWORD_ALGO: "${PLANEFS_PASSWORD_ALGO:-pbkdf2}"
     volumes:
-      - telefs_data:/app/data
+      - planefs_data:/app/data
     depends_on:
-      telefs-engine:
+      planefs-engine:
         condition: service_healthy
     security_opt:
       - no-new-privileges:true
     networks:
-      - telefs_net
+      - planefs_net
 
-  telefs-engine:
+  planefs-engine:
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.engine
-    image: ${TELEFS_ENGINE_IMAGE:-ghcr.io/telefs/telefs-engine:latest}
+    image: ${PLANEFS_ENGINE_IMAGE:-ghcr.io/planefs/planefs-engine:latest}
     restart: unless-stopped
     environment:
-      TELEFS_ENGINE_HOST: "0.0.0.0"
-      TELEFS_ENGINE_PORT: "8080"
-      TELEFS_ENGINE_MODE: "${TELEFS_ENGINE_MODE:-telegram}"
-      TELEFS_JWKS_URL: "${TELEFS_JWKS_URL:-http://telefs:9000/_telefs/api/auth/jwks}"
+      PLANEFS_ENGINE_HOST: "0.0.0.0"
+      PLANEFS_ENGINE_PORT: "8080"
+      PLANEFS_ENGINE_MODE: "${PLANEFS_ENGINE_MODE:-telegram}"
+      PLANEFS_JWKS_URL: "${PLANEFS_JWKS_URL:-http://planefs:9000/_planefs/api/auth/jwks}"
       TELEGRAM_API_BASE: "${TELEGRAM_API_BASE:-https://api.telegram.org}"
-      TELEFS_MAX_BODY_BYTES: "${TELEFS_MAX_BODY_BYTES:-536870912}"
-      RUST_LOG: "${RUST_LOG:-telefs_engine=info,tower_http=info}"
+      PLANEFS_MAX_BODY_BYTES: "${PLANEFS_MAX_BODY_BYTES:-536870912}"
+      RUST_LOG: "${RUST_LOG:-planefs_engine=info,tower_http=info}"
     expose:
       - "8080"
     security_opt:
@@ -67,25 +67,25 @@ services:
       retries: 3
       start_period: 10s
     networks:
-      - telefs_net
+      - planefs_net
 
   postgres:
     image: postgres:17-alpine
     profiles: ["postgres"]
     restart: unless-stopped
     environment:
-      POSTGRES_DB: "${POSTGRES_DB:-telefs}"
-      POSTGRES_USER: "${POSTGRES_USER:-telefs}"
-      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-telefs-change-me}"
+      POSTGRES_DB: "${POSTGRES_DB:-planefs}"
+      POSTGRES_USER: "${POSTGRES_USER:-planefs}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-planefs-change-me}"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-telefs} -d ${POSTGRES_DB:-telefs}"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-planefs} -d ${POSTGRES_DB:-planefs}"]
       interval: 10s
       timeout: 5s
       retries: 5
     networks:
-      - telefs_net
+      - planefs_net
 
   redis:
     image: redis:7-alpine
@@ -100,7 +100,7 @@ services:
       timeout: 3s
       retries: 5
     networks:
-      - telefs_net
+      - planefs_net
 
   local-bot-api:
     image: aiogram/telegram-bot-api:latest
@@ -115,14 +115,14 @@ services:
     expose:
       - "8081"
     networks:
-      - telefs_net
+      - planefs_net
 
 volumes:
-  telefs_data:
+  planefs_data:
   postgres_data:
   redis_data:
   bot_api_data:
 
 networks:
-  telefs_net:
+  planefs_net:
     driver: bridge

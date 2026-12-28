@@ -1,5 +1,5 @@
 // Shared Zero-Trust Control Plane Operations (Scoped Tokens, Users, Workspaces, Direct Object Helpers)
-// Used identically by BOTH the Management REST API (/_telefs/api/v1/*) AND the Scoped MCP Server (/_telefs/mcp)
+// Used identically by BOTH the Management REST API (/_planefs/api/v1/*) AND the Scoped MCP Server (/_planefs/mcp)
 // so RBAC enforcement, validation, and ML-DSA-65 signed audit logging never drift.
 
 import {
@@ -10,9 +10,9 @@ import {
   type WhoAmIDTO,
   type WorkspaceMemberDTO,
   type WorkspaceSummaryDTO,
-} from "@telefs/contracts";
+} from "@planefs/contracts";
 import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
-import type { TelefsAuth } from "../auth/create-auth.js";
+import type { PlanefsAuth } from "../auth/create-auth.js";
 import {
   canManageWorkspace,
   canReadWorkspace,
@@ -26,16 +26,16 @@ import {
 } from "../auth/rbac.js";
 import { createS3AccessKeyRecord, resolveS3Credential } from "../auth/s3-keys.js";
 import { base64ToBytes, bytesToBase64, randomHex } from "../crypto/hash.js";
-import { generateRandomKeyBytes, normalizeMasterKey, wrapKeyBytes } from "../crypto/tfenc.js";
+import { generateRandomKeyBytes, normalizeMasterKey, wrapKeyBytes } from "../crypto/pfenc.js";
 import * as schema from "../db/schema.sqlite.js";
 import { resolveStreamingContentType } from "../media/mime.js";
 import { appendSignedAuditLog } from "../security/hardening.js";
-import { S3DomainError, type TelefsStorageEngine } from "../storage/engine.js";
+import { S3DomainError, type PlanefsStorageEngine } from "../storage/engine.js";
 
 export interface ControlPlaneDeps {
   db: any;
-  auth: TelefsAuth;
-  engine: TelefsStorageEngine;
+  auth: PlanefsAuth;
+  engine: PlanefsStorageEngine;
   masterEncryptionKey: string;
   baseURL: string;
 }
@@ -85,8 +85,8 @@ export function buildWhoAmIDto(principal: ResolvedPrincipal): WhoAmIDTO {
   };
 }
 
-export function buildMcpClientConfig(origin: string, token: string, serverName = "telefs") {
-  const mcpUrl = `${origin.replace(/\/$/, "")}/_telefs/mcp`;
+export function buildMcpClientConfig(origin: string, token: string, serverName = "planefs") {
+  const mcpUrl = `${origin.replace(/\/$/, "")}/_planefs/mcp`;
   return {
     mcpUrl,
     mcpServers: {
@@ -113,7 +113,7 @@ export async function getOrCreateTenantSignerKey(
   const isOrgBucket = bucket.ownerType === "organization" && Boolean(bucket.ownerOrgId);
   const ownerType: "user" | "organization" = isOrgBucket ? "organization" : "user";
   const organizationId = isOrgBucket ? bucket.ownerOrgId! : null;
-  const label = isOrgBucket ? `__telefs_org_signer_${organizationId}__` : "__telefs_console_signer__";
+  const label = isOrgBucket ? `__planefs_org_signer_${organizationId}__` : "__planefs_console_signer__";
 
   const existing = await deps.db
     .select()
@@ -184,11 +184,11 @@ async function audit(
 
 function mapApiKeyRowToDto(row: any): ScopedTokenDTO {
   const parsed = parseStoredTokenPolicy(row.metadata, row.prefix);
-  const fallbackKind: "mcp" | "api" = row.prefix === "tfs_mcp_" ? "mcp" : "api";
+  const fallbackKind: "mcp" | "api" = row.prefix === "pfs_mcp_" ? "mcp" : "api";
   return {
     id: row.id,
     name: row.name || "Untitled Token",
-    prefix: row.prefix || (fallbackKind === "mcp" ? "tfs_mcp_" : "tfs_mgmt_"),
+    prefix: row.prefix || (fallbackKind === "mcp" ? "pfs_mcp_" : "pfs_mgmt_"),
     start: row.start || "",
     kind: parsed?.kind ?? fallbackKind,
     tier: parsed?.tier ?? "member",
@@ -278,14 +278,14 @@ export async function createScopedToken(
     throw new ControlPlaneError(clamped.error, 403, "SCOPE_ESCALATION_DENIED");
   }
 
-  const prefix = clamped.policy.kind === "mcp" ? "tfs_mcp_" : "tfs_mgmt_";
+  const prefix = clamped.policy.kind === "mcp" ? "pfs_mcp_" : "pfs_mgmt_";
   const created = await (deps.auth.api as any).createApiKey({
     body: {
       userId: principal.userId,
       name: input.name.trim(),
       prefix,
       expiresIn: input.expiresInSeconds ?? null,
-      metadata: { telefsScope: clamped.policy },
+      metadata: { planefsScope: clamped.policy },
     },
   });
 
@@ -314,7 +314,7 @@ export async function createScopedToken(
   const dto = mapApiKeyRowToDto({
     ...created,
     referenceId: principal.userId,
-    metadata: { telefsScope: clamped.policy },
+    metadata: { planefsScope: clamped.policy },
   });
 
   return {

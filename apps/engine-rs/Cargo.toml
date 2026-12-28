@@ -1,9 +1,9 @@
 [package]
-name = "telefs-engine"
+name = "planefs-engine"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-only"
-description = "High-throughput Rust streaming Telegram chunk processor, TFENC1 crypto, Reed-Solomon erasure coding, and media thumbnail engine for TeleFS"
+description = "High-throughput Rust streaming Telegram chunk processor, PFENC1 crypto, Reed-Solomon erasure coding, and media thumbnail engine for PlaneFS"
 
 [dependencies]
 aes-gcm = "0.10"

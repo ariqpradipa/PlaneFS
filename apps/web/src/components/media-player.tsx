@@ -75,7 +75,7 @@ export function parseTimestampToSeconds(raw: string): number | null {
   return null;
 }
 
-export interface TelefsMediaPlayerProps {
+export interface PlanefsMediaPlayerProps {
   kind: "video" | "audio";
   src: string;
   filename: string;
@@ -86,7 +86,7 @@ export interface TelefsMediaPlayerProps {
   mpvCommand?: string;
 }
 
-export function TelefsMediaPlayer({
+export function PlanefsMediaPlayer({
   kind,
   src,
   filename,
@@ -95,7 +95,7 @@ export function TelefsMediaPlayer({
   isHls,
   vlcCommand,
   mpvCommand,
-}: TelefsMediaPlayerProps) {
+}: PlanefsMediaPlayerProps) {
   const mediaRef = React.useRef<HTMLVideoElement | HTMLAudioElement | null>(null);
   const [playing, setPlaying] = React.useState(false);
   const [currentTime, setCurrentTime] = React.useState(0);

@@ -104,7 +104,7 @@ export function SettingsView({ user, currentSessionId, onSessionRefresh }: Setti
   // UI Density
   const [density, setDensity] = React.useState<"comfortable" | "compact">(() => {
     try {
-      return localStorage.getItem("telefs-density") === "compact" ? "compact" : "comfortable";
+      return localStorage.getItem("planefs-density") === "compact" ? "compact" : "comfortable";
     } catch {
       return "comfortable";
     }
@@ -196,7 +196,7 @@ export function SettingsView({ user, currentSessionId, onSessionRefresh }: Setti
     setAddingPasskey(true);
     try {
       const res = await authClient.passkey.addPasskey({
-        name: passkeyName.trim() || "TeleFS Device Passkey",
+        name: passkeyName.trim() || "PlaneFS Device Passkey",
       });
       if (res?.error) {
         toast.error(res.error.message || "Passkey registration failed");
@@ -323,7 +323,7 @@ export function SettingsView({ user, currentSessionId, onSessionRefresh }: Setti
     try {
       const res = await api.rotateKek();
       toast.success(
-        `Master KEK rotated to v${res.kekVersion} (${res.rotated} key(s) re-wrapped in PQC hybrid tfk2)`
+        `Master KEK rotated to v${res.kekVersion} (${res.rotated} key(s) re-wrapped in PQC hybrid pfk2)`
       );
       setRotateOpen(false);
       await queryClient.invalidateQueries({ queryKey: ["admin-settings"] });
@@ -356,7 +356,7 @@ export function SettingsView({ user, currentSessionId, onSessionRefresh }: Setti
     setDensity(val);
     document.documentElement.dataset.density = val;
     try {
-      localStorage.setItem("telefs-density", val);
+      localStorage.setItem("planefs-density", val);
     } catch {
       // ignore
     }
@@ -371,7 +371,7 @@ export function SettingsView({ user, currentSessionId, onSessionRefresh }: Setti
       <div>
         <h1 className="text-xl font-semibold tracking-tight">Account &amp; Security Settings</h1>
         <p className="text-sm text-muted-foreground">
-          Manage your credentials, WebAuthn passkeys, TOTP 2FA, active sessions, TFENC1 KEK, and appearance.
+          Manage your credentials, WebAuthn passkeys, TOTP 2FA, active sessions, PFENC1 KEK, and appearance.
         </p>
       </div>
 
@@ -388,7 +388,7 @@ export function SettingsView({ user, currentSessionId, onSessionRefresh }: Setti
           <Card>
             <CardHeader>
               <CardTitle className="text-base">Profile Details</CardTitle>
-              <CardDescription>Your TeleFS operator identity</CardDescription>
+              <CardDescription>Your PlaneFS operator identity</CardDescription>
             </CardHeader>
             <CardContent>
               <form onSubmit={(e) => void handleUpdateProfile(e)} className="space-y-4">
@@ -628,7 +628,7 @@ export function SettingsView({ user, currentSessionId, onSessionRefresh }: Setti
         <TabsContent value="sessions" className="mt-4 space-y-4">
           <div className="flex items-center justify-between">
             <div className="text-xs text-muted-foreground">
-              Manage browser sessions and authorized TeleFS CLI device tokens.
+              Manage browser sessions and authorized PlaneFS CLI device tokens.
             </div>
             <Button variant="outline" size="sm" onClick={() => setRevokeOthersOpen(true)}>
               Sign Out Other Devices
@@ -664,7 +664,7 @@ export function SettingsView({ user, currentSessionId, onSessionRefresh }: Setti
                           <div className="flex items-center gap-2">
                             <LaptopIcon className="size-4 shrink-0 text-muted-foreground" />
                             <div className="max-w-md truncate text-xs">
-                              {sess.userAgent || "TeleFS Client Session"}
+                              {sess.userAgent || "PlaneFS Client Session"}
                             </div>
                             {isCurrent && (
                               <Badge variant="secondary" className="text-[10px]">
@@ -711,7 +711,7 @@ export function SettingsView({ user, currentSessionId, onSessionRefresh }: Setti
               <div className="flex items-center justify-between gap-2">
                 <CardTitle className="flex items-center gap-2 text-base">
                   <LockIcon className="size-4 text-emerald-500" />
-                  Post-Quantum &amp; TFENC1 Security Posture
+                  Post-Quantum &amp; PFENC1 Security Posture
                 </CardTitle>
                 <Badge variant="default" className="bg-emerald-600 font-mono text-[10px] text-white">
                   PQC READY
@@ -738,7 +738,7 @@ export function SettingsView({ user, currentSessionId, onSessionRefresh }: Setti
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-muted-foreground">Bulk Chunk Cipher</span>
                   <span className="font-mono font-medium">
-                    {posture?.bulkCipher ?? "TFENC1 AES-256-GCM (128-bit PQ)"}
+                    {posture?.bulkCipher ?? "PFENC1 AES-256-GCM (128-bit PQ)"}
                   </span>
                 </div>
                 <div className="flex items-center justify-between gap-2">
@@ -767,7 +767,7 @@ export function SettingsView({ user, currentSessionId, onSessionRefresh }: Setti
                 <div>
                   <div className="font-medium">Active Master KEK Version</div>
                   <div className="text-xs text-muted-foreground">
-                    Re-wraps every user/org TKEK, bot token, and S3 secret in fresh PQC <span className="font-mono">tfk2</span> envelopes.
+                    Re-wraps every user/org TKEK, bot token, and S3 secret in fresh PQC <span className="font-mono">pfk2</span> envelopes.
                   </div>
                 </div>
                 <Badge variant="secondary" className="font-mono text-xs tabular-nums">
@@ -791,7 +791,7 @@ export function SettingsView({ user, currentSessionId, onSessionRefresh }: Setti
                 <div className="flex flex-wrap gap-2">
                   <Button variant="outline" size="sm" onClick={() => setRotateOpen(true)}>
                     <RotateCwIcon className="size-3.5" />
-                    Rotate Master KEK (PQC tfk2)
+                    Rotate Master KEK (PQC pfk2)
                   </Button>
                   <Button
                     variant="outline"
@@ -869,7 +869,7 @@ export function SettingsView({ user, currentSessionId, onSessionRefresh }: Setti
           <AlertDialogHeader>
             <AlertDialogTitle>Rotate Master KEK to v{kekVersion + 1}?</AlertDialogTitle>
             <AlertDialogDescription>
-              Increments the TFENC1 master KEK version and re-wraps tenant envelope keys with zero downtime and zero
+              Increments the PFENC1 master KEK version and re-wraps tenant envelope keys with zero downtime and zero
               Telegram chunk re-uploads.
             </AlertDialogDescription>
           </AlertDialogHeader>

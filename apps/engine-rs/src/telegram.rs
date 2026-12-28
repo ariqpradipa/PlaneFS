@@ -19,7 +19,7 @@ pub enum EngineMode {
 
 impl EngineMode {
     pub fn from_env() -> Self {
-        match std::env::var("TELEFS_ENGINE_MODE")
+        match std::env::var("PLANEFS_ENGINE_MODE")
             .unwrap_or_else(|_| "telegram".to_string())
             .trim()
             .to_ascii_lowercase()
@@ -166,12 +166,12 @@ impl TelegramEngine {
     ) -> Result<UploadedChunkReceipt, TelegramError> {
         if bot_token.trim().is_empty() {
             return Err(TelegramError::BadRequest(
-                "Missing x-telefs-bot-token header".to_string(),
+                "Missing x-planefs-bot-token header".to_string(),
             ));
         }
         if chat_id.trim().is_empty() {
             return Err(TelegramError::BadRequest(
-                "Missing x-telefs-chat-id header".to_string(),
+                "Missing x-planefs-chat-id header".to_string(),
             ));
         }
 
@@ -286,7 +286,7 @@ impl TelegramEngine {
 
         if bot_token.trim().is_empty() {
             return Err(TelegramError::BadRequest(
-                "Missing x-telefs-bot-token header".to_string(),
+                "Missing x-planefs-bot-token header".to_string(),
             ));
         }
 
@@ -298,7 +298,7 @@ impl TelegramEngine {
                     .cloned()
                     .ok_or_else(|| {
                         TelegramError::BadRequest(
-                            "Missing x-telefs-file-id header for Telegram chunk download"
+                            "Missing x-planefs-file-id header for Telegram chunk download"
                                 .to_string(),
                         )
                     })?
@@ -390,7 +390,7 @@ impl TelegramEngine {
 
         if bot_token.trim().is_empty() {
             return Err(TelegramError::BadRequest(
-                "Missing x-telefs-bot-token header".to_string(),
+                "Missing x-planefs-bot-token header".to_string(),
             ));
         }
 
@@ -443,8 +443,8 @@ impl TelegramEngine {
             return BotProbeResponse {
                 ok: true,
                 bot_id: Some(prefix.to_string()),
-                username: Some(format!("telefs_mem_{prefix}_bot")),
-                first_name: Some("TeleFS Memory Bot".to_string()),
+                username: Some(format!("planefs_mem_{prefix}_bot")),
+                first_name: Some("PlaneFS Memory Bot".to_string()),
                 error: None,
             };
         }

@@ -344,7 +344,7 @@ export const SQLITE_INIT_STATEMENTS: string[] = [
     chunk_hash TEXT PRIMARY KEY NOT NULL,
     plaintext_size INTEGER NOT NULL,
     stored_size INTEGER NOT NULL,
-    cipher_spec TEXT NOT NULL DEFAULT 'TFENC1-AES256GCM',
+    cipher_spec TEXT NOT NULL DEFAULT 'PFENC1-AES256GCM',
     frame_size INTEGER NOT NULL DEFAULT 65536,
     ref_count INTEGER NOT NULL DEFAULT 1,
     status TEXT NOT NULL DEFAULT 'active',

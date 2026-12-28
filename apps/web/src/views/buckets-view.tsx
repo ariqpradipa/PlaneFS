@@ -199,7 +199,7 @@ export function BucketsView() {
         <div>
           <h1 className="text-xl font-semibold tracking-tight">S3 Buckets</h1>
           <p className="text-sm text-muted-foreground">
-            Manage Telegram-backed S3 buckets, TFENC1 encryption, versioning, and replication policies.
+            Manage Telegram-backed S3 buckets, PFENC1 encryption, versioning, and replication policies.
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -340,7 +340,7 @@ export function BucketsView() {
                       {b.encryptionEnabled && (
                         <Badge variant="secondary" className="gap-1 text-[10px]">
                           <LockIcon className="size-2.5 text-emerald-500" />
-                          TFENC1
+                          PFENC1
                         </Badge>
                       )}
                       {b.versioningStatus !== "disabled" && (
@@ -489,7 +489,7 @@ export function BucketsView() {
 
               <div className="flex items-center justify-between rounded-lg border p-3">
                 <div>
-                  <div className="text-sm font-medium">TFENC1 AES-256-GCM Encryption</div>
+                  <div className="text-sm font-medium">PFENC1 AES-256-GCM Encryption</div>
                   <div className="text-xs text-muted-foreground">Encrypt every chunk before uploading to Telegram</div>
                 </div>
                 <Switch checked={newEncryption} onCheckedChange={setNewEncryption} />
@@ -555,7 +555,7 @@ export function BucketsView() {
                 </Select>
               </Field>
               <div className="flex items-center justify-between rounded-lg border p-3">
-                <span className="text-sm font-medium">TFENC1 Encryption</span>
+                <span className="text-sm font-medium">PFENC1 Encryption</span>
                 <Switch checked={editEncryption} onCheckedChange={setEditEncryption} />
               </div>
               <div className="flex items-center justify-between rounded-lg border p-3">

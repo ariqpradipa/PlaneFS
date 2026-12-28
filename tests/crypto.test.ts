@@ -7,22 +7,22 @@ import {
   crc32Base64,
   crc32cBase64,
   crc64NvmeBase64,
-  createTelefsPasswordHasher,
-  decryptChunkRangeTfenc1,
+  createPlanefsPasswordHasher,
+  decryptChunkRangePfenc1,
   decryptSecretString,
-  encryptChunkTfenc1,
+  encryptChunkPfenc1,
   encryptSecretString,
   generateRandomKeyBytes,
   md5Hex,
   normalizeMasterKey,
-  planTfenc1CipherRange,
+  planPfenc1CipherRange,
   randomBytes,
   sha256Hex,
   unwrapKeyBytes,
   wrapKeyBytes,
-} from "@telefs/core";
+} from "@planefs/core";
 
-describe("TeleFS Crypto, Checksums & TFENC1 Seekable AEAD", () => {
+describe("PlaneFS Crypto, Checksums & PFENC1 Seekable AEAD", () => {
   it("computes standard MD5, SHA-256, CRC32, CRC32C, and CRC64NVME accurately", async () => {
     const sample = new TextEncoder().encode("The quick brown fox jumps over the lazy dog");
     expect(await md5Hex(sample)).toBe("9e107d9d372bb6826bd81d3542a419d6");
@@ -68,39 +68,39 @@ describe("TeleFS Crypto, Checksums & TFENC1 Seekable AEAD", () => {
     expect(comp.endsWith("-3")).toBe(true);
   });
 
-  it("encrypts multi-frame TFENC1 blobs and decrypts exact arbitrary byte ranges across frame boundaries", async () => {
+  it("encrypts multi-frame PFENC1 blobs and decrypts exact arbitrary byte ranges across frame boundaries", async () => {
     const dek = generateRandomKeyBytes();
-    // 200 KiB payload -> spans 4 TFENC1 64 KiB frames!
+    // 200 KiB payload -> spans 4 PFENC1 64 KiB frames!
     const plaintext = randomBytes(200 * 1024 + 137);
     const ctx = { tenantId: "user:u1", bucketId: "bkt_1", objectId: "v_123", chunkIndex: 0 };
 
-    const enc = await encryptChunkTfenc1(dek, plaintext, ctx, 65_536);
+    const enc = await encryptChunkPfenc1(dek, plaintext, ctx, 65_536);
     expect(enc.storedSize).toBeGreaterThan(plaintext.length);
 
     // Full decrypt
-    const fullDec = await decryptChunkRangeTfenc1(dek, enc.ciphertext, ctx);
+    const fullDec = await decryptChunkRangePfenc1(dek, enc.ciphertext, ctx);
     expect(fullDec).toEqual(plaintext);
 
     // Cross-frame partial range (spanning frames 0, 1, and 2)
     const rangeStart = 60_000;
     const rangeEnd = 135_000;
-    const sliceDec = await decryptChunkRangeTfenc1(dek, enc.ciphertext, ctx, rangeStart, rangeEnd);
+    const sliceDec = await decryptChunkRangePfenc1(dek, enc.ciphertext, ctx, rangeStart, rangeEnd);
     expect(sliceDec).toEqual(plaintext.subarray(rangeStart, rangeEnd + 1));
 
     // Range cipher planner aligns frames cleanly
-    const plan = planTfenc1CipherRange(rangeStart, rangeEnd, plaintext.length, 65_536);
+    const plan = planPfenc1CipherRange(rangeStart, rangeEnd, plaintext.length, 65_536);
     expect(plan.firstFrameIdx).toBe(0);
     expect(plan.lastFrameIdx).toBe(2);
 
     // Tampering with AAD (wrong bucketId) MUST reject decryption!
     await expect(
-      decryptChunkRangeTfenc1(dek, enc.ciphertext, { ...ctx, bucketId: "bkt_evil" }, rangeStart, rangeEnd),
+      decryptChunkRangePfenc1(dek, enc.ciphertext, { ...ctx, bucketId: "bkt_evil" }, rangeStart, rangeEnd),
     ).rejects.toThrow();
 
     // Tampering with 1 ciphertext byte MUST reject decryption!
     const tampered = enc.ciphertext.slice();
     tampered[500] = tampered[500]! ^ 0xff;
-    await expect(decryptChunkRangeTfenc1(dek, tampered, ctx)).rejects.toThrow();
+    await expect(decryptChunkRangePfenc1(dek, tampered, ctx)).rejects.toThrow();
   });
 
   it("wraps 3-tier keys (Master KEK -> Tenant TKEK -> Object DEK) and isolates tenant dedup hashes", async () => {
@@ -122,7 +122,7 @@ describe("TeleFS Crypto, Checksums & TFENC1 Seekable AEAD", () => {
   });
 
   it("hashes and verifies portable CF-Free-safe PBKDF2-SHA256 (<= 100k iterations)", async () => {
-    const hasher = createTelefsPasswordHasher({ algorithm: "pbkdf2", iterations: 100_000 });
+    const hasher = createPlanefsPasswordHasher({ algorithm: "pbkdf2", iterations: 100_000 });
     const h = await hasher.hash("CorrectHorseBatteryStaple!2026");
     expect(h.startsWith("pbkdf2-sha256$100000$")).toBe(true);
     expect(await hasher.verify({ hash: h, password: "CorrectHorseBatteryStaple!2026" })).toBe(true);

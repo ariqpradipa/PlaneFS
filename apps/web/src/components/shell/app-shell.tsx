@@ -21,7 +21,7 @@ import {
 } from "lucide-react";
 import { useTheme } from "next-themes";
 import { toast } from "sonner";
-import { TelefsLogo } from "@/components/brand/telefs-logo";
+import { PlanefsLogo } from "@/components/brand/planefs-logo";
 import { CommandPalette } from "@/components/shell/command-palette";
 import { FloatingUploadDock, UploadQueuePopover } from "@/components/shell/upload-queue-popover";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -81,7 +81,7 @@ import { api } from "@/lib/api";
 import { authClient } from "@/lib/auth-client";
 import { deploymentProfileLabel, formatBytes } from "@/lib/format";
 import { matchBucketRoute, useRouter } from "@/lib/router";
-import type { SystemStatusDTO } from "@telefs/contracts";
+import type { SystemStatusDTO } from "@planefs/contracts";
 
 interface AppShellProps {
   children: React.ReactNode;
@@ -240,9 +240,9 @@ export function AppShell({ children, user, session, status }: AppShellProps) {
                     />
                   }
                 >
-                  <TelefsLogo />
+                  <PlanefsLogo />
                   <div className="grid flex-1 text-left text-sm leading-tight">
-                    <span className="truncate font-semibold tracking-tight">TeleFS</span>
+                    <span className="truncate font-semibold tracking-tight">PlaneFS</span>
                     <span className="truncate text-xs text-muted-foreground">{activeOrgName}</span>
                   </div>
                   <ChevronsUpDownIcon className="ml-auto size-4 text-muted-foreground" />
@@ -441,7 +441,7 @@ export function AppShell({ children, user, session, status }: AppShellProps) {
             <AlertTriangleIcon className="size-4" />
             <AlertTitle>Admin Impersonation Active</AlertTitle>
             <AlertDescription className="text-amber-700/90 dark:text-amber-300/90">
-              You are currently viewing TeleFS as <span className="font-medium">{user.email}</span>.
+              You are currently viewing PlaneFS as <span className="font-medium">{user.email}</span>.
             </AlertDescription>
             <AlertAction>
               <Button
@@ -476,7 +476,7 @@ export function AppShell({ children, user, session, status }: AppShellProps) {
                         </BreadcrumbPage>
                       ) : (
                         <BreadcrumbLink
-                          href={`/_telefs${item.to}`}
+                          href={`/_planefs${item.to}`}
                           onClick={(e) => {
                             e.preventDefault();
                             navigate(item.to);
@@ -602,7 +602,7 @@ export function AppShell({ children, user, session, status }: AppShellProps) {
         </header>
 
         <div className="mx-auto w-full max-w-[1440px] flex-1 px-5 py-6 md:px-8 md:py-7">
-          <div key={path} className="telefs-page-enter">
+          <div key={path} className="planefs-page-enter">
             {children}
           </div>
         </div>
@@ -616,7 +616,7 @@ export function AppShell({ children, user, session, status }: AppShellProps) {
               <DialogHeader>
                 <DialogTitle>Create Organization</DialogTitle>
                 <DialogDescription>
-                  Organizations isolate buckets, S3 access keys, teams, and per-tenant TFENC1 keys.
+                  Organizations isolate buckets, S3 access keys, teams, and per-tenant PFENC1 keys.
                 </DialogDescription>
               </DialogHeader>
               <FieldGroup className="my-4">

@@ -10,7 +10,7 @@ import { signPqcMlDsa65, verifyPqcMlDsa65 } from "../crypto/pqc.js";
 import * as schema from "../db/schema.sqlite.js";
 
 const KNOWN_INSECURE_DEFAULTS = new Set([
-  "telefs-dev-secret-please-change-in-production-32-chars",
+  "planefs-dev-secret-please-change-in-production-32-chars",
   "dev-better-auth-secret-change-me-32-chars",
   "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
   "changeme",
@@ -36,13 +36,13 @@ export function assertStrongRuntimeSecrets(params: {
   if (isWeakOrDefaultSecret(params.authSecret)) {
     throw new Error(
       "SECURITY FATAL: BETTER_AUTH_SECRET is missing, shorter than 32 characters, or uses a known insecure default. " +
-        "Generate a strong 256-bit secret with `openssl rand -hex 32` before starting TeleFS.",
+        "Generate a strong 256-bit secret with `openssl rand -hex 32` before starting PlaneFS.",
     );
   }
   if (isWeakOrDefaultSecret(params.masterEncryptionKey)) {
     throw new Error(
       "SECURITY FATAL: MASTER_ENCRYPTION_KEY is missing, shorter than 32 characters, or uses a known insecure default. " +
-        "Generate a strong 256-bit key with `openssl rand -hex 32` before starting TeleFS.",
+        "Generate a strong 256-bit key with `openssl rand -hex 32` before starting PlaneFS.",
     );
   }
 }
@@ -133,7 +133,7 @@ function buildCanonicalAuditString(fields: {
     cleanPayload[k] = fields.payload[k];
   }
   return [
-    "TELEFS-AUDIT-V1",
+    "PLANEFS-AUDIT-V1",
     fields.id,
     fields.prevHash,
     String(fields.createdAt),
@@ -349,7 +349,7 @@ export function applyHttpSecurityHeaders(res: Response, req: Request): void {
     h.set("strict-transport-security", "max-age=63072000; includeSubDomains; preload");
   }
 
-  if (path.startsWith("/_telefs/stream/")) {
+  if (path.startsWith("/_planefs/stream/")) {
     // Dedicated Media Streaming Gateway: allow cross-origin media players (VLC/MPV/HLS.js/<video>/<img>/PDF iframe)
     // while strictly blocking active script execution (anti-XSS) and MIME sniffing.
     if (!h.has("cross-origin-resource-policy")) h.set("cross-origin-resource-policy", "cross-origin");
@@ -359,7 +359,7 @@ export function applyHttpSecurityHeaders(res: Response, req: Request): void {
         "default-src 'none'; media-src 'self'; img-src 'self' data:; object-src 'self'; style-src 'unsafe-inline'",
       );
     }
-  } else if (path.startsWith("/_telefs")) {
+  } else if (path.startsWith("/_planefs")) {
     if (!h.has("x-frame-options")) h.set("x-frame-options", "DENY");
     if (!h.has("permissions-policy")) {
       h.set("permissions-policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()");
@@ -367,7 +367,7 @@ export function applyHttpSecurityHeaders(res: Response, req: Request): void {
     if (!h.has("cross-origin-opener-policy")) h.set("cross-origin-opener-policy", "same-origin");
     if (!h.has("cross-origin-resource-policy")) h.set("cross-origin-resource-policy", "same-origin");
 
-    if (path.startsWith("/_telefs/api/") || path.startsWith("/_telefs/mcp")) {
+    if (path.startsWith("/_planefs/api/") || path.startsWith("/_planefs/mcp")) {
       const ct = h.get("content-type") ?? "";
       if (!ct.includes("text/event-stream") && !h.has("cache-control")) {
         h.set("cache-control", "no-store, private");

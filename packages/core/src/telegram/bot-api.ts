@@ -35,7 +35,7 @@ export class BotApiTransport implements TelegramTransport {
   constructor(options?: { apiBaseUrl?: string; isLocalBotApi?: boolean }) {
     this.apiBaseUrl = (options?.apiBaseUrl ?? "https://api.telegram.org").replace(/\/$/, "");
     this.kind = options?.isLocalBotApi ? "local_bot_api" : "bot_api";
-    // Cloud Bot API: 16 MiB plaintext stays safely beneath 20 MB getFile download limit (even with TFENC1 tags)
+    // Cloud Bot API: 16 MiB plaintext stays safely beneath 20 MB getFile download limit (even with PFENC1 tags)
     // Local Bot API Server: supports up to 2,000 MB!
     this.maxChunkBytes = options?.isLocalBotApi ? 256 * 1024 * 1024 : 16 * 1024 * 1024;
   }

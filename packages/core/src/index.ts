@@ -8,7 +8,7 @@ export * from "./auth/s3-keys.js";
 export * from "./crypto/hash.js";
 export * from "./crypto/password.js";
 export * from "./crypto/pqc.js";
-export * from "./crypto/tfenc.js";
+export * from "./crypto/pfenc.js";
 export * from "./mcp/server.js";
 export * from "./media/mime.js";
 export * from "./media/stream-router.js";

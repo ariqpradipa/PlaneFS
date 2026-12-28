@@ -1,7 +1,7 @@
 import { createAccessControl } from "better-auth/plugins/access";
 import { adminAc, defaultStatements, ownerAc } from "better-auth/plugins/organization/access";
 
-export const telefsStatement = {
+export const planefsStatement = {
   ...defaultStatements,
   bucket: ["create", "read", "delete", "policy"],
   object: ["read", "write", "delete", "presign"],
@@ -11,7 +11,7 @@ export const telefsStatement = {
   processorNode: ["read", "manage"],
 } as const;
 
-export const ac = createAccessControl(telefsStatement);
+export const ac = createAccessControl(planefsStatement);
 
 export const owner = ac.newRole({
   ...ownerAc.statements,
@@ -44,11 +44,11 @@ export const readonly = ac.newRole({
   object: ["read", "presign"],
 });
 
-export const telefsRoles = {
+export const planefsRoles = {
   owner,
   admin,
   uploader,
   readonly,
 } as const;
 
-export type TelefsOrgRole = keyof typeof telefsRoles;
+export type PlanefsOrgRole = keyof typeof planefsRoles;

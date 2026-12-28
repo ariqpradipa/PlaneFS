@@ -4,12 +4,12 @@ use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use telefs_engine::auth::{AuthConfig, JwksVerifier, VerifiedClaims};
-use telefs_engine::crypto::{
-    decrypt_chunk_range_tfenc1, encrypt_chunk_tfenc1, TfencContext, TFENC1_FRAME_SIZE,
+use planefs_engine::auth::{AuthConfig, JwksVerifier, VerifiedClaims};
+use planefs_engine::crypto::{
+    decrypt_chunk_range_pfenc1, encrypt_chunk_pfenc1, PfencContext, PFENC1_FRAME_SIZE,
 };
-use telefs_engine::routes::{build_router, AppState};
-use telefs_engine::telegram::{EngineMode, TelegramEngine};
+use planefs_engine::routes::{build_router, AppState};
+use planefs_engine::telegram::{EngineMode, TelegramEngine};
 
 async fn spawn_test_server(verifier: JwksVerifier) -> String {
     let telegram = Arc::new(TelegramEngine::new(
@@ -67,9 +67,9 @@ async fn chunks_put_get_range_206_and_delete() {
     // 1. PUT /v1/chunks
     let put_resp = client
         .put(format!("{base}/v1/chunks"))
-        .header("x-telefs-bot-token", "123456:TEST_BOT_TOKEN")
-        .header("x-telefs-chat-id", chat_id)
-        .header("x-telefs-filename", "chunk_0000.tfe1")
+        .header("x-planefs-bot-token", "123456:TEST_BOT_TOKEN")
+        .header("x-planefs-chat-id", chat_id)
+        .header("x-planefs-filename", "chunk_0000.pfe1")
         .body(payload.clone())
         .send()
         .await
@@ -83,8 +83,8 @@ async fn chunks_put_get_range_206_and_delete() {
     // 2. Full GET /v1/chunks/:chat_id/:message_id -> 200 OK
     let full_resp = client
         .get(format!("{base}/v1/chunks/{chat_id}/{msg_id}"))
-        .header("x-telefs-bot-token", "123456:TEST_BOT_TOKEN")
-        .header("x-telefs-file-id", file_id)
+        .header("x-planefs-bot-token", "123456:TEST_BOT_TOKEN")
+        .header("x-planefs-file-id", file_id)
         .send()
         .await
         .expect("GET full chunk");
@@ -96,8 +96,8 @@ async fn chunks_put_get_range_206_and_delete() {
     // 3. Partial GET with Range: bytes=10-49 -> 206 Partial Content
     let range_resp = client
         .get(format!("{base}/v1/chunks/{chat_id}/{msg_id}"))
-        .header("x-telefs-bot-token", "123456:TEST_BOT_TOKEN")
-        .header("x-telefs-file-id", file_id)
+        .header("x-planefs-bot-token", "123456:TEST_BOT_TOKEN")
+        .header("x-planefs-file-id", file_id)
         .header("Range", "bytes=10-49")
         .send()
         .await
@@ -123,7 +123,7 @@ async fn chunks_put_get_range_206_and_delete() {
     // 5. DELETE /v1/chunks/:chat_id/:message_id
     let del_resp = client
         .delete(format!("{base}/v1/chunks/{chat_id}/{msg_id}"))
-        .header("x-telefs-bot-token", "123456:TEST_BOT_TOKEN")
+        .header("x-planefs-bot-token", "123456:TEST_BOT_TOKEN")
         .send()
         .await
         .expect("DELETE chunk");
@@ -142,14 +142,14 @@ async fn chunks_put_get_range_206_and_delete() {
 }
 
 #[tokio::test]
-async fn erasure_bot_probe_thumbnails_and_tfenc1_over_http() {
+async fn erasure_bot_probe_thumbnails_and_pfenc1_over_http() {
     let base = spawn_test_server(JwksVerifier::new(AuthConfig::dev_bypass())).await;
     let client = reqwest::Client::new();
 
     // Test bot endpoint
     let bot_resp = client
         .post(format!("{base}/v1/bots/test"))
-        .header("x-telefs-bot-token", "777888:SECRET_TOKEN")
+        .header("x-planefs-bot-token", "777888:SECRET_TOKEN")
         .send()
         .await
         .expect("POST /v1/bots/test");
@@ -159,7 +159,7 @@ async fn erasure_bot_probe_thumbnails_and_tfenc1_over_http() {
     assert_eq!(bot_json["bot_id"], "777888");
 
     // Erasure encode RS(4, 2) + reconstruct after losing 2 shards
-    let original = b"Cross-channel Reed-Solomon RS(4,2) durable TeleFS stripe payload!!";
+    let original = b"Cross-channel Reed-Solomon RS(4,2) durable PlaneFS stripe payload!!";
     let enc_resp = client
         .post(format!("{base}/v1/erasure/encode"))
         .json(&json!({
@@ -243,21 +243,21 @@ async fn erasure_bot_probe_thumbnails_and_tfenc1_over_http() {
     let png_bytes = png_resp.bytes().await.unwrap();
     assert_eq!(&png_bytes[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
 
-    // End-to-end TFENC1 encrypt -> upload -> fetch -> range decrypt
+    // End-to-end PFENC1 encrypt -> upload -> fetch -> range decrypt
     let dek = [0x33u8; 32];
-    let ctx = TfencContext {
+    let ctx = PfencContext {
         tenant_id: "t1".into(),
         bucket_id: "b1".into(),
         object_id: "o1".into(),
         chunk_index: 0,
     };
     let plain: Vec<u8> = (0..90_000usize).map(|i| (i % 251) as u8).collect();
-    let encrypted = encrypt_chunk_tfenc1(&dek, &plain, &ctx, TFENC1_FRAME_SIZE).unwrap();
+    let encrypted = encrypt_chunk_pfenc1(&dek, &plain, &ctx, PFENC1_FRAME_SIZE).unwrap();
 
     let up = client
         .put(format!("{base}/v1/chunks"))
-        .header("x-telefs-bot-token", "1:tok")
-        .header("x-telefs-chat-id", "-1001")
+        .header("x-planefs-bot-token", "1:tok")
+        .header("x-planefs-chat-id", "-1001")
         .body(encrypted.ciphertext.clone())
         .send()
         .await
@@ -274,7 +274,7 @@ async fn erasure_bot_probe_thumbnails_and_tfenc1_over_http() {
         .await
         .unwrap();
     let range_plain =
-        decrypt_chunk_range_tfenc1(&dek, &fetched, &ctx, 65_500, Some(65_600)).unwrap();
+        decrypt_chunk_range_pfenc1(&dek, &fetched, &ctx, 65_500, Some(65_600)).unwrap();
     assert_eq!(range_plain, &plain[65_500..=65_600]);
 }
 
@@ -320,7 +320,7 @@ async fn jwks_auth_middleware_enforces_bearer_jwt() {
     // /v1/* without Authorization fails with 401
     let unauth = client
         .post(format!("{base}/v1/bots/test"))
-        .header("x-telefs-bot-token", "1:tok")
+        .header("x-planefs-bot-token", "1:tok")
         .send()
         .await
         .unwrap();
@@ -349,7 +349,7 @@ async fn jwks_auth_middleware_enforces_bearer_jwt() {
     let authed = client
         .post(format!("{base}/v1/bots/test"))
         .header("Authorization", format!("Bearer {token}"))
-        .header("x-telefs-bot-token", "1:tok")
+        .header("x-planefs-bot-token", "1:tok")
         .send()
         .await
         .unwrap();
@@ -357,7 +357,7 @@ async fn jwks_auth_middleware_enforces_bearer_jwt() {
 }
 
 #[tokio::test]
-async fn stream_object_reassembles_multi_chunk_tfenc1_in_one_request() {
+async fn stream_object_reassembles_multi_chunk_pfenc1_in_one_request() {
     let base = spawn_test_server(JwksVerifier::new(AuthConfig::dev_bypass())).await;
     let client = reqwest::Client::new();
 
@@ -365,7 +365,7 @@ async fn stream_object_reassembles_multi_chunk_tfenc1_in_one_request() {
     let dek_b64 = base64::engine::general_purpose::STANDARD.encode(dek);
     let chat_id = "-1009000001";
 
-    // Upload 3 distinct encrypted TFENC1 chunks simulating a multi-GB sharded object
+    // Upload 3 distinct encrypted PFENC1 chunks simulating a multi-GB sharded object
     let mut expected_full = Vec::new();
     let mut chunk_specs = Vec::new();
     for idx in 0..3u32 {
@@ -374,17 +374,17 @@ async fn stream_object_reassembles_multi_chunk_tfenc1_in_one_request() {
             .collect();
         expected_full.extend_from_slice(&plain);
 
-        let ctx = TfencContext {
+        let ctx = PfencContext {
             tenant_id: "user:u1".into(),
             bucket_id: "bkt_stream".into(),
             object_id: "v_stream_1".into(),
             chunk_index: idx,
         };
-        let enc = encrypt_chunk_tfenc1(&dek, &plain, &ctx, TFENC1_FRAME_SIZE).unwrap();
+        let enc = encrypt_chunk_pfenc1(&dek, &plain, &ctx, PFENC1_FRAME_SIZE).unwrap();
         let up = client
             .put(format!("{base}/v1/chunks"))
-            .header("x-telefs-bot-token", "1:tok")
-            .header("x-telefs-chat-id", chat_id)
+            .header("x-planefs-bot-token", "1:tok")
+            .header("x-planefs-chat-id", chat_id)
             .body(enc.ciphertext)
             .send()
             .await
@@ -401,7 +401,7 @@ async fn stream_object_reassembles_multi_chunk_tfenc1_in_one_request() {
                 "message_id": msg_id,
                 "file_id": file_id
             }],
-            "cipher_spec": "TFENC1-AES256GCM",
+            "cipher_spec": "PFENC1-AES256GCM",
             "dek_b64": dek_b64,
             "tenant_id": "user:u1",
             "bucket_id": "bkt_stream",
@@ -440,17 +440,17 @@ async fn stream_object_reassembles_multi_chunk_tfenc1_in_one_request() {
 
     // 3. Partial-frame seek decryption on a large >256 KiB chunk with `plaintext_size` set!
     let big_plain: Vec<u8> = (0..320_000usize).map(|i| ((i * 23 + 11) % 251) as u8).collect();
-    let big_ctx = TfencContext {
+    let big_ctx = PfencContext {
         tenant_id: "user:u1".into(),
         bucket_id: "bkt_stream".into(),
         object_id: "v_seek_big".into(),
         chunk_index: 0,
     };
-    let big_enc = encrypt_chunk_tfenc1(&dek, &big_plain, &big_ctx, TFENC1_FRAME_SIZE).unwrap();
+    let big_enc = encrypt_chunk_pfenc1(&dek, &big_plain, &big_ctx, PFENC1_FRAME_SIZE).unwrap();
     let up_big = client
         .put(format!("{base}/v1/chunks"))
-        .header("x-telefs-bot-token", "1:tok")
-        .header("x-telefs-chat-id", chat_id)
+        .header("x-planefs-bot-token", "1:tok")
+        .header("x-planefs-chat-id", chat_id)
         .body(big_enc.ciphertext)
         .send()
         .await
@@ -467,7 +467,7 @@ async fn stream_object_reassembles_multi_chunk_tfenc1_in_one_request() {
                     "message_id": big_receipt["message_id"],
                     "file_id": big_receipt["file_id"]
                 }],
-                "cipher_spec": "TFENC1-AES256GCM",
+                "cipher_spec": "PFENC1-AES256GCM",
                 "dek_b64": dek_b64,
                 "tenant_id": "user:u1",
                 "bucket_id": "bkt_stream",

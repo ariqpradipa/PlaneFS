@@ -1,28 +1,28 @@
-// End-to-End Video & Audio Streaming, Seeking, HLS Rewriting, Partial-Frame TFENC1, & Token Scope Test Suite
+// End-to-End Video & Audio Streaming, Seeking, HLS Rewriting, Partial-Frame PFENC1, & Token Scope Test Suite
 import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import {
   applySqliteSchemaSync,
-  createTelefsApp,
-  decryptTfenc1PartialFrames,
+  createPlanefsApp,
+  decryptPfenc1PartialFrames,
   detectMediaKind,
-  encryptChunkTfenc1,
+  encryptChunkPfenc1,
   generateRandomKeyBytes,
   MemoryTelegramTransport,
-  planTfenc1CipherRange,
+  planPfenc1CipherRange,
   resolveStreamingContentType,
   rewriteHlsPlaylistWithToken,
   sha256Hex,
   sqliteSchema,
-  TFENC1_FRAME_SIZE,
-  TFENC1_HEADER_SIZE,
-} from "@telefs/core";
+  PFENC1_FRAME_SIZE,
+  PFENC1_HEADER_SIZE,
+} from "@planefs/core";
 import { drizzle } from "drizzle-orm/bun-sqlite";
 
 const MASTER_KEY = "b7a1f3c5d9e2041688aa55cc33ee117799bb44dd22ff006688aa55cc33ee1177";
 const AUTH_SECRET = "stream-test-better-auth-secret-32-chars-minimum-0123456789abcdef";
 
-describe("Media Streaming, Timestamp Seeking, HLS Rewriting, & Partial TFENC1 Frame Decryption", () => {
+describe("Media Streaming, Timestamp Seeking, HLS Rewriting, & Partial PFENC1 Frame Decryption", () => {
   let sqlite: Database;
   let db: any;
   let transport: MemoryTelegramTransport;
@@ -40,15 +40,15 @@ describe("Media Streaming, Timestamp Seeking, HLS Rewriting, & Partial TFENC1 Fr
     db = drizzle(sqlite, { schema: sqliteSchema.fullSchemaSqlite });
     transport = new MemoryTelegramTransport({ maxChunkBytes: 64 * 1024 });
 
-    let dockerApp: ReturnType<typeof createTelefsApp>["app"];
-    let cfFreeApp: ReturnType<typeof createTelefsApp>["app"];
+    let dockerApp: ReturnType<typeof createPlanefsApp>["app"];
+    let cfFreeApp: ReturnType<typeof createPlanefsApp>["app"];
 
     server = Bun.serve({ port: 0, fetch: (req) => dockerApp.fetch(req) });
     cfFreeServer = Bun.serve({ port: 0, fetch: (req) => cfFreeApp.fetch(req) });
     baseURL = `http://127.0.0.1:${server.port}`;
     cfFreeBaseURL = `http://127.0.0.1:${cfFreeServer.port}`;
 
-    const dockerCreated = createTelefsApp({
+    const dockerCreated = createPlanefsApp({
       db,
       dialect: "sqlite",
       authSchema: sqliteSchema.authSchemaSqlite,
@@ -78,7 +78,7 @@ describe("Media Streaming, Timestamp Seeking, HLS Rewriting, & Partial TFENC1 Fr
     dockerApp = dockerCreated.app;
 
     // Second app sharing same DB/transport simulating Cloudflare Free ONLY (triggers adaptive 206 windowing!)
-    const cfFreeCreated = createTelefsApp({
+    const cfFreeCreated = createPlanefsApp({
       db,
       dialect: "sqlite",
       authSchema: sqliteSchema.authSchemaSqlite,
@@ -108,19 +108,19 @@ describe("Media Streaming, Timestamp Seeking, HLS Rewriting, & Partial TFENC1 Fr
     cfFreeApp = cfFreeCreated.app;
 
     // Bootstrap Super Admin & create media bucket
-    const signup = await fetch(`${baseURL}/_telefs/api/auth/sign-up/email`, {
+    const signup = await fetch(`${baseURL}/_planefs/api/auth/sign-up/email`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         name: "Stream Admin",
-        email: "stream@telefs.dev",
+        email: "stream@planefs.dev",
         password: "StreamPassword2026!",
       }),
     });
     expect(signup.status).toBe(200);
     adminCookie = (signup.headers.get("set-cookie") ?? "").split(";")[0]!;
 
-    const bktRes = await fetch(`${baseURL}/_telefs/api/v1/buckets`, {
+    const bktRes = await fetch(`${baseURL}/_planefs/api/v1/buckets`, {
       method: "POST",
       headers: { "content-type": "application/json", cookie: adminCookie },
       body: JSON.stringify({ name: "cinema-vault" }),
@@ -192,7 +192,7 @@ describe("Media Streaming, Timestamp Seeking, HLS Rewriting, & Partial TFENC1 Fr
     await dockerCreated.engine.putObject({
       bucket: bucketRow,
       key: "hls/ep01/en.vtt",
-      body: new TextEncoder().encode("WEBVTT\n\n00:00:01.000 --> 00:00:04.000\nHello from TeleFS!\n"),
+      body: new TextEncoder().encode("WEBVTT\n\n00:00:01.000 --> 00:00:04.000\nHello from PlaneFS!\n"),
       contentType: "application/octet-stream",
     });
     await dockerCreated.engine.putObject({
@@ -234,20 +234,20 @@ describe("Media Streaming, Timestamp Seeking, HLS Rewriting, & Partial TFENC1 Fr
     expect(detectMediaKind("assets/avatar.glb")).toBe("model");
   });
 
-  it("decrypts arbitrary partial TFENC1 frames using ONLY 32B header + target ciphertext frames", async () => {
+  it("decrypts arbitrary partial PFENC1 frames using ONLY 32B header + target ciphertext frames", async () => {
     const dek = generateRandomKeyBytes();
     const ctx = { tenantId: "u1", bucketId: "b1", objectId: "v1", chunkIndex: 2 };
     const plain = new Uint8Array(300_000);
     for (let i = 0; i < plain.length; i++) plain[i] = (i * 29 + 7) & 0xff;
-    const enc = await encryptChunkTfenc1(dek, plain, ctx, TFENC1_FRAME_SIZE);
+    const enc = await encryptChunkPfenc1(dek, plain, ctx, PFENC1_FRAME_SIZE);
 
     const start = 131_000; // crosses 64 KiB frame boundary
     const end = 210_500;
-    const plan = planTfenc1CipherRange(start, end, plain.length, TFENC1_FRAME_SIZE);
-    const header32 = enc.ciphertext.subarray(0, TFENC1_HEADER_SIZE);
+    const plan = planPfenc1CipherRange(start, end, plain.length, PFENC1_FRAME_SIZE);
+    const header32 = enc.ciphertext.subarray(0, PFENC1_HEADER_SIZE);
     const partialFrames = enc.ciphertext.subarray(plan.cipherStart, plan.cipherEnd + 1);
 
-    const decrypted = await decryptTfenc1PartialFrames({
+    const decrypted = await decryptPfenc1PartialFrames({
       dekBytes: dek,
       header32,
       partialCipherFrames: partialFrames,
@@ -262,7 +262,7 @@ describe("Media Streaming, Timestamp Seeking, HLS Rewriting, & Partial TFENC1 Fr
     const badFrames = partialFrames.slice();
     badFrames[50] ^= 0xff;
     await expect(
-      decryptTfenc1PartialFrames({
+      decryptPfenc1PartialFrames({
         dekBytes: dek,
         header32,
         partialCipherFrames: badFrames,
@@ -276,11 +276,11 @@ describe("Media Streaming, Timestamp Seeking, HLS Rewriting, & Partial TFENC1 Fr
 
   it("streams multi-chunk video & lossless audio with exact timestamp seeking, moov suffix Range, If-Range, and prefetch", async () => {
     // 1. Unauthenticated stream request MUST be rejected
-    const unauth = await fetch(`${baseURL}/_telefs/stream/cinema-vault/movies/feature-film.mp4`);
+    const unauth = await fetch(`${baseURL}/_planefs/stream/cinema-vault/movies/feature-film.mp4`);
     expect(unauth.status).toBe(401);
 
     // 2. Mint signed streaming URL for movie (works in VLC/MPV/Browser without cookies!)
-    const mintRes = await fetch(`${baseURL}/_telefs/api/v1/objects/stream-url`, {
+    const mintRes = await fetch(`${baseURL}/_planefs/api/v1/objects/stream-url`, {
       method: "POST",
       headers: { "content-type": "application/json", cookie: adminCookie },
       body: JSON.stringify({ bucket: "cinema-vault", key: "movies/feature-film.mp4", expiresSeconds: 3600 }),
@@ -346,7 +346,7 @@ describe("Media Streaming, Timestamp Seeking, HLS Rewriting, & Partial TFENC1 Fr
     expect(oob.status).toBe(416);
 
     // 9. Lossless FLAC music streaming via authenticated session cookie with auto audio/flac MIME!
-    const flacRes = await fetch(`${baseURL}/_telefs/stream/cinema-vault/music/symphony-lossless.flac`, {
+    const flacRes = await fetch(`${baseURL}/_planefs/stream/cinema-vault/music/symphony-lossless.flac`, {
       headers: { cookie: adminCookie, Range: "bytes=10000-29999" },
     });
     expect(flacRes.status).toBe(206);
@@ -363,7 +363,7 @@ describe("Media Streaming, Timestamp Seeking, HLS Rewriting, & Partial TFENC1 Fr
     expect(rw).toContain("https://cdn.example.com/ext.ts");
 
     // Mint ONE single stream URL for private HLS master playlist
-    const mintRes = await fetch(`${baseURL}/_telefs/api/v1/objects/stream-url`, {
+    const mintRes = await fetch(`${baseURL}/_planefs/api/v1/objects/stream-url`, {
       method: "POST",
       headers: { "content-type": "application/json", cookie: adminCookie },
       body: JSON.stringify({ bucket: "cinema-vault", key: "hls/ep01/master.m3u8" }),
@@ -383,43 +383,43 @@ describe("Media Streaming, Timestamp Seeking, HLS Rewriting, & Partial TFENC1 Fr
     expect(masterText).toContain(`1080p.m3u8?token=${encodeURIComponent(token)}`);
 
     // Follow rewritten variant playlist -> verify #EXT-X-MAP + seg_0001.m4s work without cookies!
-    const variantRes = await fetch(`${baseURL}/_telefs/stream/cinema-vault/hls/ep01/1080p.m3u8?token=${encodeURIComponent(token)}`);
+    const variantRes = await fetch(`${baseURL}/_planefs/stream/cinema-vault/hls/ep01/1080p.m3u8?token=${encodeURIComponent(token)}`);
     expect(variantRes.status).toBe(200);
     const variantText = await variantRes.text();
     expect(variantText).toContain(`URI="init.mp4?token=${encodeURIComponent(token)}"`);
     expect(variantText).toContain(`seg_0001.m4s?token=${encodeURIComponent(token)}`);
 
     // Fetch segment & subtitle using that same prefix-scoped token!
-    const segRes = await fetch(`${baseURL}/_telefs/stream/cinema-vault/hls/ep01/seg_0001.m4s?token=${encodeURIComponent(token)}`);
+    const segRes = await fetch(`${baseURL}/_planefs/stream/cinema-vault/hls/ep01/seg_0001.m4s?token=${encodeURIComponent(token)}`);
     expect(segRes.status).toBe(200);
     expect(segRes.headers.get("content-type")).toBe("video/iso.segment");
     expect(await segRes.text()).toBe("FMP4-VIDEO-SEGMENT-0001");
 
-    const subRes = await fetch(`${baseURL}/_telefs/stream/cinema-vault/hls/ep01/en.vtt?token=${encodeURIComponent(token)}`);
+    const subRes = await fetch(`${baseURL}/_planefs/stream/cinema-vault/hls/ep01/en.vtt?token=${encodeURIComponent(token)}`);
     expect(subRes.status).toBe(200);
     expect(subRes.headers.get("content-type")).toBe("text/vtt; charset=utf-8");
-    expect(await subRes.text()).toContain("Hello from TeleFS!");
+    expect(await subRes.text()).toContain("Hello from PlaneFS!");
 
     // SECURITY CHECK: Attempting to use ep01's token to read ep02 MUST fail with 403!
     const escapeRes = await fetch(
-      `${baseURL}/_telefs/stream/cinema-vault/hls/ep02/private-other.mp4?token=${encodeURIComponent(token)}`,
+      `${baseURL}/_planefs/stream/cinema-vault/hls/ep02/private-other.mp4?token=${encodeURIComponent(token)}`,
     );
     expect(escapeRes.status).toBe(403);
   });
 
   it("supports direct programmatic API streaming via Better Auth x-api-key header on both minting and stream endpoints", async () => {
-    // Create a Better Auth REST API Key (`tfs_mgmt_...`)
-    const keyRes = await fetch(`${baseURL}/_telefs/api/auth/api-key/create`, {
+    // Create a Better Auth REST API Key (`pfs_mgmt_...`)
+    const keyRes = await fetch(`${baseURL}/_planefs/api/auth/api-key/create`, {
       method: "POST",
       headers: { "content-type": "application/json", cookie: adminCookie },
       body: JSON.stringify({ name: "Backend Media App" }),
     });
     expect(keyRes.status).toBe(200);
     const keyJson = (await keyRes.json()) as { key: string };
-    expect(keyJson.key.startsWith("tfs_mgmt_")).toBe(true);
+    expect(keyJson.key.startsWith("pfs_mgmt_")).toBe(true);
 
     // 1. Mint a streaming URL programmatically using ONLY `x-api-key` (no cookies!)
-    const mintRes = await fetch(`${baseURL}/_telefs/api/v1/objects/stream-url`, {
+    const mintRes = await fetch(`${baseURL}/_planefs/api/v1/objects/stream-url`, {
       method: "POST",
       headers: { "content-type": "application/json", "x-api-key": keyJson.key },
       body: JSON.stringify({ bucket: "cinema-vault", key: "music/symphony-lossless.flac", expiresSeconds: 3600 }),
@@ -429,7 +429,7 @@ describe("Media Streaming, Timestamp Seeking, HLS Rewriting, & Partial TFENC1 Fr
     expect(mint.contentType).toBe("audio/flac");
 
     // 2. Stream directly using ONLY `x-api-key` + HTTP Range (no extra mint step needed!)
-    const directRes = await fetch(`${baseURL}/_telefs/stream/cinema-vault/music/symphony-lossless.flac`, {
+    const directRes = await fetch(`${baseURL}/_planefs/stream/cinema-vault/music/symphony-lossless.flac`, {
       headers: { "x-api-key": keyJson.key, Range: "bytes=0-4095" },
     });
     expect(directRes.status).toBe(206);
@@ -450,7 +450,7 @@ describe("Media Streaming, Timestamp Seeking, HLS Rewriting, & Partial TFENC1 Fr
     const glbBytes = new TextEncoder().encode("glTF-BINARY-3D-ASSET");
 
     const uploadViaApi = async (key: string, data: Uint8Array) => {
-      const presignRes = await fetch(`${baseURL}/_telefs/api/v1/objects/presign`, {
+      const presignRes = await fetch(`${baseURL}/_planefs/api/v1/objects/presign`, {
         method: "POST",
         headers: { "content-type": "application/json", cookie: adminCookie },
         body: JSON.stringify({ bucket: bucketRow.name, key, method: "PUT" }),
@@ -465,7 +465,7 @@ describe("Media Streaming, Timestamp Seeking, HLS Rewriting, & Partial TFENC1 Fr
     await uploadViaApi("models/spaceship.glb", glbBytes);
 
     // 1. Mint image stream URL -> returns mediaKind, thumbnailUrl, downloadUrl, contentType=image/png!
-    const mintImg = await fetch(`${baseURL}/_telefs/api/v1/objects/stream-url`, {
+    const mintImg = await fetch(`${baseURL}/_planefs/api/v1/objects/stream-url`, {
       method: "POST",
       headers: { "content-type": "application/json", cookie: adminCookie },
       body: JSON.stringify({ bucket: "cinema-vault", key: "gallery/cover.png" }),
@@ -483,11 +483,11 @@ describe("Media Streaming, Timestamp Seeking, HLS Rewriting, & Partial TFENC1 Fr
     expect(imgMeta.thumbnailUrl).toContain("thumb=1");
     expect(imgMeta.downloadUrl).toContain("download=1");
 
-    // 2. Fetch image + verify 24h Cache-Control, X-Telefs-Media-Kind, ETag, and 304 Not Modified!
+    // 2. Fetch image + verify 24h Cache-Control, X-Planefs-Media-Kind, ETag, and 304 Not Modified!
     const imgRes = await fetch(imgMeta.streamUrl);
     expect(imgRes.status).toBe(200);
     expect(imgRes.headers.get("content-type")).toBe("image/png");
-    expect(imgRes.headers.get("x-telefs-media-kind")).toBe("image");
+    expect(imgRes.headers.get("x-planefs-media-kind")).toBe("image");
     expect(imgRes.headers.get("cache-control")).toContain("max-age=86400");
     expect(new Uint8Array(await imgRes.arrayBuffer())).toEqual(pngBytes);
 
@@ -502,7 +502,7 @@ describe("Media Streaming, Timestamp Seeking, HLS Rewriting, & Partial TFENC1 Fr
     expect(thumbPng.headers.get("content-type")).toBe("image/png");
     expect(new Uint8Array(await thumbPng.arrayBuffer())).toEqual(pngBytes);
 
-    const thumbPdf = await fetch(`${baseURL}/_telefs/stream/cinema-vault/docs/handbook.pdf?thumb=1`, {
+    const thumbPdf = await fetch(`${baseURL}/_planefs/stream/cinema-vault/docs/handbook.pdf?thumb=1`, {
       headers: { cookie: adminCookie },
     });
     expect(thumbPdf.status).toBe(200);
@@ -515,7 +515,7 @@ describe("Media Streaming, Timestamp Seeking, HLS Rewriting, & Partial TFENC1 Fr
     expect(dlRes.headers.get("content-disposition")).toContain('attachment; filename="cover.png"');
 
     // 5. PDF & 3D GLB model stream with exact inferred MIME types and PDF-compatible CSP
-    const pdfRes = await fetch(`${baseURL}/_telefs/stream/cinema-vault/docs/handbook.pdf`, {
+    const pdfRes = await fetch(`${baseURL}/_planefs/stream/cinema-vault/docs/handbook.pdf`, {
       headers: { cookie: adminCookie },
     });
     expect(pdfRes.status).toBe(200);
@@ -523,12 +523,12 @@ describe("Media Streaming, Timestamp Seeking, HLS Rewriting, & Partial TFENC1 Fr
     expect(pdfRes.headers.get("content-security-policy")).toContain("object-src 'self'");
     expect(new Uint8Array(await pdfRes.arrayBuffer())).toEqual(pdfBytes);
 
-    const glbRes = await fetch(`${baseURL}/_telefs/stream/cinema-vault/models/spaceship.glb`, {
+    const glbRes = await fetch(`${baseURL}/_planefs/stream/cinema-vault/models/spaceship.glb`, {
       headers: { cookie: adminCookie },
     });
     expect(glbRes.status).toBe(200);
     expect(glbRes.headers.get("content-type")).toBe("model/gltf-binary");
-    expect(glbRes.headers.get("x-telefs-media-kind")).toBe("model");
+    expect(glbRes.headers.get("x-planefs-media-kind")).toBe("model");
     expect(new Uint8Array(await glbRes.arrayBuffer())).toEqual(glbBytes);
   });
 });

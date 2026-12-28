@@ -35,7 +35,7 @@ export const user = sqliteTable("user", {
   banExpires: integer("ban_expires", { mode: "timestamp_ms" }),
   // twoFactor plugin
   twoFactorEnabled: integer("two_factor_enabled", { mode: "boolean" }).default(false),
-  // TeleFS additionalFields: per-tenant wrapped TKEK for cryptographic isolation
+  // PlaneFS additionalFields: per-tenant wrapped TKEK for cryptographic isolation
   wrappedTkek: text("wrapped_tkek"),
 });
 
@@ -101,7 +101,7 @@ export const organization = sqliteTable("organization", {
   logo: text("logo"),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
   metadata: text("metadata"),
-  // TeleFS additionalFields
+  // PlaneFS additionalFields
   wrappedTkek: text("wrapped_tkek"),
   defaultStoragePoolId: text("default_storage_pool_id"),
 });
@@ -282,7 +282,7 @@ export const rateLimit = sqliteTable("rate_limit", {
 });
 
 // ============================================================================
-// TeleFS Core Tables (System, Quotas, Pools, Bots, Channels, Processors, S3)
+// PlaneFS Core Tables (System, Quotas, Pools, Bots, Channels, Processors, S3)
 // ============================================================================
 
 export const systemSettings = sqliteTable("system_settings", {
@@ -471,7 +471,7 @@ export const chunks = sqliteTable(
     chunkHash: text("chunk_hash").primaryKey(),
     plaintextSize: integer("plaintext_size").notNull(),
     storedSize: integer("stored_size").notNull(),
-    cipherSpec: text("cipher_spec").notNull().default("TFENC1-AES256GCM"),
+    cipherSpec: text("cipher_spec").notNull().default("PFENC1-AES256GCM"),
     frameSize: integer("frame_size").notNull().default(65536),
     refCount: integer("ref_count").notNull().default(1),
     status: text("status").notNull().default("active"), // "active" | "pending_gc" | "deleted"

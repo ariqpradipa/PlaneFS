@@ -254,7 +254,7 @@ export const rateLimit = pgTable("rate_limit", {
   lastRequest: bigint("last_request", { mode: "number" }),
 });
 
-// TeleFS Domain Tables (PostgreSQL)
+// PlaneFS Domain Tables (PostgreSQL)
 export const systemSettings = pgTable("system_settings", {
   id: integer("id").primaryKey().default(1),
   setupCompleted: boolean("setup_completed").notNull().default(false),
@@ -334,7 +334,7 @@ export const chunks = pgTable("chunks", {
   chunkHash: text("chunk_hash").primaryKey(),
   plaintextSize: bigint("plaintext_size", { mode: "number" }).notNull(),
   storedSize: bigint("stored_size", { mode: "number" }).notNull(),
-  cipherSpec: text("cipher_spec").notNull().default("TFENC1-AES256GCM"),
+  cipherSpec: text("cipher_spec").notNull().default("PFENC1-AES256GCM"),
   frameSize: integer("frame_size").notNull().default(65536),
   refCount: integer("ref_count").notNull().default(1),
   status: text("status").notNull().default("active"),

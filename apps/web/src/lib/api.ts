@@ -7,13 +7,13 @@ import type {
   S3KeyScopeRule,
   ScopedTokenDTO,
   SystemStatusDTO,
-  TelefsScopePermission,
+  PlanefsScopePermission,
   WhoAmIDTO,
   WorkspaceMemberDTO,
   WorkspaceSummaryDTO,
-} from "@telefs/contracts";
+} from "@planefs/contracts";
 
-const API_BASE = "/_telefs/api/v1";
+const API_BASE = "/_planefs/api/v1";
 
 export class ApiError extends Error {
   status: number;
@@ -288,7 +288,7 @@ export const api = {
     organizationId?: string | null;
     allowedBuckets?: string[];
     allowedPrefixes?: string[];
-    permissions?: TelefsScopePermission[];
+    permissions?: PlanefsScopePermission[];
     readOnly?: boolean;
     expiresInSeconds?: number | null;
   }) =>

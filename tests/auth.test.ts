@@ -3,11 +3,11 @@ import { describe, expect, it } from "bun:test";
 import {
   applySqliteSchemaSync,
   createS3AccessKeyRecord,
-  createTelefsApp,
+  createPlanefsApp,
   MemoryTelegramTransport,
   resolveS3Credential,
   sqliteSchema,
-} from "@telefs/core";
+} from "@planefs/core";
 import { eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/bun-sqlite";
 
@@ -20,7 +20,7 @@ function createTestInstance() {
   const db = drizzle(sqlite, { schema: sqliteSchema.fullSchemaSqlite });
   const transport = new MemoryTelegramTransport();
 
-  const { app, auth, engine } = createTelefsApp({
+  const { app, auth, engine } = createPlanefsApp({
     db,
     dialect: "sqlite",
     authSchema: sqliteSchema.authSchemaSqlite,
@@ -56,12 +56,12 @@ describe("Better Auth Multi-User, Bootstrap, Registration Modes, Organizations &
     const { app, db } = createTestInstance();
 
     // 1. First user registers -> automatically promoted to Super Admin with wrapped TKEK!
-    const signup1 = await app.request("http://localhost:9101/_telefs/api/auth/sign-up/email", {
+    const signup1 = await app.request("http://localhost:9101/_planefs/api/auth/sign-up/email", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         name: "Alice Admin",
-        email: "alice@telefs.dev",
+        email: "alice@planefs.dev",
         password: "SuperSecurePassword123!",
       }),
     });
@@ -69,45 +69,45 @@ describe("Better Auth Multi-User, Bootstrap, Registration Modes, Organizations &
     const adminCookie = signup1.headers.get("set-cookie") ?? "";
     expect(adminCookie).toContain("better-auth.session_token");
 
-    const [aliceRow] = await db.select().from(sqliteSchema.user).where(eq(sqliteSchema.user.email, "alice@telefs.dev"));
+    const [aliceRow] = await db.select().from(sqliteSchema.user).where(eq(sqliteSchema.user.email, "alice@planefs.dev"));
     expect(aliceRow?.role).toBe("admin");
-    expect(aliceRow?.wrappedTkek?.startsWith("tfk2:1:mlkem768-aes256gcm:")).toBe(true);
+    expect(aliceRow?.wrappedTkek?.startsWith("pfk2:1:mlkem768-aes256gcm:")).toBe(true);
 
     // 2. Uninvited second user MUST be blocked by default invite_only mode!
-    const signupBlocked = await app.request("http://localhost:9101/_telefs/api/auth/sign-up/email", {
+    const signupBlocked = await app.request("http://localhost:9101/_planefs/api/auth/sign-up/email", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         name: "Bob Uninvited",
-        email: "bob@telefs.dev",
+        email: "bob@planefs.dev",
         password: "AnotherPassword123!",
       }),
     });
     expect(signupBlocked.status).toBe(403);
 
     // 3. Super Admin creates a system invitation for Bob via Management API
-    const invRes = await app.request("http://localhost:9101/_telefs/api/v1/admin/invitations", {
+    const invRes = await app.request("http://localhost:9101/_planefs/api/v1/admin/invitations", {
       method: "POST",
       headers: {
         "content-type": "application/json",
         cookie: adminCookie,
       },
-      body: JSON.stringify({ email: "bob@telefs.dev", role: "user" }),
+      body: JSON.stringify({ email: "bob@planefs.dev", role: "user" }),
     });
     expect(invRes.status).toBe(201);
 
     // 4. Now Bob can register cleanly as a regular user!
-    const signupBob = await app.request("http://localhost:9101/_telefs/api/auth/sign-up/email", {
+    const signupBob = await app.request("http://localhost:9101/_planefs/api/auth/sign-up/email", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         name: "Bob User",
-        email: "bob@telefs.dev",
+        email: "bob@planefs.dev",
         password: "AnotherPassword123!",
       }),
     });
     expect(signupBob.status).toBe(200);
-    const [bobRow] = await db.select().from(sqliteSchema.user).where(eq(sqliteSchema.user.email, "bob@telefs.dev"));
+    const [bobRow] = await db.select().from(sqliteSchema.user).where(eq(sqliteSchema.user.email, "bob@planefs.dev"));
     expect(bobRow?.role).toBe("user");
 
     // 5. Create an S3 Access Key for Bob -> resolves cleanly while active
@@ -127,7 +127,7 @@ describe("Better Auth Multi-User, Bootstrap, Registration Modes, Organizations &
     expect(resolvedBeforeBan?.secretAccessKey).toBe(bobKey.secretAccessKey);
 
     // 6. Super Admin bans Bob via Better Auth Admin API -> instant cascade suspends Bob's S3 key!
-    const banRes = await app.request("http://localhost:9101/_telefs/api/auth/admin/ban-user", {
+    const banRes = await app.request("http://localhost:9101/_planefs/api/auth/admin/ban-user", {
       method: "POST",
       headers: { "content-type": "application/json", cookie: adminCookie },
       body: JSON.stringify({ userId: bobRow!.id, banReason: "Abuse" }),
@@ -142,7 +142,7 @@ describe("Better Auth Multi-User, Bootstrap, Registration Modes, Organizations &
     expect(resolvedAfterBan).toBeNull();
 
     // 7. Unbanning Bob restores S3 access!
-    const unbanRes = await app.request("http://localhost:9101/_telefs/api/auth/admin/unban-user", {
+    const unbanRes = await app.request("http://localhost:9101/_planefs/api/auth/admin/unban-user", {
       method: "POST",
       headers: { "content-type": "application/json", cookie: adminCookie },
       body: JSON.stringify({ userId: bobRow!.id }),
@@ -156,7 +156,7 @@ describe("Better Auth Multi-User, Bootstrap, Registration Modes, Organizations &
     expect(resolvedAfterUnban?.accessKeyId).toBe(bobKey.accessKeyId);
 
     // 8. Admin creates an Organization -> automatically wraps org TKEK!
-    const orgRes = await app.request("http://localhost:9101/_telefs/api/auth/organization/create", {
+    const orgRes = await app.request("http://localhost:9101/_planefs/api/auth/organization/create", {
       method: "POST",
       headers: { "content-type": "application/json", cookie: adminCookie },
       body: JSON.stringify({ name: "Acme Storage", slug: "acme-storage" }),
@@ -167,10 +167,10 @@ describe("Better Auth Multi-User, Bootstrap, Registration Modes, Organizations &
       .from(sqliteSchema.organization)
       .where(eq(sqliteSchema.organization.slug, "acme-storage"));
     expect(orgRow?.name).toBe("Acme Storage");
-    expect(orgRow?.wrappedTkek?.startsWith("tfk2:1:mlkem768-aes256gcm:")).toBe(true);
+    expect(orgRow?.wrappedTkek?.startsWith("pfk2:1:mlkem768-aes256gcm:")).toBe(true);
 
-    // 9. Admin rotates Master KEK -> re-wraps ALL user TKEKs, org TKEKs, and S3 keys to v2 PQC tfk2!
-    const rotRes = await app.request("http://localhost:9101/_telefs/api/v1/admin/rotate-kek", {
+    // 9. Admin rotates Master KEK -> re-wraps ALL user TKEKs, org TKEKs, and S3 keys to v2 PQC pfk2!
+    const rotRes = await app.request("http://localhost:9101/_planefs/api/v1/admin/rotate-kek", {
       method: "POST",
       headers: { cookie: adminCookie },
     });
@@ -179,7 +179,7 @@ describe("Better Auth Multi-User, Bootstrap, Registration Modes, Organizations &
     expect(rotJson.ok).toBe(true);
     expect(rotJson.kekVersion).toBe(2);
     expect(rotJson.rotated).toBeGreaterThanOrEqual(4); // Alice, Bob, Acme org, Bob S3 key
-    expect(rotJson.envelopeScheme).toBe("tfk2:mlkem768-aes256gcm");
+    expect(rotJson.envelopeScheme).toBe("pfk2:mlkem768-aes256gcm");
 
     // Re-wrapped S3 key STILL resolves identically after PQC KEK rotation!
     const resolvedAfterRotation = await resolveS3Credential({
@@ -190,7 +190,7 @@ describe("Better Auth Multi-User, Bootstrap, Registration Modes, Organizations &
     expect(resolvedAfterRotation?.secretAccessKey).toBe(bobKey.secretAccessKey);
 
     // 10. Tamper-evident ML-DSA-65 Audit Log Chain verifies 100% intact over HTTP!
-    const verifyRes = await app.request("http://localhost:9101/_telefs/api/v1/admin/audit-logs/verify", {
+    const verifyRes = await app.request("http://localhost:9101/_planefs/api/v1/admin/audit-logs/verify", {
       headers: { cookie: adminCookie },
     });
     expect(verifyRes.status).toBe(200);
@@ -200,8 +200,8 @@ describe("Better Auth Multi-User, Bootstrap, Registration Modes, Organizations &
     expect(verifyJson.brokenLinks).toBe(0);
     expect(verifyJson.invalidSignatures).toBe(0);
 
-    // 11. Better Auth JWKS endpoint returns valid public keys for Rust telefs-engine verification!
-    const jwksRes = await app.request("http://localhost:9101/_telefs/api/auth/jwks");
+    // 11. Better Auth JWKS endpoint returns valid public keys for Rust planefs-engine verification!
+    const jwksRes = await app.request("http://localhost:9101/_planefs/api/auth/jwks");
     expect(jwksRes.status).toBe(200);
     const jwksJson = (await jwksRes.json()) as { keys: unknown[] };
     expect(Array.isArray(jwksJson.keys)).toBe(true);

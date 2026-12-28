@@ -190,7 +190,7 @@ function appendTokenQuery(rawUri: string, token: string): string {
 /**
  * Rewrites relative URIs inside an HLS (.m3u8) master or media playlist so that
  * relative segments (.ts / .m4s), sub-playlists, init maps (#EXT-X-MAP), audio/subtitle tracks
- * (#EXT-X-MEDIA), and encryption keys (#EXT-X-KEY) inherit the prefix-scoped TeleFS streaming token.
+ * (#EXT-X-MEDIA), and encryption keys (#EXT-X-KEY) inherit the prefix-scoped PlaneFS streaming token.
  */
 export function rewriteHlsPlaylistWithToken(playlistText: string, token: string): string {
   const lines = playlistText.split(/\r?\n/);
@@ -234,7 +234,7 @@ function fromBase64Url(str: string): Uint8Array {
 }
 
 async function deriveStreamSigningKey(masterKey: Uint8Array): Promise<Uint8Array> {
-  return await deriveHkdfSha512(masterKey, "telefs-stream-token-salt-v1", "TELEFS-STREAM-HMAC-V1", 32);
+  return await deriveHkdfSha512(masterKey, "planefs-stream-token-salt-v1", "PLANEFS-STREAM-HMAC-V1", 32);
 }
 
 export async function signStreamToken(params: {

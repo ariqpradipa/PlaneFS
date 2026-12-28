@@ -1,6 +1,6 @@
 import * as React from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import type { AccessTier, S3KeyScopeRule, ScopedTokenDTO, SystemStatusDTO } from "@telefs/contracts";
+import type { AccessTier, S3KeyScopeRule, ScopedTokenDTO, SystemStatusDTO } from "@planefs/contracts";
 import {
   AlertTriangleIcon,
   BotIcon,
@@ -152,7 +152,7 @@ export function AccessView({ status, activeOrganizationId }: AccessViewProps) {
         endpoint: status.s3Endpoint || window.location.origin,
         region: status.region || "auto",
         bucket: snippetBucket || buckets[0]?.name || "my-bucket",
-        accessKeyId: snippetAccessKey || s3Keys[0]?.accessKeyId || "TFS_YOUR_ACCESS_KEY_ID",
+        accessKeyId: snippetAccessKey || s3Keys[0]?.accessKeyId || "PFS_YOUR_ACCESS_KEY_ID",
       }),
     [status.s3Endpoint, status.region, snippetBucket, buckets, snippetAccessKey, s3Keys]
   );
@@ -460,8 +460,8 @@ export function AccessView({ status, activeOrganizationId }: AccessViewProps) {
         <TabsContent value="mgmt" className="mt-4 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="text-xs text-muted-foreground">
-              Connect AI agents to <span className="font-mono">/_telefs/mcp</span> (Streamable HTTP MCP) or scripts to{" "}
-              <span className="font-mono">/_telefs/api/v1/*</span> with strict three-tier RBAC scoping.
+              Connect AI agents to <span className="font-mono">/_planefs/mcp</span> (Streamable HTTP MCP) or scripts to{" "}
+              <span className="font-mono">/_planefs/api/v1/*</span> with strict three-tier RBAC scoping.
             </div>
             <Button
               size="sm"
@@ -582,10 +582,10 @@ export function AccessView({ status, activeOrganizationId }: AccessViewProps) {
               code={JSON.stringify(
                 {
                   mcpServers: {
-                    telefs: {
-                      url: `${(status.s3Endpoint || window.location.origin).replace(/\/$/, "")}/_telefs/mcp`,
+                    planefs: {
+                      url: `${(status.s3Endpoint || window.location.origin).replace(/\/$/, "")}/_planefs/mcp`,
                       headers: {
-                        Authorization: "Bearer tfs_mcp_YOUR_SCOPED_TOKEN",
+                        Authorization: "Bearer pfs_mcp_YOUR_SCOPED_TOKEN",
                       },
                     },
                   },
@@ -597,7 +597,7 @@ export function AccessView({ status, activeOrganizationId }: AccessViewProps) {
             <CodeBlock
               title="Management REST API Example (curl)"
               language="bash"
-              code={`curl -s "${(status.s3Endpoint || window.location.origin).replace(/\/$/, "")}/_telefs/api/v1/whoami" \\\n  -H "Authorization: Bearer tfs_mgmt_YOUR_SCOPED_TOKEN" | jq .\n\n# OpenAPI 3.1 discovery:\ncurl -s "${(status.s3Endpoint || window.location.origin).replace(/\/$/, "")}/_telefs/api/v1/openapi.json" | jq .`}
+              code={`curl -s "${(status.s3Endpoint || window.location.origin).replace(/\/$/, "")}/_planefs/api/v1/whoami" \\\n  -H "Authorization: Bearer pfs_mgmt_YOUR_SCOPED_TOKEN" | jq .\n\n# OpenAPI 3.1 discovery:\ncurl -s "${(status.s3Endpoint || window.location.origin).replace(/\/$/, "")}/_planefs/api/v1/openapi.json" | jq .`}
             />
           </div>
         </TabsContent>
@@ -642,7 +642,7 @@ export function AccessView({ status, activeOrganizationId }: AccessViewProps) {
                 <Field>
                   <FieldLabel>Access Key ID</FieldLabel>
                   <Select
-                    value={snippetAccessKey || s3Keys[0]?.accessKeyId || "TFS_YOUR_ACCESS_KEY_ID"}
+                    value={snippetAccessKey || s3Keys[0]?.accessKeyId || "PFS_YOUR_ACCESS_KEY_ID"}
                     onValueChange={(v) => v && setSnippetAccessKey(v)}
                   >
                     <SelectTrigger className="w-full font-mono text-xs">
@@ -650,7 +650,7 @@ export function AccessView({ status, activeOrganizationId }: AccessViewProps) {
                     </SelectTrigger>
                     <SelectContent>
                       {s3Keys.length === 0 ? (
-                        <SelectItem value="TFS_YOUR_ACCESS_KEY_ID">TFS_YOUR_ACCESS_KEY_ID</SelectItem>
+                        <SelectItem value="PFS_YOUR_ACCESS_KEY_ID">PFS_YOUR_ACCESS_KEY_ID</SelectItem>
                       ) : (
                         s3Keys.map((k) => (
                           <SelectItem key={k.accessKeyId} value={k.accessKeyId}>
@@ -885,8 +885,8 @@ export function AccessView({ status, activeOrganizationId }: AccessViewProps) {
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
-                        <SelectItem value="mcp">MCP Server Token (tfs_mcp_)</SelectItem>
-                        <SelectItem value="api">Management REST API (tfs_mgmt_)</SelectItem>
+                        <SelectItem value="mcp">MCP Server Token (pfs_mcp_)</SelectItem>
+                        <SelectItem value="api">Management REST API (pfs_mgmt_)</SelectItem>
                       </SelectContent>
                     </Select>
                   </Field>

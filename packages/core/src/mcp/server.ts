@@ -1,4 +1,4 @@
-// Enterprise Zero-Trust Streamable HTTP MCP Server (/_telefs/mcp)
+// Enterprise Zero-Trust Streamable HTTP MCP Server (/_planefs/mcp)
 // Implements Model Context Protocol (2025-03-26 & 2024-11-05) over pure Web Standards (Cloudflare Workers Free/Paid + Bun Docker).
 // Three-Tier Dynamic RBAC:
 //   - instance_admin: full instance management (users, workspaces, settings, quotas, Telegram pools/bots/channels, Rust processors, PQC KEK rotation, GC/R2, audit chain, buckets/objects)
@@ -14,13 +14,13 @@ import {
   createScopedTokenSchema,
   type DeploymentProfile,
   type SystemStatusDTO,
-  type TelefsScopePermission,
+  type PlanefsScopePermission,
   updateQuotaSchema,
   updateSystemSettingsSchema,
-} from "@telefs/contracts";
+} from "@planefs/contracts";
 import { and, asc, desc, eq, isNull, like, sql } from "drizzle-orm";
 import { Hono } from "hono";
-import type { TelefsAuth } from "../auth/create-auth.js";
+import type { PlanefsAuth } from "../auth/create-auth.js";
 import {
   canManageWorkspace,
   hasPermission,
@@ -42,7 +42,7 @@ import {
   normalizeMasterKey,
   unwrapKeyBytes,
   wrapKeyBytes,
-} from "../crypto/tfenc.js";
+} from "../crypto/pfenc.js";
 import * as schema from "../db/schema.sqlite.js";
 import {
   addOrInviteWorkspaceMember,
@@ -75,14 +75,14 @@ import {
   validateOutboundUrlForSsrf,
   verifyAuditLogChain,
 } from "../security/hardening.js";
-import { S3DomainError, type TelefsStorageEngine } from "../storage/engine.js";
+import { S3DomainError, type PlanefsStorageEngine } from "../storage/engine.js";
 import { RustEngineTransport } from "../telegram/engine-client.js";
 import type { DecryptedBot, StorageChannelInfo } from "../telegram/types.js";
 
 export interface McpServerDeps {
   db: any;
-  auth: TelefsAuth;
-  engine: TelefsStorageEngine;
+  auth: PlanefsAuth;
+  engine: PlanefsStorageEngine;
   masterEncryptionKey: string;
   baseURL: string;
   s3Region: string;
@@ -113,7 +113,7 @@ interface McpToolDef {
   name: string;
   description: string;
   minTier: "member" | "workspace_admin" | "instance_admin";
-  requiredPermissions: TelefsScopePermission[];
+  requiredPermissions: PlanefsScopePermission[];
   mutating?: boolean;
   destructive?: boolean;
   idempotent?: boolean;
@@ -133,7 +133,7 @@ function applyMcpCorsHeaders(h: Headers, req: Request) {
   h.set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
   h.set(
     "Access-Control-Allow-Headers",
-    "Authorization, Content-Type, Accept, x-api-key, x-telefs-workspace, Mcp-Session-Id, Mcp-Protocol-Version",
+    "Authorization, Content-Type, Accept, x-api-key, x-planefs-workspace, Mcp-Session-Id, Mcp-Protocol-Version",
   );
   h.set("Access-Control-Expose-Headers", "Mcp-Session-Id, Mcp-Protocol-Version");
 }
@@ -163,7 +163,7 @@ function redactArgsForAudit(args: Record<string, unknown>): Record<string, unkno
   return safe;
 }
 
-export function createTelefsMcpRouter(deps: McpServerDeps) {
+export function createPlanefsMcpRouter(deps: McpServerDeps) {
   const router = new Hono();
   const db = deps.db;
   const masterKeyPromise = normalizeMasterKey(deps.masterEncryptionKey);
@@ -233,7 +233,7 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
   const tools: McpToolDef[] = [
     // --- MEMBER TIER TOOLS ---
     {
-      name: "telefs_whoami",
+      name: "planefs_whoami",
       description:
         "Inspect the authenticated user identity, effective access tier (instance_admin, workspace_admin, member), active workspace scope, bucket/prefix restrictions, and granted permissions.",
       minTier: "member",
@@ -243,8 +243,8 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
       execute: async (_args, { principal }) => buildWhoAmIDto(principal),
     },
     {
-      name: "telefs_list_buckets",
-      description: "List all S3-compatible TeleFS buckets accessible in the caller's current scope with object counts and sizes.",
+      name: "planefs_list_buckets",
+      description: "List all S3-compatible PlaneFS buckets accessible in the caller's current scope with object counts and sizes.",
       minTier: "member",
       requiredPermissions: ["buckets:read"],
       idempotent: true,
@@ -283,7 +283,7 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
       },
     },
     {
-      name: "telefs_list_objects",
+      name: "planefs_list_objects",
       description: "List folders and objects inside a bucket with optional prefix and search query filtering.",
       minTier: "member",
       requiredPermissions: ["objects:read"],
@@ -344,7 +344,7 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
       },
     },
     {
-      name: "telefs_get_object_info",
+      name: "planefs_get_object_info",
       description: "Inspect detailed object metadata, tags, checksums, versions, encryption state, and Telegram chunk count.",
       minTier: "member",
       requiredPermissions: ["objects:read"],
@@ -390,9 +390,9 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
       },
     },
     {
-      name: "telefs_read_object",
+      name: "planefs_read_object",
       description:
-        "Read an object's content (UTF-8 text or base64 binary, up to 2 MiB inline). For larger files, use telefs_create_presigned_url or telefs_create_stream_url.",
+        "Read an object's content (UTF-8 text or base64 binary, up to 2 MiB inline). For larger files, use planefs_create_presigned_url or planefs_create_stream_url.",
       minTier: "member",
       requiredPermissions: ["objects:read"],
       idempotent: true,
@@ -415,9 +415,9 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
         }),
     },
     {
-      name: "telefs_upload_object",
+      name: "planefs_upload_object",
       description:
-        "Upload a file (UTF-8 text or base64 binary, up to 4 MiB inline) encrypted directly into Telegram storage. For files > 4 MiB, call telefs_create_presigned_url with method='PUT'.",
+        "Upload a file (UTF-8 text or base64 binary, up to 4 MiB inline) encrypted directly into Telegram storage. For files > 4 MiB, call planefs_create_presigned_url with method='PUT'.",
       minTier: "member",
       requiredPermissions: ["objects:write"],
       mutating: true,
@@ -446,7 +446,7 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
         }),
     },
     {
-      name: "telefs_create_folder",
+      name: "planefs_create_folder",
       description: "Create a folder prefix marker inside a bucket.",
       minTier: "member",
       requiredPermissions: ["objects:write"],
@@ -481,7 +481,7 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
       },
     },
     {
-      name: "telefs_copy_object",
+      name: "planefs_copy_object",
       description: "Perform an O(1) zero-copy object copy without re-uploading any bytes to Telegram.",
       minTier: "member",
       requiredPermissions: ["objects:read", "objects:write"],
@@ -505,7 +505,7 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
         }),
     },
     {
-      name: "telefs_update_object_metadata",
+      name: "planefs_update_object_metadata",
       description: "Update custom x-amz-meta-* metadata, object tags, or Content-Type on an existing object.",
       minTier: "member",
       requiredPermissions: ["objects:write"],
@@ -545,7 +545,7 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
       },
     },
     {
-      name: "telefs_delete_objects",
+      name: "planefs_delete_objects",
       description: "Delete one or more objects inside a bucket (respects Object Lock WORM and versioning delete markers).",
       minTier: "member",
       requiredPermissions: ["objects:delete"],
@@ -581,7 +581,7 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
       },
     },
     {
-      name: "telefs_verify_object_integrity",
+      name: "planefs_verify_object_integrity",
       description: "Stream and cryptographically verify an object's encrypted Telegram chunks and ETag/SHA-256 checksum.",
       minTier: "member",
       requiredPermissions: ["objects:read"],
@@ -608,7 +608,7 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
       },
     },
     {
-      name: "telefs_create_presigned_url",
+      name: "planefs_create_presigned_url",
       description:
         "Generate an AWS SigV4 presigned S3 URL for direct GET download or PUT upload (ideal for sharing files or uploading multi-GB files directly to S3).",
       minTier: "member",
@@ -670,7 +670,7 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
       },
     },
     {
-      name: "telefs_create_stream_url",
+      name: "planefs_create_stream_url",
       description:
         "Create a signed high-speed streaming URL, thumbnail URL, download URL, and VLC/MPV commands for video, audio, images, HLS/DASH, PDFs, or 3D models.",
       minTier: "member",
@@ -715,7 +715,7 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
           expiresSeconds,
         });
         const encodedKey = key.split("/").map((s) => encodeURIComponent(s)).join("/");
-        const streamUrl = `${origin}/_telefs/stream/${encodeURIComponent(authz.bucket.name)}/${encodedKey}?token=${encodeURIComponent(token)}`;
+        const streamUrl = `${origin}/_planefs/stream/${encodeURIComponent(authz.bucket.name)}/${encodedKey}?token=${encodeURIComponent(token)}`;
         return {
           streamUrl,
           thumbnailUrl: `${streamUrl}&thumb=1`,
@@ -734,7 +734,7 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
       },
     },
     {
-      name: "telefs_list_s3_keys",
+      name: "planefs_list_s3_keys",
       description: "List S3 access keys owned by the caller or active workspace (never returns secrets).",
       minTier: "member",
       requiredPermissions: ["s3keys:read"],
@@ -754,7 +754,7 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
               .orderBy(desc(schema.s3AccessKeys.createdAt));
         return {
           keys: rows
-            .filter((k: any) => !String(k.label || "").startsWith("__telefs_"))
+            .filter((k: any) => !String(k.label || "").startsWith("__planefs_"))
             .map((k: any) => ({
               accessKeyId: k.accessKeyId,
               label: k.label,
@@ -769,7 +769,7 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
       },
     },
     {
-      name: "telefs_create_s3_key",
+      name: "planefs_create_s3_key",
       description: "Mint a new scoped AWS SigV4 S3 access key pair (secret is shown once).",
       minTier: "member",
       requiredPermissions: ["s3keys:manage"],
@@ -818,7 +818,7 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
       },
     },
     {
-      name: "telefs_revoke_s3_key",
+      name: "planefs_revoke_s3_key",
       description: "Immediately revoke an S3 access key.",
       minTier: "member",
       requiredPermissions: ["s3keys:manage"],
@@ -845,7 +845,7 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
 
     // --- WORKSPACE ADMIN TIER TOOLS ---
     {
-      name: "telefs_create_bucket",
+      name: "planefs_create_bucket",
       description: "Create a new encrypted S3-compatible bucket (automatically scoped to active workspace when workspace_admin).",
       minTier: "workspace_admin",
       requiredPermissions: ["buckets:write"],
@@ -899,7 +899,7 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
       },
     },
     {
-      name: "telefs_update_bucket",
+      name: "planefs_update_bucket",
       description: "Update bucket settings (versioning, encryption, deduplication, replication factor, CORS JSON, or bucket policy JSON).",
       minTier: "workspace_admin",
       requiredPermissions: ["buckets:policy"],
@@ -937,7 +937,7 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
       },
     },
     {
-      name: "telefs_delete_bucket",
+      name: "planefs_delete_bucket",
       description: "Delete a bucket (empty by default, or set force=true to delete all objects first).",
       minTier: "workspace_admin",
       requiredPermissions: ["buckets:delete"],
@@ -974,7 +974,7 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
       },
     },
     {
-      name: "telefs_list_workspaces",
+      name: "planefs_list_workspaces",
       description: "List workspaces visible in the caller's scope (all workspaces for instance_admin, pinned workspace for workspace_admin).",
       minTier: "member",
       requiredPermissions: ["workspaces:read"],
@@ -983,7 +983,7 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
       execute: async (_args, { principal }) => ({ workspaces: await listWorkspaces(cpDeps, principal) }),
     },
     {
-      name: "telefs_get_workspace",
+      name: "planefs_get_workspace",
       description: "Inspect a workspace's buckets, member count, and storage quota utilization.",
       minTier: "member",
       requiredPermissions: ["workspaces:read"],
@@ -996,7 +996,7 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
         await getWorkspaceDetail(cpDeps, principal, resolveWorkspaceTargetId(principal, args.organizationId ? String(args.organizationId) : undefined)),
     },
     {
-      name: "telefs_list_workspace_members",
+      name: "planefs_list_workspace_members",
       description: "List members and pending invitations in a workspace.",
       minTier: "workspace_admin",
       requiredPermissions: ["workspaces:members"],
@@ -1009,7 +1009,7 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
         await listWorkspaceMembers(cpDeps, principal, resolveWorkspaceTargetId(principal, args.organizationId ? String(args.organizationId) : undefined)),
     },
     {
-      name: "telefs_manage_workspace_member",
+      name: "planefs_manage_workspace_member",
       description: "Add/invite a member, update a member's role (owner/admin/uploader/readonly), or remove a member within a workspace.",
       minTier: "workspace_admin",
       requiredPermissions: ["workspaces:members"],
@@ -1044,7 +1044,7 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
       },
     },
     {
-      name: "telefs_list_audit_logs",
+      name: "planefs_list_audit_logs",
       description: "Read ML-DSA-65 signed tamper-evident audit logs (scoped to workspace for workspace_admin, or global for instance_admin).",
       minTier: "workspace_admin",
       requiredPermissions: ["audit:read"],
@@ -1066,7 +1066,7 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
       },
     },
     {
-      name: "telefs_list_tokens",
+      name: "planefs_list_tokens",
       description: "List scoped MCP & Management API tokens visible to the caller (never returns secrets).",
       minTier: "workspace_admin",
       requiredPermissions: ["mcp:manage"],
@@ -1086,7 +1086,7 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
       }),
     },
     {
-      name: "telefs_create_token",
+      name: "planefs_create_token",
       description: "Mint a child scoped MCP or Management API token (strictly clamped at or below caller's tier, workspace, and permissions).",
       minTier: "workspace_admin",
       requiredPermissions: ["mcp:manage"],
@@ -1113,7 +1113,7 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
       },
     },
     {
-      name: "telefs_revoke_token",
+      name: "planefs_revoke_token",
       description: "Immediately revoke a scoped MCP or Management API token.",
       minTier: "workspace_admin",
       requiredPermissions: ["mcp:manage"],
@@ -1129,7 +1129,7 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
 
     // --- INSTANCE ADMIN TIER TOOLS (STRICTLY instance_admin ONLY!) ---
     {
-      name: "telefs_get_system_status",
+      name: "planefs_get_system_status",
       description: "Instance Admin: inspect deployment profile, capabilities, PQC ML-KEM-768/ML-DSA-65 security posture, settings, and global counts.",
       minTier: "instance_admin",
       requiredPermissions: ["system:read"],
@@ -1160,7 +1160,7 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
       },
     },
     {
-      name: "telefs_update_system_settings",
+      name: "planefs_update_system_settings",
       description: "Instance Admin: update global instance settings (registrationMode, R2 micro-cache cap, default encryption, etc.).",
       minTier: "instance_admin",
       requiredPermissions: ["system:write"],
@@ -1184,7 +1184,7 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
       },
     },
     {
-      name: "telefs_create_workspace",
+      name: "planefs_create_workspace",
       description: "Instance Admin: create a new organization workspace with isolated per-tenant TKEK and quota.",
       minTier: "instance_admin",
       requiredPermissions: ["workspaces:manage"],
@@ -1204,7 +1204,7 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
         }),
     },
     {
-      name: "telefs_list_users",
+      name: "planefs_list_users",
       description: "Instance Admin: list all registered users, roles, ban status, workspace counts, and Telegram storage usage.",
       minTier: "instance_admin",
       requiredPermissions: ["users:read"],
@@ -1218,7 +1218,7 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
       }),
     },
     {
-      name: "telefs_manage_user",
+      name: "planefs_manage_user",
       description:
         "Instance Admin: invite a new user email, promote/demote role (admin/user), ban user (instant session/S3/MCP key cascade), or unban user.",
       minTier: "instance_admin",
@@ -1268,7 +1268,7 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
       },
     },
     {
-      name: "telefs_manage_quotas",
+      name: "planefs_manage_quotas",
       description: "Instance Admin: list all tenant quotas or set storage/R2/bucket/egress limits for a user or workspace.",
       minTier: "instance_admin",
       requiredPermissions: ["system:write"],
@@ -1320,7 +1320,7 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
       },
     },
     {
-      name: "telefs_list_telegram_pools",
+      name: "planefs_list_telegram_pools",
       description: "Instance Admin: inspect Telegram storage pools, bots (hints/health/FloodWait, never raw tokens), channels, and DR manifest snapshots.",
       minTier: "instance_admin",
       requiredPermissions: ["telegram:read"],
@@ -1354,7 +1354,7 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
       },
     },
     {
-      name: "telefs_manage_telegram_pool",
+      name: "planefs_manage_telegram_pool",
       description: "Instance Admin: add/toggle/delete Telegram bots or channels, probe a channel, or pin a DR manifest snapshot.",
       minTier: "instance_admin",
       requiredPermissions: ["telegram:manage"],
@@ -1451,8 +1451,8 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
       },
     },
     {
-      name: "telefs_manage_processor_nodes",
-      description: "Instance Admin: list, add (with SSRF guard), probe, or delete Rust telefs-engine VPS/Container processor nodes.",
+      name: "planefs_manage_processor_nodes",
+      description: "Instance Admin: list, add (with SSRF guard), probe, or delete Rust planefs-engine VPS/Container processor nodes.",
       minTier: "instance_admin",
       requiredPermissions: ["infra:manage"],
       mutating: true,
@@ -1530,7 +1530,7 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
       },
     },
     {
-      name: "telefs_run_maintenance",
+      name: "planefs_run_maintenance",
       description:
         "Instance Admin: run garbage collection sweep (gc_sweep), purge R2 micro-cache (r2_purge), verify ML-DSA-65 signed audit chain (verify_audit_chain), or rotate PQC ML-KEM-768 KEK (rotate_kek).",
       minTier: "instance_admin",
@@ -1572,7 +1572,7 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
             rotated++;
           }
           await db.update(schema.systemSettings).set({ kekVersion: nextVer, updatedAt: Date.now() }).where(eq(schema.systemSettings.id, 1));
-          return { ok: true, kekVersion: nextVer, rotated, envelopeScheme: "tfk2:mlkem768-aes256gcm" };
+          return { ok: true, kekVersion: nextVer, rotated, envelopeScheme: "pfk2:mlkem768-aes256gcm" };
         }
         throw new ControlPlaneError(`Unknown maintenance action '${action}'`, 400);
       },
@@ -1611,11 +1611,11 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
             prompts: { listChanged: false },
           },
           serverInfo: {
-            name: "telefs-mcp",
+            name: "planefs-mcp",
             version: "0.1.0",
           },
           instructions:
-            `Authenticated to TeleFS as ${principal.email} with effective tier '${principal.effectiveTier}'` +
+            `Authenticated to PlaneFS as ${principal.email} with effective tier '${principal.effectiveTier}'` +
             (principal.activeOrganizationId ? ` (scoped to workspace ${principal.activeOrganizationId})` : "") +
             (principal.readOnly ? " [READ-ONLY]" : "") +
             `. Only tools permitted by your live role and token scope are exposed.`,
@@ -1709,7 +1709,7 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
     if (rpc.method === "resources/list") {
       const resources: Array<{ uri: string; name: string; description: string; mimeType: string }> = [
         {
-          uri: "telefs://whoami",
+          uri: "planefs://whoami",
           name: "Caller Identity & Scope",
           description: "Live identity, access tier, workspace memberships, and effective permissions",
           mimeType: "application/json",
@@ -1717,7 +1717,7 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
       ];
       if (hasPermission(principal, "buckets:read")) {
         resources.push({
-          uri: "telefs://buckets",
+          uri: "planefs://buckets",
           name: "Accessible Buckets",
           description: "Buckets authorized in the caller's active scope",
           mimeType: "application/json",
@@ -1725,7 +1725,7 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
       }
       if (hasPermission(principal, "workspaces:read")) {
         resources.push({
-          uri: "telefs://workspaces",
+          uri: "planefs://workspaces",
           name: "Accessible Workspaces",
           description: "Organizations/workspaces accessible to this principal",
           mimeType: "application/json",
@@ -1733,7 +1733,7 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
       }
       if (isInstanceAdmin(principal) && hasPermission(principal, "system:read")) {
         resources.push({
-          uri: "telefs://system/status",
+          uri: "planefs://system/status",
           name: "Instance System & PQC Status",
           description: "Global deployment capabilities, settings, and NIST PQC security posture",
           mimeType: "application/json",
@@ -1745,20 +1745,20 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
     if (rpc.method === "resources/read") {
       const uri = typeof rpc.params?.uri === "string" ? rpc.params.uri : "";
       let data: unknown;
-      if (uri === "telefs://whoami") {
+      if (uri === "planefs://whoami") {
         data = buildWhoAmIDto(principal);
-      } else if (uri === "telefs://buckets") {
+      } else if (uri === "planefs://buckets") {
         if (!hasPermission(principal, "buckets:read")) {
           return { jsonrpc: "2.0", id, error: { code: -32003, message: "Forbidden: missing buckets:read" } };
         }
         data = await listAuthorizedBuckets(db, principal);
-      } else if (uri === "telefs://workspaces") {
+      } else if (uri === "planefs://workspaces") {
         data = await listWorkspaces(cpDeps, principal);
-      } else if (uri === "telefs://system/status") {
+      } else if (uri === "planefs://system/status") {
         if (!isInstanceAdmin(principal) || !hasPermission(principal, "system:read")) {
           return { jsonrpc: "2.0", id, error: { code: -32003, message: "Forbidden: instance_admin required" } };
         }
-        data = await toolMap.get("telefs_get_system_status")!.execute({}, { principal, origin });
+        data = await toolMap.get("planefs_get_system_status")!.execute({}, { principal, origin });
       } else {
         return { jsonrpc: "2.0", id, error: { code: -32002, message: `Resource not found: ${uri}` } };
       }
@@ -1791,7 +1791,7 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
       if (isInstanceAdmin(principal)) {
         prompts.push({
           name: "instance_health_report",
-          description: "Inspect TeleFS instance posture, Telegram bot pool health, processor nodes, and verify the PQC audit chain",
+          description: "Inspect PlaneFS instance posture, Telegram bot pool health, processor nodes, and verify the PQC audit chain",
         });
       }
       return { jsonrpc: "2.0", id, result: { prompts } };
@@ -1811,7 +1811,7 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
                 role: "user",
                 content: {
                   type: "text",
-                  text: `Inspect '${pArgs.bucket || "<bucket>"}/${pArgs.key || "<key>"}' using telefs_get_object_info, then generate both a streaming URL (telefs_create_stream_url) and an S3 presigned download URL (telefs_create_presigned_url).`,
+                  text: `Inspect '${pArgs.bucket || "<bucket>"}/${pArgs.key || "<key>"}' using planefs_get_object_info, then generate both a streaming URL (planefs_create_stream_url) and an S3 presigned download URL (planefs_create_presigned_url).`,
                 },
               },
             ],
@@ -1829,7 +1829,7 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
                 role: "user",
                 content: {
                   type: "text",
-                  text: "Call telefs_get_workspace, telefs_list_workspace_members, telefs_list_buckets, and telefs_list_audit_logs to summarize workspace health, access roles, and recent activity.",
+                  text: "Call planefs_get_workspace, planefs_list_workspace_members, planefs_list_buckets, and planefs_list_audit_logs to summarize workspace health, access roles, and recent activity.",
                 },
               },
             ],
@@ -1847,7 +1847,7 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
                 role: "user",
                 content: {
                   type: "text",
-                  text: "Call telefs_get_system_status, telefs_list_telegram_pools, telefs_list_users, and telefs_run_maintenance(action='verify_audit_chain') to compile an executive health & security report.",
+                  text: "Call planefs_get_system_status, planefs_list_telegram_pools, planefs_list_users, and planefs_run_maintenance(action='verify_audit_chain') to compile an executive health & security report.",
                 },
               },
             ],
@@ -1868,15 +1868,15 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
     return new Response(null, { status: 204, headers: h });
   });
 
-  // Discovery / Health on GET /_telefs/mcp
+  // Discovery / Health on GET /_planefs/mcp
   router.get("/", async (c) => {
     const principal = await resolveRequestPrincipal({ req: c.req.raw, db, auth: deps.auth, disableCookieCache: true });
     const h = new Headers({ "content-type": "application/json", "cache-control": "no-store, private" });
     applyMcpCorsHeaders(h, c.req.raw);
     if (!principal) {
-      h.set("www-authenticate", 'Bearer realm="TeleFS MCP"');
+      h.set("www-authenticate", 'Bearer realm="PlaneFS MCP"');
       return new Response(
-        JSON.stringify({ error: "Authentication required. Send Authorization: Bearer tfs_mcp_<token> or x-api-key header." }),
+        JSON.stringify({ error: "Authentication required. Send Authorization: Bearer pfs_mcp_<token> or x-api-key header." }),
         { status: 401, headers: h },
       );
     }
@@ -1884,7 +1884,7 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
     return new Response(
       JSON.stringify({
         ok: true,
-        server: "telefs-mcp",
+        server: "planefs-mcp",
         version: "0.1.0",
         transport: "streamable-http",
         protocolVersions: SUPPORTED_MCP_VERSIONS,
@@ -1908,7 +1908,7 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
     return new Response(null, { status: 204, headers: h });
   });
 
-  // Main Streamable HTTP JSON-RPC 2.0 Handler (POST /_telefs/mcp)
+  // Main Streamable HTTP JSON-RPC 2.0 Handler (POST /_planefs/mcp)
   router.post("/", async (c) => {
     const req = c.req.raw;
     const h = new Headers({
@@ -1928,12 +1928,12 @@ export function createTelefsMcpRouter(deps: McpServerDeps) {
 
     const principal = await resolveRequestPrincipal({ req, db, auth: deps.auth, disableCookieCache: true });
     if (!principal) {
-      h.set("www-authenticate", 'Bearer realm="TeleFS MCP"');
+      h.set("www-authenticate", 'Bearer realm="PlaneFS MCP"');
       return new Response(
         JSON.stringify({
           jsonrpc: "2.0",
           id: null,
-          error: { code: -32001, message: "Unauthorized: valid TeleFS MCP token (Authorization: Bearer tfs_mcp_...) required" },
+          error: { code: -32001, message: "Unauthorized: valid PlaneFS MCP token (Authorization: Bearer pfs_mcp_...) required" },
         }),
         { status: 401, headers: h },
       );

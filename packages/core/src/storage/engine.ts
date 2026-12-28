@@ -1,5 +1,5 @@
 // 4-Tier Storage Orchestrator: L0 Inline DB -> L1 Edge Cache -> L2 Optional Bounded Micro-R2 -> L3 Authoritative Telegram Channels
-// Implements O(1) Zero-Copy CompleteMultipartUpload, CopyObject, UploadPartCopy, 3-tier TFENC1 seekable encryption,
+// Implements O(1) Zero-Copy CompleteMultipartUpload, CopyObject, UploadPartCopy, 3-tier PFENC1 seekable encryption,
 // multi-bot rotation, replica failover, ref-counted delayed GC, tenant quotas, and encrypted manifest DR snapshots.
 
 import { and, asc, desc, eq, inArray, isNull, lte, sql } from "drizzle-orm";
@@ -31,17 +31,17 @@ import {
 } from "../crypto/hash.js";
 import {
   computeTenantDedupHash,
-  decryptChunkRangeTfenc1,
+  decryptChunkRangePfenc1,
   decryptSecretString,
-  decryptTfenc1PartialFrames,
-  encryptChunkTfenc1,
+  decryptPfenc1PartialFrames,
+  encryptChunkPfenc1,
   generateRandomKeyBytes,
   normalizeMasterKey,
-  planTfenc1CipherRange,
-  TFENC1_FRAME_SIZE,
+  planPfenc1CipherRange,
+  PFENC1_FRAME_SIZE,
   unwrapKeyBytes,
   wrapKeyBytes,
-} from "../crypto/tfenc.js";
+} from "../crypto/pfenc.js";
 import { signPqcMlDsa65, verifyPqcMlDsa65 } from "../crypto/pqc.js";
 import { isStreamableMediaKey } from "../media/mime.js";
 import * as schema from "../db/schema.sqlite.js";
@@ -130,7 +130,7 @@ export interface ChunkReadRange {
   endInclusive: number;
 }
 
-export class TelefsStorageEngine {
+export class PlanefsStorageEngine {
   readonly db: any;
   readonly coordinator: BotPoolCoordinator;
   readonly defaultTransport: TelegramTransport;
@@ -290,9 +290,9 @@ export class TelefsStorageEngine {
           id: "bot_demo_primary",
           poolId,
           label: "Demo Bot #1",
-          username: "telefs_demo_bot",
+          username: "planefs_demo_bot",
           telegramBotId: "100001",
-          encToken: await wrapKeyBytes(masterKey, new TextEncoder().encode("100001:DEMO_BOT_TOKEN_TELEFS"), 1),
+          encToken: await wrapKeyBytes(masterKey, new TextEncoder().encode("100001:DEMO_BOT_TOKEN_PLANEFS"), 1),
           tokenHint: "100001:...LEFS",
           enabled: true,
           weight: 10,
@@ -306,7 +306,7 @@ export class TelefsStorageEngine {
           id: "ch_demo_primary",
           poolId,
           chatId: "-1001000000001",
-          title: "TeleFS Primary Storage Channel",
+          title: "PlaneFS Primary Storage Channel",
           role: "primary",
           createdAt: now,
         })
@@ -322,7 +322,7 @@ export class TelefsStorageEngine {
     if (!pool) {
       throw new S3DomainError(
         "ServiceUnavailable",
-        "No Telegram storage pool configured. Complete TeleFS Setup Wizard first.",
+        "No Telegram storage pool configured. Complete PlaneFS Setup Wizard first.",
         503,
       );
     }
@@ -488,7 +488,7 @@ export class TelefsStorageEngine {
     let payloadToStore: Uint8Array;
     let cipherSpec = "PLAINTEXT";
     if (encrypt) {
-      const enc = await encryptChunkTfenc1(
+      const enc = await encryptChunkPfenc1(
         params.dekBytes,
         params.plaintext,
         {
@@ -497,10 +497,10 @@ export class TelefsStorageEngine {
           objectId: params.objectId,
           chunkIndex: params.chunkIndex,
         },
-        TFENC1_FRAME_SIZE,
+        PFENC1_FRAME_SIZE,
       );
       payloadToStore = enc.ciphertext;
-      cipherSpec = "TFENC1-AES256GCM";
+      cipherSpec = "PFENC1-AES256GCM";
     } else {
       payloadToStore = params.plaintext;
     }
@@ -528,7 +528,7 @@ export class TelefsStorageEngine {
       plaintextSize: params.plaintext.length,
       storedSize: payloadToStore.length,
       cipherSpec,
-      frameSize: TFENC1_FRAME_SIZE,
+      frameSize: PFENC1_FRAME_SIZE,
       refCount: 1,
       status: "active",
       createdAt: now,
@@ -658,18 +658,18 @@ export class TelefsStorageEngine {
       const chanMap = new Map(channels.map((c) => [c.id, c]));
       let lastErr: unknown;
 
-      // Partial-frame seek fast path for range-capable transports (Rust telefs-engine / MTProto):
-      // downloads ONLY the 32-byte TFENC1 header + exact encrypted 64 KiB frames instead of the whole chunk!
+      // Partial-frame seek fast path for range-capable transports (Rust planefs-engine / MTProto):
+      // downloads ONLY the 32-byte PFENC1 header + exact encrypted 64 KiB frames instead of the whole chunk!
       const sliceLen = params.sliceEndInclusive - params.sliceStart + 1;
       const canPartialSeek =
         transport.supportsRangeSeek &&
-        params.chunk.cipherSpec === "TFENC1-AES256GCM" &&
+        params.chunk.cipherSpec === "PFENC1-AES256GCM" &&
         params.chunk.plaintextSize > 256 * 1024 &&
         sliceLen * 2 <= params.chunk.plaintextSize;
 
       if (canPartialSeek) {
-        const frameSize = params.chunk.frameSize || TFENC1_FRAME_SIZE;
-        const seekPlan = planTfenc1CipherRange(
+        const frameSize = params.chunk.frameSize || PFENC1_FRAME_SIZE;
+        const seekPlan = planPfenc1CipherRange(
           params.sliceStart,
           params.sliceEndInclusive,
           params.chunk.plaintextSize,
@@ -697,7 +697,7 @@ export class TelefsStorageEngine {
                 byteRange: { start: seekPlan.cipherStart, endInclusive: seekPlan.cipherEnd },
               }),
             ]);
-            const plain = await decryptTfenc1PartialFrames({
+            const plain = await decryptPfenc1PartialFrames({
               dekBytes: params.dekBytes,
               header32,
               partialCipherFrames: partialFrames,
@@ -792,10 +792,10 @@ export class TelefsStorageEngine {
       );
     }
 
-    // Decrypt exact requested byte slice using TFENC1 (or slice plaintext directly)
+    // Decrypt exact requested byte slice using PFENC1 (or slice plaintext directly)
     let plaintext: Uint8Array;
-    if (params.chunk.cipherSpec === "TFENC1-AES256GCM") {
-      plaintext = await decryptChunkRangeTfenc1(
+    if (params.chunk.cipherSpec === "PFENC1-AES256GCM") {
+      plaintext = await decryptChunkRangePfenc1(
         params.dekBytes,
         ciphertext,
         {
@@ -991,7 +991,7 @@ export class TelefsStorageEngine {
 
     if (isInline) {
       if (input.bucket.encryptionEnabled && input.body.length > 0) {
-        const enc = await encryptChunkTfenc1(dekBytes, input.body, {
+        const enc = await encryptChunkPfenc1(dekBytes, input.body, {
           tenantId,
           bucketId: input.bucket.id,
           objectId: versionId,
@@ -1158,7 +1158,7 @@ export class TelefsStorageEngine {
    * Constant-memory O(1) streaming object reader for arbitrarily large multi-chunk objects (10 GB+).
    * - Filters strictly to overlapping chunks for HTTP Range / ?partNumber reads.
    * - Uses a single-subrequest Rust `POST /v1/stream-object` stream when an external VPS / Container
-   *   `telefs-engine` is active (bypasses Cloudflare Free's 50-subrequest cap for multi-GB downloads!).
+   *   `planefs-engine` is active (bypasses Cloudflare Free's 50-subrequest cap for multi-GB downloads!).
    * - Otherwise pulls & decrypts one Telegram chunk at a time via Web Streams backpressure (~16 MiB peak RAM).
    */
   async readObjectStream(params: {
@@ -1249,7 +1249,7 @@ export class TelefsStorageEngine {
         : new Uint8Array(0);
       let plain: Uint8Array;
       if (params.bucket.encryptionEnabled && rawBuf.length > 0) {
-        plain = await decryptChunkRangeTfenc1(
+        plain = await decryptChunkRangePfenc1(
           defaultDek,
           rawBuf,
           { tenantId, bucketId: params.bucket.id, objectId: v.versionId, chunkIndex: 0 },
@@ -1377,7 +1377,7 @@ export class TelefsStorageEngine {
           engineChunks.push({
             replicas: mappedReps,
             cipher_spec: item.row.chunk.cipherSpec,
-            dek_b64: item.row.chunk.cipherSpec === "TFENC1-AES256GCM" ? dekB64 : undefined,
+            dek_b64: item.row.chunk.cipherSpec === "PFENC1-AES256GCM" ? dekB64 : undefined,
             tenant_id: tenantId,
             bucket_id: params.bucket.id,
             object_id: item.row.link.chunkSalt ?? v.versionId,
@@ -2417,7 +2417,7 @@ export class TelefsStorageEngine {
   async exportPortableMetadata() {
     const masterKey = await this.getMasterKey();
     const core = {
-      format: "telefs-metadata-v1",
+      format: "planefs-metadata-v1",
       exportedAt: new Date().toISOString(),
       buckets: await this.db.select().from(schema.buckets),
       chunks: await this.db.select().from(schema.chunks),
@@ -2431,7 +2431,7 @@ export class TelefsStorageEngine {
       telegramChannels: await this.db.select().from(schema.telegramChannels),
     };
     const payloadDigest = await sha256Hex(JSON.stringify(core));
-    const pqcSignature = await signPqcMlDsa65(masterKey, `TELEFS-MANIFEST-V1|${payloadDigest}`);
+    const pqcSignature = await signPqcMlDsa65(masterKey, `PLANEFS-MANIFEST-V1|${payloadDigest}`);
     return {
       ...core,
       pqcIntegrity: {
@@ -2443,7 +2443,7 @@ export class TelefsStorageEngine {
   }
 
   async importPortableMetadata(snapshot: any): Promise<{ importedBuckets: number; importedObjects: number; importedChunks: number; pqcVerified: boolean }> {
-    if (snapshot?.format !== "telefs-metadata-v1") {
+    if (snapshot?.format !== "planefs-metadata-v1") {
       throw new Error("Unsupported metadata snapshot format");
     }
     let pqcVerified = false;
@@ -2454,7 +2454,7 @@ export class TelefsStorageEngine {
         throw new S3DomainError("BadDigest", "Metadata snapshot SHA-256 digest mismatch — refusing tampered import", 400);
       }
       const masterKey = await this.getMasterKey();
-      const ok = await verifyPqcMlDsa65(masterKey, `TELEFS-MANIFEST-V1|${computedDigest}`, pqcIntegrity.signature);
+      const ok = await verifyPqcMlDsa65(masterKey, `PLANEFS-MANIFEST-V1|${computedDigest}`, pqcIntegrity.signature);
       if (!ok) {
         throw new S3DomainError("SignatureDoesNotMatch", "Metadata snapshot ML-DSA-65 post-quantum signature verification failed", 403);
       }
@@ -2534,7 +2534,7 @@ export class TelefsStorageEngine {
 
     const exported = await this.exportPortableMetadata();
     const plainBytes = new TextEncoder().encode(JSON.stringify(exported));
-    const enc = await encryptChunkTfenc1(masterKey, plainBytes, {
+    const enc = await encryptChunkPfenc1(masterKey, plainBytes, {
       tenantId: "system",
       bucketId: "manifest",
       objectId: `snap_${Date.now()}`,
@@ -2555,7 +2555,7 @@ export class TelefsStorageEngine {
         bot: lease.bot,
         channel: channelInfo,
         data: enc.ciphertext,
-        obfuscatedFilename: `telefs_manifest_${Date.now()}.tfe1`,
+        obfuscatedFilename: `planefs_manifest_${Date.now()}.pfe1`,
       });
       let pinned = false;
       if (this.defaultTransport.pinMessage) {

@@ -1,4 +1,4 @@
-// Transport client for the Rust `telefs-engine` sidecar / Cloudflare Paid Container / External VPS Processor (via cloudflared Tunnel)
+// Transport client for the Rust `planefs-engine` sidecar / Cloudflare Paid Container / External VPS Processor (via cloudflared Tunnel)
 // Authenticates automatically with Better Auth short-lived JWKS JWTs + optional Cloudflare Access Service Tokens.
 import {
   type BotProbeResult,
@@ -75,10 +75,10 @@ export class RustEngineTransport implements TelegramTransport {
   }): Promise<UploadedChunkReceipt> {
     const headers = await this.buildHeaders({
       "content-type": "application/octet-stream",
-      "x-telefs-bot-token": params.bot.token,
-      "x-telefs-bot-id": params.bot.id,
-      "x-telefs-chat-id": params.channel.chatId,
-      "x-telefs-filename": params.obfuscatedFilename,
+      "x-planefs-bot-token": params.bot.token,
+      "x-planefs-bot-id": params.bot.id,
+      "x-planefs-chat-id": params.channel.chatId,
+      "x-planefs-filename": params.obfuscatedFilename,
     });
     const resp = await this.fetcher(`${this.baseUrl}/v1/chunks`, {
       method: "PUT",
@@ -91,7 +91,7 @@ export class RustEngineTransport implements TelegramTransport {
       throw new TelegramFloodWaitError(retryAfter, params.bot.id);
     }
     if (!resp.ok) {
-      throw new Error(`telefs-engine upload failed (${resp.status}): ${await resp.text()}`);
+      throw new Error(`planefs-engine upload failed (${resp.status}): ${await resp.text()}`);
     }
 
     const receipt = (await resp.json()) as {
@@ -112,9 +112,9 @@ export class RustEngineTransport implements TelegramTransport {
 
   async downloadChunk(params: DownloadChunkParams): Promise<Uint8Array> {
     const extra: Record<string, string> = {
-      "x-telefs-bot-token": params.bot.token,
-      "x-telefs-chat-id": params.channel.chatId,
-      "x-telefs-file-id": params.botFileId,
+      "x-planefs-bot-token": params.bot.token,
+      "x-planefs-chat-id": params.channel.chatId,
+      "x-planefs-file-id": params.botFileId,
     };
     if (params.byteRange) {
       extra["range"] = `bytes=${params.byteRange.start}-${params.byteRange.endInclusive}`;
@@ -130,14 +130,14 @@ export class RustEngineTransport implements TelegramTransport {
       throw new TelegramFloodWaitError(retryAfter, params.bot.id);
     }
     if (!resp.ok && resp.status !== 206) {
-      throw new Error(`telefs-engine download failed (${resp.status}): ${await resp.text()}`);
+      throw new Error(`planefs-engine download failed (${resp.status}): ${await resp.text()}`);
     }
     return new Uint8Array(await resp.arrayBuffer());
   }
 
   /**
    * Streams an arbitrary number of Telegram chunks (e.g., 10 GB+ objects) in ONE single HTTP
-   * subrequest to `telefs-engine` with bounded O(1) memory and on-the-fly TFENC1 decryption.
+   * subrequest to `planefs-engine` with bounded O(1) memory and on-the-fly PFENC1 decryption.
    * Critical for Cloudflare Free + External VPS Processor deployments (1 Worker subrequest!).
    */
   async streamObject(chunks: Array<{
@@ -165,7 +165,7 @@ export class RustEngineTransport implements TelegramTransport {
       throw new TelegramFloodWaitError(retryAfter);
     }
     if (!resp.ok || !resp.body) {
-      throw new Error(`telefs-engine stream-object failed (${resp.status}): ${await resp.text()}`);
+      throw new Error(`planefs-engine stream-object failed (${resp.status}): ${await resp.text()}`);
     }
     return resp.body as ReadableStream<Uint8Array>;
   }
@@ -193,7 +193,7 @@ export class RustEngineTransport implements TelegramTransport {
       });
       const headers = await this.buildHeaders({
         "content-type": "application/octet-stream",
-        "x-telefs-content-type": params.contentType,
+        "x-planefs-content-type": params.contentType,
       });
       resp = await this.fetcher(`${this.baseUrl}/v1/thumbnails?${qs.toString()}`, {
         method: "POST",
@@ -215,7 +215,7 @@ export class RustEngineTransport implements TelegramTransport {
       });
     }
     if (!resp.ok) {
-      throw new Error(`telefs-engine thumbnail failed (${resp.status}): ${await resp.text()}`);
+      throw new Error(`planefs-engine thumbnail failed (${resp.status}): ${await resp.text()}`);
     }
     return {
       bytes: new Uint8Array(await resp.arrayBuffer()),
@@ -229,7 +229,7 @@ export class RustEngineTransport implements TelegramTransport {
     messageId: number;
   }): Promise<boolean> {
     const headers = await this.buildHeaders({
-      "x-telefs-bot-token": params.bot.token,
+      "x-planefs-bot-token": params.bot.token,
     });
     const resp = await this.fetcher(
       `${this.baseUrl}/v1/chunks/${encodeURIComponent(params.channel.chatId)}/${params.messageId}`,
@@ -240,7 +240,7 @@ export class RustEngineTransport implements TelegramTransport {
 
   async testBot(token: string): Promise<BotProbeResult> {
     const start = Date.now();
-    const headers = await this.buildHeaders({ "x-telefs-bot-token": token });
+    const headers = await this.buildHeaders({ "x-planefs-bot-token": token });
     try {
       const resp = await this.fetcher(`${this.baseUrl}/v1/bots/test`, { method: "POST", headers });
       const latencyMs = Date.now() - start;
@@ -258,10 +258,10 @@ export class RustEngineTransport implements TelegramTransport {
       ok: h.ok,
       steps: [
         {
-          name: "Check Rust telefs-engine Connectivity",
+          name: "Check Rust planefs-engine Connectivity",
           ok: h.ok,
           latencyMs: h.latencyMs,
-          detail: h.ok ? `Connected to telefs-engine v${h.version ?? "0.1"} at ${this.baseUrl}` : (h.error ?? "Unreachable"),
+          detail: h.ok ? `Connected to planefs-engine v${h.version ?? "0.1"} at ${this.baseUrl}` : (h.error ?? "Unreachable"),
         },
         {
           name: "Verify Channel Binding",

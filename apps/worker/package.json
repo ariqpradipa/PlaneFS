@@ -1,5 +1,5 @@
 {
-  "name": "@telefs/worker",
+  "name": "@planefs/worker",
   "version": "0.1.0",
   "license": "GPL-3.0-only",
   "private": true,
@@ -11,8 +11,8 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@telefs/contracts": "workspace:*",
-    "@telefs/core": "workspace:*",
+    "@planefs/contracts": "workspace:*",
+    "@planefs/core": "workspace:*",
     "drizzle-orm": "^0.45.4",
     "hono": "^5.0.6"
   },

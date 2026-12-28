@@ -1,6 +1,6 @@
 import * as React from "react";
 
-export const BASE_PREFIX = "/_telefs";
+export const BASE_PREFIX = "/_planefs";
 
 export interface RouteLocation {
   path: string;

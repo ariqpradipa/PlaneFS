@@ -1,11 +1,11 @@
-//! TFENC1: 3-Tier Seekable AEAD Streaming Envelope Encryption
-//! Byte-for-byte compatible with `@telefs/core` (`packages/core/src/crypto/tfenc.ts`).
+//! PFENC1: 3-Tier Seekable AEAD Streaming Envelope Encryption
+//! Byte-for-byte compatible with `@planefs/core` (`packages/core/src/crypto/pfenc.ts`).
 //!
 //! Format:
-//! - 32-byte header: `[magic("TFE1", 4) | version(1) | flags(1) | frameSize(u32 BE, 4) | reserved(6) | noncePrefix(12) | reserved2(4)]`
+//! - 32-byte header: `[magic("PFE1", 4) | version(1) | flags(1) | frameSize(u32 BE, 4) | reserved(6) | noncePrefix(12) | reserved2(4)]`
 //! - Repeated frames of up to `frameSize` (default 65,536 B) plaintext + 16-byte AES-256-GCM tag.
 //! - Frame nonce: `noncePrefix` with bytes `[4..8]` XORed with `chunk_index` (BE u32) and `[8..12]` XORed with `frame_index` (BE u32).
-//! - Frame AAD: `"TFENC1|{tenant_id}|{bucket_id}|{object_id}|{chunk_index}|{frame_index}|{is_final ? 1 : 0}"`.
+//! - Frame AAD: `"PFENC1|{tenant_id}|{bucket_id}|{object_id}|{chunk_index}|{frame_index}|{is_final ? 1 : 0}"`.
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -13,14 +13,14 @@ use rand::RngCore;
 use sha2::{Digest, Sha256};
 use std::fmt;
 
-pub const TFENC1_FRAME_SIZE: usize = 65_536;
-pub const TFENC1_GCM_TAG_BYTES: usize = 16;
-pub const TFENC1_CIPHER_FRAME_SIZE: usize = TFENC1_FRAME_SIZE + TFENC1_GCM_TAG_BYTES;
-pub const TFENC1_HEADER_MAGIC: [u8; 4] = *b"TFE1";
-pub const TFENC1_HEADER_SIZE: usize = 32;
+pub const PFENC1_FRAME_SIZE: usize = 65_536;
+pub const PFENC1_GCM_TAG_BYTES: usize = 16;
+pub const PFENC1_CIPHER_FRAME_SIZE: usize = PFENC1_FRAME_SIZE + PFENC1_GCM_TAG_BYTES;
+pub const PFENC1_HEADER_MAGIC: [u8; 4] = *b"PFE1";
+pub const PFENC1_HEADER_SIZE: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TfencContext {
+pub struct PfencContext {
     pub tenant_id: String,
     pub bucket_id: String,
     pub object_id: String,
@@ -58,11 +58,11 @@ pub enum CryptoError {
 impl fmt::Display for CryptoError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidFrameSize => write!(f, "TFENC1 frame size must be greater than zero"),
-            Self::CiphertextTooShort => write!(f, "TFENC1 ciphertext shorter than 32-byte header"),
-            Self::InvalidMagic => write!(f, "Invalid TFENC1 header magic"),
-            Self::UnsupportedVersion(v) => write!(f, "Unsupported TFENC1 version: {v}"),
-            Self::CorruptedLength => write!(f, "Corrupted TFENC1 ciphertext length"),
+            Self::InvalidFrameSize => write!(f, "PFENC1 frame size must be greater than zero"),
+            Self::CiphertextTooShort => write!(f, "PFENC1 ciphertext shorter than 32-byte header"),
+            Self::InvalidMagic => write!(f, "Invalid PFENC1 header magic"),
+            Self::UnsupportedVersion(v) => write!(f, "Unsupported PFENC1 version: {v}"),
+            Self::CorruptedLength => write!(f, "Corrupted PFENC1 ciphertext length"),
             Self::EncryptionFailed => write!(f, "AES-256-GCM encryption failed"),
             Self::DecryptionFailed => write!(f, "AES-256-GCM authentication or decryption failed"),
         }
@@ -84,7 +84,7 @@ pub fn normalize_master_key(secret: &str) -> [u8; 32] {
         }
     }
     let mut hasher = Sha256::new();
-    hasher.update(format!("telefs-master-kek-v1:{trimmed}").as_bytes());
+    hasher.update(format!("planefs-master-kek-v1:{trimmed}").as_bytes());
     let digest = hasher.finalize();
     let mut key = [0u8; 32];
     key.copy_from_slice(&digest);
@@ -100,9 +100,9 @@ pub fn build_frame_nonce(nonce_prefix: &[u8; 12], chunk_index: u32, frame_index:
     nonce
 }
 
-pub fn build_frame_aad(ctx: &TfencContext, frame_index: u32, is_final: bool) -> Vec<u8> {
+pub fn build_frame_aad(ctx: &PfencContext, frame_index: u32, is_final: bool) -> Vec<u8> {
     format!(
-        "TFENC1|{}|{}|{}|{}|{}|{}",
+        "PFENC1|{}|{}|{}|{}|{}|{}",
         ctx.tenant_id,
         ctx.bucket_id,
         ctx.object_id,
@@ -113,21 +113,21 @@ pub fn build_frame_aad(ctx: &TfencContext, frame_index: u32, is_final: bool) -> 
     .into_bytes()
 }
 
-pub fn encrypt_chunk_tfenc1(
+pub fn encrypt_chunk_pfenc1(
     dek: &[u8; 32],
     plaintext: &[u8],
-    ctx: &TfencContext,
+    ctx: &PfencContext,
     frame_size: usize,
 ) -> Result<EncryptedChunk, CryptoError> {
     let mut nonce_prefix = [0u8; 12];
     rand::rngs::OsRng.fill_bytes(&mut nonce_prefix);
-    encrypt_chunk_tfenc1_with_nonce_prefix(dek, plaintext, ctx, frame_size, nonce_prefix)
+    encrypt_chunk_pfenc1_with_nonce_prefix(dek, plaintext, ctx, frame_size, nonce_prefix)
 }
 
-pub fn encrypt_chunk_tfenc1_with_nonce_prefix(
+pub fn encrypt_chunk_pfenc1_with_nonce_prefix(
     dek: &[u8; 32],
     plaintext: &[u8],
-    ctx: &TfencContext,
+    ctx: &PfencContext,
     frame_size: usize,
     nonce_prefix: [u8; 12],
 ) -> Result<EncryptedChunk, CryptoError> {
@@ -142,18 +142,18 @@ pub fn encrypt_chunk_tfenc1_with_nonce_prefix(
     };
 
     let total_out_size =
-        TFENC1_HEADER_SIZE + plaintext.len() + frame_count * TFENC1_GCM_TAG_BYTES;
+        PFENC1_HEADER_SIZE + plaintext.len() + frame_count * PFENC1_GCM_TAG_BYTES;
     let mut out = vec![0u8; total_out_size];
 
-    // Write 32-byte TFENC1 header
-    out[0..4].copy_from_slice(&TFENC1_HEADER_MAGIC);
+    // Write 32-byte PFENC1 header
+    out[0..4].copy_from_slice(&PFENC1_HEADER_MAGIC);
     out[4] = 1; // version 1
     out[5] = 0; // flags (0 = AES-256-GCM)
     out[6..10].copy_from_slice(&(frame_size as u32).to_be_bytes());
     out[16..28].copy_from_slice(&nonce_prefix);
 
     let cipher = Aes256Gcm::new_from_slice(dek).map_err(|_| CryptoError::EncryptionFailed)?;
-    let mut out_offset = TFENC1_HEADER_SIZE;
+    let mut out_offset = PFENC1_HEADER_SIZE;
 
     for frame_idx in 0..frame_count {
         let start = frame_idx * frame_size;
@@ -185,7 +185,7 @@ pub fn encrypt_chunk_tfenc1_with_nonce_prefix(
     })
 }
 
-pub fn plan_tfenc1_cipher_range(
+pub fn plan_pfenc1_cipher_range(
     plaintext_start: usize,
     plaintext_end_inclusive: usize,
     plaintext_total_size: usize,
@@ -198,17 +198,17 @@ pub fn plan_tfenc1_cipher_range(
     };
     let first_frame_idx = plaintext_start / frame_size;
     let last_frame_idx = (plaintext_end_inclusive / frame_size).min(total_frames - 1);
-    let cipher_frame_size = frame_size + TFENC1_GCM_TAG_BYTES;
-    let cipher_start = TFENC1_HEADER_SIZE + first_frame_idx * cipher_frame_size;
+    let cipher_frame_size = frame_size + PFENC1_GCM_TAG_BYTES;
+    let cipher_start = PFENC1_HEADER_SIZE + first_frame_idx * cipher_frame_size;
     let last_frame_plain_bytes = if last_frame_idx == total_frames - 1 {
         plaintext_total_size.saturating_sub(last_frame_idx * frame_size)
     } else {
         frame_size
     };
-    let cipher_end = TFENC1_HEADER_SIZE
+    let cipher_end = PFENC1_HEADER_SIZE
         + last_frame_idx * cipher_frame_size
         + last_frame_plain_bytes
-        + TFENC1_GCM_TAG_BYTES
+        + PFENC1_GCM_TAG_BYTES
         - 1;
 
     CipherRangePlan {
@@ -220,17 +220,17 @@ pub fn plan_tfenc1_cipher_range(
     }
 }
 
-pub fn decrypt_chunk_range_tfenc1(
+pub fn decrypt_chunk_range_pfenc1(
     dek: &[u8; 32],
     full_ciphertext: &[u8],
-    ctx: &TfencContext,
+    ctx: &PfencContext,
     range_start: usize,
     range_end_inclusive: Option<usize>,
 ) -> Result<Vec<u8>, CryptoError> {
-    if full_ciphertext.len() < TFENC1_HEADER_SIZE {
+    if full_ciphertext.len() < PFENC1_HEADER_SIZE {
         return Err(CryptoError::CiphertextTooShort);
     }
-    if full_ciphertext[0..4] != TFENC1_HEADER_MAGIC {
+    if full_ciphertext[0..4] != PFENC1_HEADER_MAGIC {
         return Err(CryptoError::InvalidMagic);
     }
     let version = full_ciphertext[4];
@@ -252,16 +252,16 @@ pub fn decrypt_chunk_range_tfenc1(
     nonce_prefix.copy_from_slice(&full_ciphertext[16..28]);
 
     let cipher_frame_size = frame_size
-        .checked_add(TFENC1_GCM_TAG_BYTES)
+        .checked_add(PFENC1_GCM_TAG_BYTES)
         .ok_or(CryptoError::CorruptedLength)?;
-    let body_len = full_ciphertext.len() - TFENC1_HEADER_SIZE;
-    if body_len < TFENC1_GCM_TAG_BYTES {
+    let body_len = full_ciphertext.len() - PFENC1_HEADER_SIZE;
+    if body_len < PFENC1_GCM_TAG_BYTES {
         return Err(CryptoError::CorruptedLength);
     }
 
     let total_frames = body_len.div_ceil(cipher_frame_size).max(1);
     let total_tag_bytes = total_frames
-        .checked_mul(TFENC1_GCM_TAG_BYTES)
+        .checked_mul(PFENC1_GCM_TAG_BYTES)
         .ok_or(CryptoError::CorruptedLength)?;
     let total_plaintext_size = body_len
         .checked_sub(total_tag_bytes)
@@ -277,7 +277,7 @@ pub fn decrypt_chunk_range_tfenc1(
             .decrypt(
                 Nonce::from_slice(&nonce_bytes),
                 Payload {
-                    msg: &full_ciphertext[TFENC1_HEADER_SIZE..],
+                    msg: &full_ciphertext[PFENC1_HEADER_SIZE..],
                     aad: &aad,
                 },
             )
@@ -298,7 +298,7 @@ pub fn decrypt_chunk_range_tfenc1(
     let mut out = Vec::with_capacity(end - start + 1);
 
     for frame_idx in first_frame_idx..=last_frame_idx {
-        let c_start = TFENC1_HEADER_SIZE + frame_idx * cipher_frame_size;
+        let c_start = PFENC1_HEADER_SIZE + frame_idx * cipher_frame_size;
         let is_final = frame_idx == total_frames - 1;
         let c_end = if is_final {
             full_ciphertext.len()
@@ -332,21 +332,21 @@ pub fn decrypt_chunk_range_tfenc1(
     Ok(out)
 }
 
-/// Partial-frame TFENC1 seek decryption: decrypts ONLY the exact ciphertext frames returned by
-/// `plan_tfenc1_cipher_range` alongside the 32-byte header without downloading the full chunk.
-pub fn decrypt_tfenc1_partial_frames(
+/// Partial-frame PFENC1 seek decryption: decrypts ONLY the exact ciphertext frames returned by
+/// `plan_pfenc1_cipher_range` alongside the 32-byte header without downloading the full chunk.
+pub fn decrypt_pfenc1_partial_frames(
     dek: &[u8; 32],
     header32: &[u8],
     partial_cipher_frames: &[u8],
     plaintext_total_size: usize,
-    ctx: &TfencContext,
+    ctx: &PfencContext,
     range_start: usize,
     range_end_inclusive: usize,
 ) -> Result<Vec<u8>, CryptoError> {
-    if header32.len() < TFENC1_HEADER_SIZE {
+    if header32.len() < PFENC1_HEADER_SIZE {
         return Err(CryptoError::CiphertextTooShort);
     }
-    if header32[0..4] != TFENC1_HEADER_MAGIC {
+    if header32[0..4] != PFENC1_HEADER_MAGIC {
         return Err(CryptoError::InvalidMagic);
     }
     let version = header32[4];
@@ -369,10 +369,10 @@ pub fn decrypt_tfenc1_partial_frames(
         return Ok(Vec::new());
     }
 
-    let plan = plan_tfenc1_cipher_range(start, end, plaintext_total_size, frame_size);
+    let plan = plan_pfenc1_cipher_range(start, end, plaintext_total_size, frame_size);
     let total_frames = plaintext_total_size.div_ceil(frame_size).max(1);
     let cipher_frame_size = frame_size
-        .checked_add(TFENC1_GCM_TAG_BYTES)
+        .checked_add(PFENC1_GCM_TAG_BYTES)
         .ok_or(CryptoError::CorruptedLength)?;
     let expected_len = plan.cipher_end - plan.cipher_start + 1;
     if partial_cipher_frames.len() < expected_len {
@@ -421,8 +421,8 @@ pub fn decrypt_tfenc1_partial_frames(
 mod tests {
     use super::*;
 
-    fn sample_ctx() -> TfencContext {
-        TfencContext {
+    fn sample_ctx() -> PfencContext {
+        PfencContext {
             tenant_id: "org_acme".to_string(),
             bucket_id: "bkt_media".to_string(),
             object_id: "obj_video_01".to_string(),
@@ -436,16 +436,16 @@ mod tests {
         let ctx = sample_ctx();
 
         // Empty payload
-        let enc_empty = encrypt_chunk_tfenc1(&dek, b"", &ctx, TFENC1_FRAME_SIZE).unwrap();
-        assert_eq!(enc_empty.stored_size, TFENC1_HEADER_SIZE + TFENC1_GCM_TAG_BYTES);
-        let dec_empty = decrypt_chunk_range_tfenc1(&dek, &enc_empty.ciphertext, &ctx, 0, None).unwrap();
+        let enc_empty = encrypt_chunk_pfenc1(&dek, b"", &ctx, PFENC1_FRAME_SIZE).unwrap();
+        assert_eq!(enc_empty.stored_size, PFENC1_HEADER_SIZE + PFENC1_GCM_TAG_BYTES);
+        let dec_empty = decrypt_chunk_range_pfenc1(&dek, &enc_empty.ciphertext, &ctx, 0, None).unwrap();
         assert!(dec_empty.is_empty());
 
         // Small payload
-        let msg = b"TeleFS seekable AES-256-GCM frame encryption!";
-        let enc = encrypt_chunk_tfenc1(&dek, msg, &ctx, TFENC1_FRAME_SIZE).unwrap();
-        assert_eq!(&enc.ciphertext[0..4], b"TFE1");
-        let dec = decrypt_chunk_range_tfenc1(&dek, &enc.ciphertext, &ctx, 0, None).unwrap();
+        let msg = b"PlaneFS seekable AES-256-GCM frame encryption!";
+        let enc = encrypt_chunk_pfenc1(&dek, msg, &ctx, PFENC1_FRAME_SIZE).unwrap();
+        assert_eq!(&enc.ciphertext[0..4], b"PFE1");
+        let dec = decrypt_chunk_range_pfenc1(&dek, &enc.ciphertext, &ctx, 0, None).unwrap();
         assert_eq!(dec, msg);
     }
 
@@ -455,15 +455,15 @@ mod tests {
         let ctx = sample_ctx();
         // 300 KiB (~5 frames of 64 KiB)
         let plain: Vec<u8> = (0..300_000usize).map(|i| ((i * 17 + 3) % 251) as u8).collect();
-        let enc = encrypt_chunk_tfenc1(&dek, &plain, &ctx, TFENC1_FRAME_SIZE).unwrap();
+        let enc = encrypt_chunk_pfenc1(&dek, &plain, &ctx, PFENC1_FRAME_SIZE).unwrap();
 
         let range_start = 130_000;
         let range_end = 210_000;
-        let plan = plan_tfenc1_cipher_range(range_start, range_end, plain.len(), TFENC1_FRAME_SIZE);
-        let header32 = &enc.ciphertext[0..TFENC1_HEADER_SIZE];
+        let plan = plan_pfenc1_cipher_range(range_start, range_end, plain.len(), PFENC1_FRAME_SIZE);
+        let header32 = &enc.ciphertext[0..PFENC1_HEADER_SIZE];
         let partial_frames = &enc.ciphertext[plan.cipher_start..=plan.cipher_end];
 
-        let seeked = decrypt_tfenc1_partial_frames(
+        let seeked = decrypt_pfenc1_partial_frames(
             &dek,
             header32,
             partial_frames,
@@ -483,28 +483,28 @@ mod tests {
 
         // 200 KiB payload (> 3 frames of 64 KiB each)
         let plaintext: Vec<u8> = (0..204_831usize).map(|i| ((i * 31 + 17) & 0xff) as u8).collect();
-        let enc = encrypt_chunk_tfenc1(&dek, &plaintext, &ctx, TFENC1_FRAME_SIZE).unwrap();
+        let enc = encrypt_chunk_pfenc1(&dek, &plaintext, &ctx, PFENC1_FRAME_SIZE).unwrap();
 
         // Full decrypt
-        let full = decrypt_chunk_range_tfenc1(&dek, &enc.ciphertext, &ctx, 0, None).unwrap();
+        let full = decrypt_chunk_range_pfenc1(&dek, &enc.ciphertext, &ctx, 0, None).unwrap();
         assert_eq!(full, plaintext);
 
         // Single byte at start
-        let b0 = decrypt_chunk_range_tfenc1(&dek, &enc.ciphertext, &ctx, 0, Some(0)).unwrap();
+        let b0 = decrypt_chunk_range_pfenc1(&dek, &enc.ciphertext, &ctx, 0, Some(0)).unwrap();
         assert_eq!(b0, &plaintext[0..=0]);
 
         // Cross frame 0 -> frame 1 boundary (65,536)
         let cross1 =
-            decrypt_chunk_range_tfenc1(&dek, &enc.ciphertext, &ctx, 65_500, Some(65_600)).unwrap();
+            decrypt_chunk_range_pfenc1(&dek, &enc.ciphertext, &ctx, 65_500, Some(65_600)).unwrap();
         assert_eq!(cross1, &plaintext[65_500..=65_600]);
 
         // Cross 3 frames (frame 0 -> frame 2)
         let cross3 =
-            decrypt_chunk_range_tfenc1(&dek, &enc.ciphertext, &ctx, 50_000, Some(150_000)).unwrap();
+            decrypt_chunk_range_pfenc1(&dek, &enc.ciphertext, &ctx, 50_000, Some(150_000)).unwrap();
         assert_eq!(cross3, &plaintext[50_000..=150_000]);
 
         // Tail bytes at end of final partial frame
-        let tail = decrypt_chunk_range_tfenc1(
+        let tail = decrypt_chunk_range_pfenc1(
             &dek,
             &enc.ciphertext,
             &ctx,
@@ -515,13 +515,13 @@ mod tests {
         assert_eq!(tail, &plaintext[plaintext.len() - 128..]);
 
         // Plan range matches expected cipher bounds
-        let plan = plan_tfenc1_cipher_range(65_500, 65_600, plaintext.len(), TFENC1_FRAME_SIZE);
+        let plan = plan_pfenc1_cipher_range(65_500, 65_600, plaintext.len(), PFENC1_FRAME_SIZE);
         assert_eq!(plan.first_frame_idx, 0);
         assert_eq!(plan.last_frame_idx, 1);
-        assert_eq!(plan.cipher_start, TFENC1_HEADER_SIZE);
+        assert_eq!(plan.cipher_start, PFENC1_HEADER_SIZE);
         assert_eq!(
             plan.cipher_end,
-            TFENC1_HEADER_SIZE + 2 * TFENC1_CIPHER_FRAME_SIZE - 1
+            PFENC1_HEADER_SIZE + 2 * PFENC1_CIPHER_FRAME_SIZE - 1
         );
     }
 
@@ -530,20 +530,20 @@ mod tests {
         let dek = [0x11u8; 32];
         let ctx = sample_ctx();
         let plaintext = vec![0x77u8; 70_000];
-        let mut enc = encrypt_chunk_tfenc1(&dek, &plaintext, &ctx, TFENC1_FRAME_SIZE).unwrap();
+        let mut enc = encrypt_chunk_pfenc1(&dek, &plaintext, &ctx, PFENC1_FRAME_SIZE).unwrap();
 
         // Wrong context must fail GCM tag verification
         let mut wrong_ctx = ctx.clone();
         wrong_ctx.chunk_index = 4;
         assert_eq!(
-            decrypt_chunk_range_tfenc1(&dek, &enc.ciphertext, &wrong_ctx, 0, None),
+            decrypt_chunk_range_pfenc1(&dek, &enc.ciphertext, &wrong_ctx, 0, None),
             Err(CryptoError::DecryptionFailed)
         );
 
         // Flip a ciphertext byte inside frame 1
-        enc.ciphertext[TFENC1_HEADER_SIZE + TFENC1_CIPHER_FRAME_SIZE + 10] ^= 0x01;
+        enc.ciphertext[PFENC1_HEADER_SIZE + PFENC1_CIPHER_FRAME_SIZE + 10] ^= 0x01;
         assert_eq!(
-            decrypt_chunk_range_tfenc1(&dek, &enc.ciphertext, &ctx, 65_536, Some(65_600)),
+            decrypt_chunk_range_pfenc1(&dek, &enc.ciphertext, &ctx, 65_536, Some(65_600)),
             Err(CryptoError::DecryptionFailed)
         );
     }
@@ -557,29 +557,29 @@ mod tests {
         assert_eq!(&nonce[8..12], &(2u32 ^ 5u32).to_be_bytes());
 
         let aad = build_frame_aad(&sample_ctx(), 2, true);
-        assert_eq!(aad, b"TFENC1|org_acme|bkt_media|obj_video_01|3|2|1");
+        assert_eq!(aad, b"PFENC1|org_acme|bkt_media|obj_video_01|3|2|1");
     }
 
     #[test]
-    fn decrypts_ciphertext_encrypted_by_typescript_tfenc1() {
-        // Generated directly by packages/core/src/crypto/tfenc.ts encryptChunkTfenc1()
+    fn decrypts_ciphertext_encrypted_by_typescript_pfenc1() {
+        // Generated directly by packages/core/src/crypto/pfenc.ts encryptChunkPfenc1()
         let ts_ciphertext = hex::decode(
-            "5446453101000001000000000000000001d4279ee132253d630d2ed500000000\
-             8a69883ed77deb9ae8760d7fa650558d92d07f9f00660b11cd4d969e7d737524\
-             4a5023dc79a8c4bd124ac37e7c246fc6776f57350e592f1f0b0f0b112f78ba75\
-             2c73cf83400ce0",
+            "504645310101000100000000000000008d9f456089b457b50758ff9000000000\
+             b33eb5cd79755928ed51ac60902ddef635715fa53612fac6822a0405ec7bb748\
+             be0492e3be9e136085e5995ddc2c4cbe048c02fa2c925c2e57faed94fd66cb0d\
+             007a7872da6c5097",
         )
         .unwrap();
         let dek = [0x42u8; 32];
         let ctx = sample_ctx();
 
-        let full = decrypt_chunk_range_tfenc1(&dek, &ts_ciphertext, &ctx, 0, None).unwrap();
+        let full = decrypt_chunk_range_pfenc1(&dek, &ts_ciphertext, &ctx, 0, None).unwrap();
         assert_eq!(
             full,
-            b"TeleFS cross-language TFENC1 Rust <-> TypeScript check!"
+            b"PlaneFS cross-language PFENC1 Rust <-> TypeScript check!"
         );
 
-        let range = decrypt_chunk_range_tfenc1(&dek, &ts_ciphertext, &ctx, 7, Some(20)).unwrap();
+        let range = decrypt_chunk_range_pfenc1(&dek, &ts_ciphertext, &ctx, 8, Some(21)).unwrap();
         assert_eq!(range, b"cross-language");
     }
 }

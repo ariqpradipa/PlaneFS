@@ -9,7 +9,7 @@ export interface PasswordHasherOptions {
   iterations?: number;
 }
 
-export function createTelefsPasswordHasher(options: PasswordHasherOptions = {}) {
+export function createPlanefsPasswordHasher(options: PasswordHasherOptions = {}) {
   const algo = options.algorithm ?? "pbkdf2";
   const iterations = Math.min(options.iterations ?? WORKERD_MAX_PBKDF2_ITERATIONS, WORKERD_MAX_PBKDF2_ITERATIONS);
 

@@ -1,6 +1,6 @@
 // Post-Quantum Cryptography (PQC) Hybrid Suite — NIST FIPS 203 (ML-KEM-768) & FIPS 204 (ML-DSA-65)
 // Zero native dependencies — runs identically on Cloudflare Workers Free (workerd), Bun Docker, and Node.
-// - Key Wrapping (tfk2): Hybrid ML-KEM-768 + Classical KEK via HKDF-SHA-512 dual-PRF combiner + AES-256-GCM.
+// - Key Wrapping (pfk2): Hybrid ML-KEM-768 + Classical KEK via HKDF-SHA-512 dual-PRF combiner + AES-256-GCM.
 //   Protects all Tenant TKEKs, Object DEKs, Bot Tokens, and S3 Secret Keys against Harvest-Now-Decrypt-Later (HNDL).
 // - Digital Signatures: NIST FIPS 204 ML-DSA-65 for tamper-evident audit chains & Telegram DR manifest snapshots.
 
@@ -11,9 +11,9 @@ import { base64ToBytes, bytesToBase64, randomBytes, sha256Hex } from "./hash.js"
 export const PQC_SUITE_INFO = {
   pqcReady: true,
   kemAlgorithm: "ML-KEM-768 (NIST FIPS 203) + AES-256-GCM Hybrid",
-  kemEnvelopePrefix: "tfk2",
+  kemEnvelopePrefix: "pfk2",
   signatureAlgorithm: "ML-DSA-65 (NIST FIPS 204)",
-  bulkCipher: "TFENC1 AES-256-GCM (128-bit Post-Quantum Symmetric)",
+  bulkCipher: "PFENC1 AES-256-GCM (128-bit Post-Quantum Symmetric)",
   kdfAlgorithm: "HKDF-SHA-512",
   transportPqc: "TLS 1.3 (X25519MLKEM768 on Cloudflare Edge)",
 } as const;
@@ -67,7 +67,7 @@ export async function getMlKem768KeyPair(kekBytes: Uint8Array): Promise<{ public
   const cacheKey = await sha256Hex(kekBytes);
   const cached = KEM_CACHE.get(cacheKey);
   if (cached) return cached;
-  const seed64 = await deriveHkdfSha512(kekBytes, "telefs-pqc-kem-salt-v1", "ML-KEM-768-KEYGEN-V1", 64);
+  const seed64 = await deriveHkdfSha512(kekBytes, "planefs-pqc-kem-salt-v1", "ML-KEM-768-KEYGEN-V1", 64);
   const kp = ml_kem768.keygen(seed64);
   putBounded(KEM_CACHE, cacheKey, kp);
   return kp;
@@ -80,7 +80,7 @@ export async function getMlDsa65KeyPair(masterKeyBytes: Uint8Array): Promise<{ p
   const cacheKey = await sha256Hex(masterKeyBytes);
   const cached = DSA_CACHE.get(cacheKey);
   if (cached) return cached;
-  const seed32 = await deriveHkdfSha512(masterKeyBytes, "telefs-pqc-dsa-salt-v1", "ML-DSA-65-KEYGEN-V1", 32);
+  const seed32 = await deriveHkdfSha512(masterKeyBytes, "planefs-pqc-dsa-salt-v1", "ML-DSA-65-KEYGEN-V1", 32);
   const kp = ml_dsa65.keygen(seed32);
   putBounded(DSA_CACHE, cacheKey, kp);
   return kp;
@@ -96,8 +96,8 @@ async function combineHybridWrappingKey(
   combined.set(pqcSharedSecret, classicalKek.length);
   return await deriveHkdfSha512(
     combined,
-    "telefs-tfk2-hybrid-salt-v1",
-    `TFK2|v${kekVersion}|ML-KEM-768+AES-256-GCM`,
+    "planefs-pfk2-hybrid-salt-v1",
+    `PFK2|v${kekVersion}|ML-KEM-768+AES-256-GCM`,
     32,
   );
 }
@@ -105,7 +105,7 @@ async function combineHybridWrappingKey(
 /**
  * Wraps a secret key (Tenant TKEK, Object DEK, Bot Token, or S3 Secret) using Hybrid PQC:
  *   NIST FIPS 203 ML-KEM-768 encapsulation + classical 256-bit KEK -> HKDF-SHA-512 -> AES-256-GCM.
- * Format: `tfk2:<ver>:mlkem768-aes256gcm:<b64(kemCt)>:<b64(iv12)>:<b64(aesGcmCt)>`
+ * Format: `pfk2:<ver>:mlkem768-aes256gcm:<b64(kemCt)>:<b64(iv12)>:<b64(aesGcmCt)>`
  */
 export async function wrapKeyHybridPqc(
   kekBytes: Uint8Array,
@@ -117,7 +117,7 @@ export async function wrapKeyHybridPqc(
   const hybridKey = await combineHybridWrappingKey(kekBytes, sharedSecret, kekVersion);
   const iv = randomBytes(12);
   const kemCtHash = await sha256Hex(kemCt);
-  const aad = new TextEncoder().encode(`tfk2:v${kekVersion}:mlkem768-aes256gcm:${kemCtHash}`);
+  const aad = new TextEncoder().encode(`pfk2:v${kekVersion}:mlkem768-aes256gcm:${kemCtHash}`);
   const aesKey = await crypto.subtle.importKey(
     "raw",
     hybridKey.slice().buffer as ArrayBuffer,
@@ -130,16 +130,16 @@ export async function wrapKeyHybridPqc(
     aesKey,
     plaintextKey.slice().buffer as ArrayBuffer,
   );
-  return `tfk2:${kekVersion}:mlkem768-aes256gcm:${bytesToBase64(kemCt)}:${bytesToBase64(iv)}:${bytesToBase64(new Uint8Array(ct))}`;
+  return `pfk2:${kekVersion}:mlkem768-aes256gcm:${bytesToBase64(kemCt)}:${bytesToBase64(iv)}:${bytesToBase64(new Uint8Array(ct))}`;
 }
 
 /**
- * Unwraps a `tfk2:` Hybrid ML-KEM-768 + AES-256-GCM wrapped key envelope.
+ * Unwraps a `pfk2:` Hybrid ML-KEM-768 + AES-256-GCM wrapped key envelope.
  */
 export async function unwrapKeyHybridPqc(kekBytes: Uint8Array, wrapped: string): Promise<Uint8Array> {
   const parts = wrapped.split(":");
-  if (parts.length !== 6 || parts[0] !== "tfk2" || parts[2] !== "mlkem768-aes256gcm") {
-    throw new Error("Invalid tfk2 PQC hybrid wrapped key format");
+  if (parts.length !== 6 || parts[0] !== "pfk2" || parts[2] !== "mlkem768-aes256gcm") {
+    throw new Error("Invalid pfk2 PQC hybrid wrapped key format");
   }
   const kekVersion = parts[1]!;
   const kemCt = base64ToBytes(parts[3]!);
@@ -150,7 +150,7 @@ export async function unwrapKeyHybridPqc(kekBytes: Uint8Array, wrapped: string):
   const sharedSecret = ml_kem768.decapsulate(kemCt, kp.secretKey);
   const hybridKey = await combineHybridWrappingKey(kekBytes, sharedSecret, kekVersion);
   const kemCtHash = await sha256Hex(kemCt);
-  const aad = new TextEncoder().encode(`tfk2:v${kekVersion}:mlkem768-aes256gcm:${kemCtHash}`);
+  const aad = new TextEncoder().encode(`pfk2:v${kekVersion}:mlkem768-aes256gcm:${kemCtHash}`);
   const aesKey = await crypto.subtle.importKey(
     "raw",
     hybridKey.slice().buffer as ArrayBuffer,
