@@ -174,14 +174,17 @@ docker compose up -d --build
 Works on **Debian, Ubuntu, Arch Linux, Fedora/RHEL/Rocky, openSUSE, Alpine (OpenRC), and NixOS** — saves ~150–300 MB of Docker daemon RAM:
 
 ```bash
-# Minimal VM (512 MB RAM ready — S3, WebDAV, Streaming, MCP, Console UI + Caddy HTTPS):
-sudo ./deploy/systemd/install.sh --profile minimal --domain storage.example.com --proxy caddy
+# Install Minimal (512 MB RAM ready — S3, WebDAV, Streaming, MCP, Console UI + Caddy HTTPS):
+curl -fsSL https://raw.githubusercontent.com/planefs/planefs/main/deploy/systemd/install.sh | sudo bash -s -- --profile minimal --domain storage.example.com --proxy caddy
 
-# Fullstack VM (1 GB RAM ready — adds Rust engine, NFSv3+TLS, native SMB 3.1.1 & iSCSI):
-sudo ./deploy/systemd/install.sh --profile fullstack --domain storage.example.com --bind-ip 10.66.0.1 --proxy nginx
+# Install Fullstack (1 GB RAM ready — adds Rust engine, NFSv3+TLS, native SMB 3.1.1 & iSCSI):
+curl -fsSL https://raw.githubusercontent.com/planefs/planefs/main/deploy/systemd/install.sh | sudo bash -s -- --profile fullstack --domain storage.example.com --bind-ip 10.66.0.1 --proxy caddy
+
+# Uninstall (keeps /var/lib/planefs & /etc/planefs; add `-- --purge` to wipe data & secrets):
+curl -fsSL https://raw.githubusercontent.com/planefs/planefs/main/deploy/systemd/uninstall.sh | sudo bash
 ```
 
-See [`deploy/systemd/README.md`](deploy/systemd/README.md) for Debian/Ubuntu/Arch/Fedora/Alpine OpenRC/NixOS instructions.
+See [`deploy/systemd/README.md`](deploy/systemd/README.md) for local-clone install, `--dry-run`, Nginx, Alpine OpenRC, and declarative NixOS instructions.
 
 ### Option B: Mount Locally via FUSE or WebDAV (Works on Cloudflare Free Too!)
 

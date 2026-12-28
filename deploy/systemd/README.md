@@ -27,39 +27,37 @@ Run **PlaneFS** natively on any Linux VM or bare-metal server with **zero Docker
 
 ---
 
-## Quickstart
+## Quickstart (One-Line Copy-Paste)
 
-### 1. Minimal VM Install (~65–100 MB RAM — 512 MB VPS Ready)
+### Install — Minimal (~65–100 MB RAM — 512 MB VPS Ready)
 
-```bash
-git clone https://github.com/planefs/planefs.git
-cd planefs
-
-# Installs Bun, builds Console UI, provisions 256-bit secrets into /etc/planefs/planefs.env (0600),
-# installs hardened systemd (or Alpine OpenRC) service + auto-HTTPS Caddy reverse proxy:
-sudo ./deploy/systemd/install.sh \
-  --profile minimal \
-  --domain storage.example.com \
-  --proxy caddy
-```
-
-Preview without making changes first with `--dry-run`:
+Installs Bun, builds the Console UI, generates 256-bit secrets into `/etc/planefs/planefs.env` (`0600`), enables hardened `systemd` (or Alpine OpenRC), and sets up auto-HTTPS via Caddy:
 
 ```bash
-./deploy/systemd/install.sh --profile minimal --domain storage.example.com --proxy caddy --dry-run
+curl -fsSL https://raw.githubusercontent.com/planefs/planefs/main/deploy/systemd/install.sh | sudo bash -s -- --profile minimal --domain storage.example.com --proxy caddy
 ```
 
-### 2. Fullstack VM Install (All 6 Protocols: S3, WebDAV, FUSE, NFSv3+TLS, SMB 3.1.1, iSCSI)
+### Install — Fullstack (~130–220 MB RAM — All 6 Protocols: S3, WebDAV, FUSE, NFSv3+TLS, SMB 3.1.1, iSCSI)
+
+> **Security:** Replace `10.66.0.1` with your private LAN, WireGuard, or Tailscale IP—never bind raw NFS/SMB/iSCSI to public `0.0.0.0`.
 
 ```bash
-# SECURITY: Pass your private LAN, WireGuard (e.g. 10.66.0.1), or Tailscale (100.x.y.z) IP to --bind-ip!
-# NEVER bind raw NFS/SMB/iSCSI to public 0.0.0.0 WAN interfaces.
-sudo ./deploy/systemd/install.sh \
-  --profile fullstack \
-  --domain storage.example.com \
-  --bind-ip 10.66.0.1 \
-  --proxy nginx
+curl -fsSL https://raw.githubusercontent.com/planefs/planefs/main/deploy/systemd/install.sh | sudo bash -s -- --profile fullstack --domain storage.example.com --bind-ip 10.66.0.1 --proxy caddy
 ```
+
+*(Want to preview before changing anything? Append `--dry-run`, or inspect the script first by cloning the repo and running `sudo ./deploy/systemd/install.sh ...`.)*
+
+### Uninstall — One-Line Copy-Paste
+
+```bash
+# Uninstall services & binaries (SAFE: keeps /var/lib/planefs database & /etc/planefs secrets)
+curl -fsSL https://raw.githubusercontent.com/planefs/planefs/main/deploy/systemd/uninstall.sh | sudo bash
+
+# Complete purge (DESTRUCTIVE: also deletes /var/lib/planefs & /etc/planefs secrets!)
+curl -fsSL https://raw.githubusercontent.com/planefs/planefs/main/deploy/systemd/uninstall.sh | sudo bash -s -- --purge
+```
+
+### Post-Install (Fullstack Gateways Only)
 
 After bootstrapping your Super Admin in `https://storage.example.com/_planefs/`:
 1. Go to **Access & Keys -> MCP & Management API** and mint an `instance_admin` API token (`pfs_mgmt_...`).

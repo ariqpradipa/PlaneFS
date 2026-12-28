@@ -9,8 +9,29 @@
 
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+# Works BOTH inside a local git checkout AND when piped via `curl -fsSL ... | sudo bash -s -- ...`
+SOURCE_FILE="${BASH_SOURCE[0]:-}"
+SCRIPT_DIR=""
+REPO_ROOT=""
+TEMP_CLONE_DIR=""
+REPO_URL="${PLANEFS_REPO_URL:-https://github.com/planefs/planefs.git}"
+REPO_REF="${PLANEFS_REF:-main}"
+
+if [[ -n "$SOURCE_FILE" && -f "$SOURCE_FILE" ]]; then
+  _cand_dir="$(cd "$(dirname "$SOURCE_FILE")" && pwd)"
+  _cand_root="$(cd "${_cand_dir}/../.." && pwd)"
+  if [[ -f "${_cand_root}/package.json" && -f "${_cand_dir}/units/planefs.service" ]]; then
+    SCRIPT_DIR="${_cand_dir}"
+    REPO_ROOT="${_cand_root}"
+  fi
+fi
+
+cleanup_temp_clone() {
+  if [[ -n "${TEMP_CLONE_DIR}" && -d "${TEMP_CLONE_DIR}" ]]; then
+    rm -rf "${TEMP_CLONE_DIR}"
+  fi
+}
+trap cleanup_temp_clone EXIT
 
 PROFILE="minimal"
 PROXY="none"
@@ -41,6 +62,8 @@ Options:
   --bind-ip <ip>                 Bind IP for NFS/SMB/iSCSI (default: 127.0.0.1 — use LAN/WireGuard/Tailscale!)
   --install-dir <path>           App install root (default: /opt/planefs)
   --data-dir <path>              Persistent data/WAL root (default: /var/lib/planefs)
+  --repo <git-url>               Git repository URL when running via curl | bash (default: https://github.com/planefs/planefs.git)
+  --ref <branch-or-tag>          Git branch or tag to clone when running via curl | bash (default: main)
   --skip-build                   Skip pnpm/cargo builds (use pre-built artifacts in repo)
   --dry-run                      Print detected distro & exact planned steps without modifying the system
   -h, --help                     Show this help message
@@ -55,6 +78,8 @@ while [[ $# -gt 0 ]]; do
     --bind-ip) BIND_IP="${2:-}"; shift 2 ;;
     --install-dir) INSTALL_DIR="${2:-}"; shift 2 ;;
     --data-dir) DATA_DIR="${2:-}"; shift 2 ;;
+    --repo) REPO_URL="${2:-}"; shift 2 ;;
+    --ref) REPO_REF="${2:-}"; shift 2 ;;
     --skip-build) SKIP_BUILD=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -133,6 +158,10 @@ log "Profile: ${PROFILE} | Proxy: ${PROXY} | Gateway Bind IP: ${BIND_IP}"
 if [[ "$DISTRO" == "nixos" ]]; then
   nix_domain="null"
   [[ -n "$DOMAIN" ]] && nix_domain="\"${DOMAIN}\""
+  if [[ -z "$REPO_ROOT" ]]; then
+    REPO_ROOT="/opt/planefs"
+    SCRIPT_DIR="${REPO_ROOT}/deploy/systemd"
+  fi
   cat <<EOF
 
 NixOS detected! NixOS uses declarative configuration rather than imperative systemd scripts.
@@ -262,7 +291,25 @@ create_user_and_dirs() {
   fi
 }
 
+ensure_repo_source() {
+  if [[ -n "$REPO_ROOT" && -n "$SCRIPT_DIR" ]]; then
+    return 0
+  fi
+  log "Running standalone/piped installer — cloning ${REPO_URL} (${REPO_REF})..."
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    REPO_ROOT="/tmp/planefs-src"
+    SCRIPT_DIR="${REPO_ROOT}/deploy/systemd"
+    echo "[dry-run] git clone --depth 1 --branch '${REPO_REF}' '${REPO_URL}' '${REPO_ROOT}'"
+    return 0
+  fi
+  TEMP_CLONE_DIR="$(mktemp -d /tmp/planefs-src.XXXXXX)"
+  git clone --depth 1 --branch "${REPO_REF}" "${REPO_URL}" "${TEMP_CLONE_DIR}"
+  REPO_ROOT="${TEMP_CLONE_DIR}"
+  SCRIPT_DIR="${REPO_ROOT}/deploy/systemd"
+}
+
 sync_and_build_app() {
+  ensure_repo_source
   log "Syncing PlaneFS workspace into ${INSTALL_DIR}..."
   run "rsync -a --delete --exclude '.git' --exclude 'apps/engine-rs/target' --exclude 'data' '${REPO_ROOT}/' '${INSTALL_DIR}/'"
 
