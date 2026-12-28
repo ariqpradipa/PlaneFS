@@ -4,6 +4,22 @@ All notable changes to **PlaneFS** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-28
+
+### Added
+- **Pre-Built Standalone Release Bundles (`release.yml`):**
+  - Publishes self-contained `planefs-server-<tag>-<target>.tar.gz` bundles (`linux-x86_64`, `linux-aarch64`, native Alpine `linux-x86_64-musl`, `linux-aarch64-musl`, and `macos-aarch64`) containing standalone `planefs-server`, `planefs` CLI, pre-built Console SPA (`web-dist/`), `systemd` units, Alpine OpenRC init scripts, Caddy/Nginx proxy templates, and SMB sync assets—zero Bun, Node, pnpm, Rust/Cargo, or `git` needed on target VMs.
+  - Publishes pre-built Rust fullstack archives (`planefs-rust-<tag>-<target>.tar.gz`/`.zip`) with `planefs-engine`, `planefs-gateway`, and `planefs-mount` (`--features fuse` on Linux), standalone desktop CLI binaries, `SHA256SUMS.txt`, GitHub Build Provenance attestations, and a live CI smoke test against the compiled Linux server binary before publishing.
+- **Release-First Bare-Metal VM Installer & Atomic Upgrader (`deploy/systemd/install.sh`):**
+  - Defaults to downloading and **fail-closed SHA-256 verifying** pre-built GitHub Releases (`--version latest|vX.Y.Z`) with automatic CPU architecture (`x86_64`/`aarch64`) and libc (`glibc` vs native Alpine `musl`) detection.
+  - Performs atomic binary & `web-dist` swaps for safe in-place upgrades while preserving `/etc/planefs/planefs.env`, `/var/lib/planefs`, and existing `/etc/samba/smb.conf`.
+  - Preserves `--build-from-source` as an explicit opt-in compiling into the exact same `/usr/local/bin/planefs*` and `/opt/planefs/web-dist` layout.
+  - Added pre-built binary options (`serverBin`, `webDistDir`, `smbSyncScript`) to the declarative NixOS module (`deploy/systemd/nixos/module.nix`).
+
+### Changed
+- Unified `systemd` (`planefs.service`) and Alpine OpenRC (`planefs.initd`) units to execute `/usr/local/bin/planefs-server` with `PLANEFS_WEB_DIST=/opt/planefs/web-dist`.
+- Updated bare-metal uninstaller (`deploy/systemd/uninstall.sh`) to clean up `/usr/local/bin/planefs-server` and `/usr/local/bin/planefs` alongside fullstack binaries.
+
 ## [0.1.0] - 2026-12-28
 
 ### Added
