@@ -1124,6 +1124,36 @@ export class TelefsStorageEngine {
     return row ?? null;
   }
 
+  async resolvePartByteRange(
+    version: typeof schema.objectVersions.$inferSelect,
+    partNumber: number,
+  ): Promise<{ start: number; endInclusive: number }> {
+    if (!Number.isInteger(partNumber) || partNumber < 1 || partNumber > 10_000) {
+      throw new S3DomainError("InvalidPartNumber", "The requested partnumber is not satisfiable", 416);
+    }
+    if (version.size === 0) {
+      throw new S3DomainError("InvalidPartNumber", "The requested partnumber is not satisfiable", 416);
+    }
+    if (version.isInline) {
+      if (partNumber !== 1) {
+        throw new S3DomainError("InvalidPartNumber", "The requested partnumber is not satisfiable", 416);
+      }
+      return { start: 0, endInclusive: version.size - 1 };
+    }
+    const partChunks = await this.db
+      .select()
+      .from(schema.objectChunks)
+      .where(and(eq(schema.objectChunks.versionId, version.versionId), eq(schema.objectChunks.partNumber, partNumber)))
+      .orderBy(asc(schema.objectChunks.chunkIndex));
+    if (partChunks.length === 0) {
+      throw new S3DomainError("InvalidPartNumber", "The requested partnumber is not satisfiable", 416);
+    }
+    const start = partChunks[0]!.logicalOffset;
+    const last = partChunks[partChunks.length - 1]!;
+    const endInclusive = last.logicalOffset + last.logicalLength - 1;
+    return { start, endInclusive };
+  }
+
   /**
    * Constant-memory O(1) streaming object reader for arbitrarily large multi-chunk objects (10 GB+).
    * - Filters strictly to overlapping chunks for HTTP Range / ?partNumber reads.

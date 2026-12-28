@@ -128,6 +128,7 @@ export function createTelefsApp(opts: TelefsAppOptions) {
     masterEncryptionKey: opts.masterEncryptionKey,
     region: opts.s3Region ?? "us-east-1",
     baseDomains: s3BaseDomains,
+    deploymentProfile: opts.deploymentProfile,
     onAudit: (ev) => {
       const p = writeSignedAudit({
         action: ev.action,

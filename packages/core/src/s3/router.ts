@@ -3,6 +3,7 @@
 // (including 2025+ STREAMING-*-TRAILER + CRC32/CRC32C/CRC64NVME), Zero-Copy Multipart & Copy, Versioning, CORS,
 // Tagging, Lifecycle, Bucket Policies, Object Lock WORM, SSE-S3/SSE-C, and Telegram FloodWait -> 503 SlowDown.
 
+import type { DeploymentProfile } from "@telefs/contracts";
 import { and, asc, desc, eq, gt, like, sql } from "drizzle-orm";
 import type { Context } from "hono";
 import {
@@ -16,19 +17,21 @@ import {
   base64ToBytes,
   bytesToBase64,
   computeS3Checksum,
+  hmacSha256Hex,
   md5Base64,
   md5Hex,
   randomHex,
   type S3ChecksumAlgorithm,
   sha256Hex,
+  timingSafeEqualString,
 } from "../crypto/hash.js";
 import * as schema from "../db/schema.sqlite.js";
 import { S3DomainError, type TelefsStorageEngine } from "../storage/engine.js";
 import { TelegramFloodWaitError } from "../telegram/types.js";
-import { resolveStreamingContentType } from "../media/mime.js";
+import { isStreamableMediaKey, resolveStreamingContentType } from "../media/mime.js";
 import { decodeAwsChunkedPayload, stripAwsChunkedEncoding } from "./aws-chunked.js";
 import { evaluateBucketPolicy, evaluateIfRange, evaluateReadConditionals, parseHttpRangeHeader } from "./conditionals.js";
-import { parseSigV4Request, verifySigV4Request } from "./sigv4.js";
+import { deriveSigV4SigningKey, parseSigV4Request, verifySigV4Request } from "./sigv4.js";
 import {
   buildAclShimXml,
   buildCompleteMultipartXml,
@@ -59,8 +62,13 @@ export interface S3GatewayOptions {
   masterEncryptionKey: string;
   region?: string;
   baseDomains?: string[];
+  deploymentProfile?: DeploymentProfile;
+  /** Optional open-ended Range window cap override for media streaming (default: 16 MiB on CF Free without VPS) */
+  openRangeWindowBytes?: number;
   onAudit?: (ev: { action: string; target: string; actorUserId?: string; status?: "ok" | "warn" | "error" }) => void;
 }
+
+const S3_CF_FREE_MEDIA_RANGE_WINDOW_BYTES = 16 * 1024 * 1024; // 16 MiB (2-4 subrequests on CF Free!)
 
 function isValidBucketName(name: string): boolean {
   if (name.length < 3 || name.length > 63) return false;
@@ -178,9 +186,35 @@ function parseSseCustomerHeaders(headers: Headers): { key: Uint8Array; md5: stri
   return { key: keyBytes, md5: keyMd5 ?? "" };
 }
 
-function applyBucketCorsHeaders(respHeaders: Headers, req: Request, corsJson: string | null | undefined) {
+function applyBucketCorsHeaders(
+  respHeaders: Headers,
+  req: Request,
+  corsJson: string | null | undefined,
+  allowDefaultReadCors = false,
+) {
   const origin = req.headers.get("origin");
-  if (!origin || !corsJson) return;
+  if (!origin) return;
+  const defaultExpose = [
+    "ETag",
+    "Accept-Ranges",
+    "Content-Range",
+    "Content-Length",
+    "Content-Type",
+    "Last-Modified",
+    "Cache-Control",
+    "x-amz-request-id",
+    "x-amz-id-2",
+    "x-amz-version-id",
+  ];
+  if (!corsJson) {
+    if (allowDefaultReadCors) {
+      // Safe non-credentialed read CORS for S3 Presigned URLs & public media (<img>/<video>/<audio>/PDF.js/HLS.js)
+      respHeaders.set("Access-Control-Allow-Origin", "*");
+      respHeaders.set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
+      respHeaders.set("Access-Control-Expose-Headers", defaultExpose.join(", "));
+    }
+    return;
+  }
   try {
     const rules = JSON.parse(corsJson) as Array<{
       AllowedOrigins?: string[];
@@ -200,17 +234,7 @@ function applyBucketCorsHeaders(respHeaders: Headers, req: Request, corsJson: st
       if (rule.AllowedHeaders?.length) {
         respHeaders.set("Access-Control-Allow-Headers", rule.AllowedHeaders.join(", "));
       }
-      const expose = new Set([
-        "ETag",
-        "Accept-Ranges",
-        "Content-Range",
-        "Content-Length",
-        "Content-Type",
-        "x-amz-request-id",
-        "x-amz-id-2",
-        "x-amz-version-id",
-        ...(rule.ExposeHeaders ?? []),
-      ]);
+      const expose = new Set([...defaultExpose, ...(rule.ExposeHeaders ?? [])]);
       respHeaders.set("Access-Control-Expose-Headers", Array.from(expose).join(", "));
       if (rule.MaxAgeSeconds) respHeaders.set("Access-Control-Max-Age", String(rule.MaxAgeSeconds));
       respHeaders.set("Vary", "Origin");
@@ -252,10 +276,23 @@ export function createS3Handler(opts: S3GatewayOptions) {
       code: string,
       message: string,
       status: number,
-      meta?: { bucket?: string; key?: string; extra?: Record<string, string>; retryAfter?: number },
+      meta?: {
+        bucket?: string;
+        key?: string;
+        extra?: Record<string, string>;
+        retryAfter?: number;
+        extraHeaders?: Record<string, string>;
+        corsJson?: string | null;
+      },
     ) => {
       const h = baseHeaders();
       if (meta?.retryAfter) h.set("retry-after", String(meta.retryAfter));
+      if (meta?.extraHeaders) {
+        for (const [k, v] of Object.entries(meta.extraHeaders)) h.set(k, v);
+      }
+      if (meta?.corsJson !== undefined) {
+        applyBucketCorsHeaders(h, req, meta.corsJson, true);
+      }
       if (method === "HEAD") {
         // S3 MUST NEVER return a body on HEAD error responses!
         return new Response(null, { status, headers: h });
@@ -826,6 +863,167 @@ export function createS3Handler(opts: S3GatewayOptions) {
           return xmlResp(buildDeleteResultXml({ deleted, errors, quiet }));
         }
 
+        // Browser Direct Upload via S3 Presigned POST (POST /{bucket} with multipart/form-data + SigV4 Policy)
+        if (method === "POST" && !sp.has("delete") && (req.headers.get("content-type") ?? "").toLowerCase().includes("multipart/form-data")) {
+          const form = await req.formData();
+          const fields = new Map<string, string>();
+          type FormUploadFile = { size: number; type?: string; name?: string; arrayBuffer(): Promise<ArrayBuffer> };
+          let uploadedFile: FormUploadFile | null = null;
+          let uploadedFileName = "file";
+
+          form.forEach((rawVal, fieldKey) => {
+            const lower = fieldKey.toLowerCase();
+            if (typeof rawVal === "string") {
+              fields.set(lower, rawVal);
+            } else if (lower === "file" && rawVal && typeof rawVal === "object" && "arrayBuffer" in rawVal) {
+              const fileObj = rawVal as unknown as FormUploadFile;
+              uploadedFile = fileObj;
+              if (typeof fileObj.name === "string" && fileObj.name) {
+                uploadedFileName = fileObj.name;
+              }
+            }
+          });
+
+          const fileToStore = uploadedFile as FormUploadFile | null;
+          if (!fileToStore) {
+            return errorResp("InvalidArgument", "Bucket POST must contain a 'file' field.", 400, { bucket: bucketName, corsJson: bucket.corsJson });
+          }
+
+          const rawKeyTemplate = fields.get("key");
+          if (!rawKeyTemplate) {
+            return errorResp("InvalidArgument", "Bucket POST must contain a 'key' field.", 400, { bucket: bucketName, corsJson: bucket.corsJson });
+          }
+          const objectKey = rawKeyTemplate.replace(/\$\{filename\}/g, uploadedFileName).replace(/^\/+/, "");
+
+          const policyB64 = fields.get("policy");
+          const postAlg = fields.get("x-amz-algorithm");
+          const postCredRaw = fields.get("x-amz-credential");
+          const postDate = fields.get("x-amz-date");
+          const postSig = fields.get("x-amz-signature");
+
+          if (policyB64 || postSig || postCredRaw) {
+            if (!policyB64 || !postCredRaw || !postDate || !postSig || postAlg !== "AWS4-HMAC-SHA256") {
+              return errorResp("InvalidArgument", "Incomplete SigV4 POST policy fields.", 400, { bucket: bucketName, corsJson: bucket.corsJson });
+            }
+            const credParts = postCredRaw.split("/");
+            if (credParts.length !== 5 || credParts[3] !== "s3" || credParts[4] !== "aws4_request") {
+              return errorResp("InvalidArgument", "Malformed X-Amz-Credential in POST form.", 400, { bucket: bucketName, corsJson: bucket.corsJson });
+            }
+            const [postAkid, postDateStamp, postRegion] = credParts as [string, string, string, string, string];
+            if (!postDate.startsWith(postDateStamp)) {
+              return errorResp("InvalidArgument", "X-Amz-Date does not match X-Amz-Credential date stamp.", 400, { bucket: bucketName, corsJson: bucket.corsJson });
+            }
+            const postCred = await resolveS3Credential({
+              db,
+              masterEncryptionKey: opts.masterEncryptionKey,
+              accessKeyId: postAkid,
+            });
+            if (!postCred) {
+              return errorResp("InvalidAccessKeyId", "The AWS Access Key Id you provided does not exist in our records.", 403, { bucket: bucketName, corsJson: bucket.corsJson });
+            }
+            const signingKey = await deriveSigV4SigningKey(postCred.secretAccessKey, postDateStamp, postRegion, "s3");
+            const expectedSig = await hmacSha256Hex(signingKey, policyB64);
+            if (!timingSafeEqualString(expectedSig, postSig.toLowerCase())) {
+              return errorResp("SignatureDoesNotMatch", "The request signature we calculated does not match the signature you provided.", 403, { bucket: bucketName, corsJson: bucket.corsJson });
+            }
+            cred = postCred;
+
+            let policyDoc: { expiration?: string; conditions?: unknown[] };
+            try {
+              policyDoc = JSON.parse(new TextDecoder().decode(base64ToBytes(policyB64)));
+            } catch {
+              return errorResp("InvalidPolicyDocument", "Invalid base64 JSON POST policy.", 400, { bucket: bucketName, corsJson: bucket.corsJson });
+            }
+            if (!policyDoc.expiration || Number.isNaN(Date.parse(policyDoc.expiration)) || Date.parse(policyDoc.expiration) < Date.now()) {
+              return errorResp("AccessDenied", "Invalid according to Policy: Policy expired.", 403, { bucket: bucketName, corsJson: bucket.corsJson });
+            }
+
+            const fileSize = fileToStore.size;
+            const lookupField = (name: string): string => {
+              const lower = name.toLowerCase();
+              if (lower === "bucket") return bucket.name;
+              if (lower === "key") return objectKey;
+              return fields.get(lower) ?? "";
+            };
+
+            for (const cond of policyDoc.conditions ?? []) {
+              if (Array.isArray(cond)) {
+                const op = String(cond[0] ?? "").toLowerCase();
+                if (op === "content-length-range") {
+                  const minLen = Number(cond[1] ?? 0);
+                  const maxLen = Number(cond[2] ?? Number.MAX_SAFE_INTEGER);
+                  if (fileSize < minLen) {
+                    return errorResp("EntityTooSmall", "Your proposed upload is smaller than the minimum allowed size.", 400, { bucket: bucketName, corsJson: bucket.corsJson });
+                  }
+                  if (fileSize > maxLen) {
+                    return errorResp("EntityTooLarge", "Your proposed upload exceeds the maximum allowed size.", 400, { bucket: bucketName, corsJson: bucket.corsJson });
+                  }
+                } else if (op === "eq") {
+                  const fieldName = String(cond[1] ?? "").replace(/^\$/, "");
+                  const expectedVal = String(cond[2] ?? "");
+                  if (lookupField(fieldName) !== expectedVal) {
+                    return errorResp("AccessDenied", `Invalid according to Policy: Policy Condition failed: eq ${fieldName}`, 403, { bucket: bucketName, corsJson: bucket.corsJson });
+                  }
+                } else if (op === "starts-with") {
+                  const fieldName = String(cond[1] ?? "").replace(/^\$/, "");
+                  const prefixVal = String(cond[2] ?? "");
+                  if (!lookupField(fieldName).startsWith(prefixVal)) {
+                    return errorResp("AccessDenied", `Invalid according to Policy: Policy Condition failed: starts-with ${fieldName}`, 403, { bucket: bucketName, corsJson: bucket.corsJson });
+                  }
+                }
+              } else if (cond && typeof cond === "object") {
+                for (const [k, v] of Object.entries(cond as Record<string, unknown>)) {
+                  if (lookupField(k) !== String(v ?? "")) {
+                    return errorResp("AccessDenied", `Invalid according to Policy: Policy Condition failed: ${k}`, 403, { bucket: bucketName, corsJson: bucket.corsJson });
+                  }
+                }
+              }
+            }
+          }
+
+          if (!authorizeBucket(bucket, "write", "s3:PutObject", objectKey)) {
+            return errorResp("AccessDenied", "Access Denied", 403, { bucket: bucketName, key: objectKey, corsJson: bucket.corsJson });
+          }
+
+          const fileBytes = new Uint8Array(await fileToStore.arrayBuffer());
+          const formMeta: Record<string, string> = {};
+          for (const [k, v] of fields.entries()) {
+            if (k.startsWith("x-amz-meta-")) formMeta[k.slice("x-amz-meta-".length)] = v.trim();
+          }
+          const rawFormCt = fields.get("content-type") || (fileToStore.type ? fileToStore.type : null);
+          const putRes = await opts.engine.putObject({
+            bucket,
+            key: objectKey,
+            body: fileBytes,
+            contentType: resolveStreamingContentType(objectKey, rawFormCt),
+            contentEncoding: fields.get("content-encoding") ?? null,
+            contentDisposition: fields.get("content-disposition") ?? null,
+            contentLanguage: fields.get("content-language") ?? null,
+            cacheControl: fields.get("cache-control") ?? null,
+            expiresHeader: fields.get("expires") ?? null,
+            metadata: formMeta,
+            tags: parseTagHeader(fields.get("x-amz-tagging") ?? null),
+            sseAlgorithm: fields.get("x-amz-server-side-encryption") ?? null,
+          });
+
+          const h = baseHeaders();
+          applyBucketCorsHeaders(h, req, bucket.corsJson);
+          const loc = `${url.origin}/${bucket.name}/${objectKey}`;
+          h.set("etag", quoteEtag(putRes.etag));
+          h.set("location", loc);
+          if (putRes.versionId) h.set("x-amz-version-id", putRes.versionId);
+
+          const statusChoice = fields.get("success_action_status");
+          if (statusChoice === "201") {
+            const xml = `<?xml version="1.0" encoding="UTF-8"?><PostResponse><Location>${xmlEscape(loc)}</Location><Bucket>${xmlEscape(bucket.name)}</Bucket><Key>${xmlEscape(objectKey)}</Key><ETag>${xmlEscape(quoteEtag(putRes.etag))}</ETag></PostResponse>`;
+            return xmlResp(xml, 201, h);
+          }
+          if (statusChoice === "200") {
+            return new Response(null, { status: 200, headers: h });
+          }
+          return new Response(null, { status: 204, headers: h });
+        }
+
         // ListMultipartUploads: GET /{bucket}?uploads
         if (method === "GET" && sp.has("uploads")) {
           if (!authorizeBucket(bucket, "list", "s3:ListBucketMultipartUploads")) {
@@ -1049,7 +1247,7 @@ export function createS3Handler(opts: S3GatewayOptions) {
           bucket,
           key,
           initiatorUserId: cred?.userId,
-          contentType: req.headers.get("content-type") ?? "application/octet-stream",
+          contentType: resolveStreamingContentType(key, req.headers.get("content-type")),
           contentEncoding: stripAwsChunkedEncoding(req.headers.get("content-encoding")),
           contentDisposition: req.headers.get("content-disposition"),
           contentLanguage: req.headers.get("content-language"),
@@ -1353,7 +1551,7 @@ export function createS3Handler(opts: S3GatewayOptions) {
           bucket,
           key,
           body,
-          contentType: req.headers.get("content-type") ?? "application/octet-stream",
+          contentType: resolveStreamingContentType(key, req.headers.get("content-type")),
           contentEncoding: cleanContentEncoding,
           contentDisposition: req.headers.get("content-disposition"),
           contentLanguage: req.headers.get("content-language"),
@@ -1435,16 +1633,19 @@ export function createS3Handler(opts: S3GatewayOptions) {
         }
         if (cond.status === 304) {
           const h = baseHeaders();
+          applyBucketCorsHeaders(h, req, bucket.corsJson, true);
           h.set("etag", quoteEtag(version.etag));
           h.set("last-modified", formatHttpDate(version.createdAt));
+          h.set("accept-ranges", "bytes");
           if (version.cacheControl) h.set("cache-control", version.cacheControl);
           return new Response(null, { status: 304, headers: h });
         }
 
         // Range parsing + RFC 9110 If-Range validator (critical for Safari/Chrome/VLC/MPV timestamp seeking!)
+        const rawRangeHeader = req.headers.get("range");
         const ifRangeMatches = evaluateIfRange(req.headers, version.etag, version.createdAt);
         const rangeRes = ifRangeMatches
-          ? parseHttpRangeHeader(req.headers.get("range"), version.size)
+          ? parseHttpRangeHeader(rawRangeHeader, version.size)
           : ({ kind: "none" } as const);
         if (rangeRes.kind === "unsatisfiable") {
           return errorResp("InvalidRange", "The requested range is not satisfiable", 416, {
@@ -1452,8 +1653,10 @@ export function createS3Handler(opts: S3GatewayOptions) {
             key,
             extra: {
               ActualObjectSize: String(version.size),
-              RangeRequested: req.headers.get("range") ?? "",
+              RangeRequested: rawRangeHeader ?? "",
             },
+            extraHeaders: { "content-range": `bytes */${version.size}` },
+            corsJson: bucket.corsJson,
           });
         }
 
@@ -1461,7 +1664,7 @@ export function createS3Handler(opts: S3GatewayOptions) {
         const sseC = parseSseCustomerHeaders(req.headers);
 
         const h = baseHeaders();
-        applyBucketCorsHeaders(h, req, bucket.corsJson);
+        applyBucketCorsHeaders(h, req, bucket.corsJson, true);
         h.set("accept-ranges", "bytes");
         h.set("etag", quoteEtag(version.etag));
         h.set("last-modified", formatHttpDate(version.createdAt));
@@ -1490,7 +1693,7 @@ export function createS3Handler(opts: S3GatewayOptions) {
         if (tagCount > 0) h.set("x-amz-tagging-count", String(tagCount));
 
         // Echo full-object checksums ONLY when client sends x-amz-checksum-mode: ENABLED AND response is NOT a partial byte range!
-        if (req.headers.get("x-amz-checksum-mode")?.toUpperCase() === "ENABLED" && rangeRes.kind !== "range") {
+        if (req.headers.get("x-amz-checksum-mode")?.toUpperCase() === "ENABLED" && rangeRes.kind !== "range" && !partNumber) {
           const checksums = JSON.parse(version.checksumsJson || "{}") as Record<string, string>;
           for (const [algo, val] of Object.entries(checksums)) {
             h.set(`x-amz-checksum-${algo.toLowerCase()}`, val);
@@ -1498,11 +1701,45 @@ export function createS3Handler(opts: S3GatewayOptions) {
           if (version.checksumType) h.set("x-amz-checksum-type", version.checksumType);
         }
 
+        // Compute effective range — including adaptive CF-Free sliding 206 window for open-ended media Range: bytes=N-
+        let effectiveRange: { start: number; endInclusive: number } | null = null;
+        if (rangeRes.kind === "range") {
+          let endInclusive = rangeRes.endInclusive;
+          const isOpenEnded = Boolean(rawRangeHeader && /bytes=\d+-\s*$/i.test(rawRangeHeader.trim()));
+          if (isOpenEnded && isStreamableMediaKey(key, resolvedCt)) {
+            let windowCap = opts.openRangeWindowBytes;
+            if (
+              windowCap === undefined &&
+              (opts.deploymentProfile === "cloudflare-free" || opts.deploymentProfile === "cloudflare-free-r2")
+            ) {
+              const activeNodes = await db
+                .select({ id: schema.processorNodes.id })
+                .from(schema.processorNodes)
+                .where(eq(schema.processorNodes.enabled, true))
+                .limit(1);
+              if (activeNodes.length === 0) {
+                windowCap = S3_CF_FREE_MEDIA_RANGE_WINDOW_BYTES;
+              }
+            }
+            if (windowCap && endInclusive - rangeRes.start + 1 > windowCap) {
+              endInclusive = Math.min(version.size - 1, rangeRes.start + windowCap - 1);
+            }
+          }
+          effectiveRange = { start: rangeRes.start, endInclusive };
+        }
+
         if (method === "HEAD") {
-          if (rangeRes.kind === "range") {
-            const len = rangeRes.endInclusive - rangeRes.start + 1;
+          if (effectiveRange) {
+            const len = effectiveRange.endInclusive - effectiveRange.start + 1;
             h.set("content-length", String(len));
-            h.set("content-range", `bytes ${rangeRes.start}-${rangeRes.endInclusive}/${version.size}`);
+            h.set("content-range", `bytes ${effectiveRange.start}-${effectiveRange.endInclusive}/${version.size}`);
+            return new Response(null, { status: 206, headers: h });
+          }
+          if (partNumber) {
+            const partRange = await opts.engine.resolvePartByteRange(version, partNumber);
+            const len = partRange.endInclusive - partRange.start + 1;
+            h.set("content-length", String(len));
+            h.set("content-range", `bytes ${partRange.start}-${partRange.endInclusive}/${version.size}`);
             return new Response(null, { status: 206, headers: h });
           }
           h.set("content-length", String(version.size));
@@ -1512,7 +1749,7 @@ export function createS3Handler(opts: S3GatewayOptions) {
         const read = await opts.engine.readObjectStream({
           bucket,
           version,
-          range: rangeRes.kind === "range" ? { start: rangeRes.start, endInclusive: rangeRes.endInclusive } : null,
+          range: effectiveRange,
           partNumber,
           sseCustomerKey: sseC?.key ?? null,
           sseCustomerKeyMd5: sseC ? (sseC.md5 || (await md5Base64(sseC.key))) : null,

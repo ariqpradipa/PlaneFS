@@ -38,6 +38,7 @@ import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import {
   applySqliteSchemaSync,
   createS3AccessKeyRecord,
+  createS3Handler,
   createTelefsApp,
   decodeAwsChunkedPayload,
   hmacSha256Hex,
@@ -62,6 +63,7 @@ let transport: MemoryTelegramTransport;
 let accessKeyId: string;
 let secretAccessKey: string;
 let sqlite: Database;
+let engineRef: ReturnType<typeof createTelefsApp>["engine"];
 
 describe("Full S3 Protocol Compatibility Suite (@aws-sdk/client-s3 v3 2025/2026 + Wire Contracts)", () => {
   beforeAll(async () => {
@@ -72,7 +74,7 @@ describe("Full S3 Protocol Compatibility Suite (@aws-sdk/client-s3 v3 2025/2026 
     transport = new MemoryTelegramTransport({ maxChunkBytes: 64 * 1024 });
 
     let baseUrlHolder = "http://127.0.0.1:0";
-    const { app } = createTelefsApp({
+    const { app, engine } = createTelefsApp({
       db,
       dialect: "sqlite",
       authSchema: sqliteSchema.authSchemaSqlite,
@@ -100,6 +102,7 @@ describe("Full S3 Protocol Compatibility Suite (@aws-sdk/client-s3 v3 2025/2026 
       },
       transport,
     });
+    engineRef = engine;
 
     server = Bun.serve({
       hostname: "127.0.0.1",
@@ -498,6 +501,221 @@ describe("Full S3 Protocol Compatibility Suite (@aws-sdk/client-s3 v3 2025/2026 
     );
     const part2Bytes = await part2Res.Body!.transformToByteArray();
     expect(part2Bytes.length).toBe(100 * 1024);
+  });
+
+  it("supports all media formats, video/audio seeking, HEAD partNumber, 416 Content-Range, 304/CORS/CORP, and SigV4 Presigned POST natively in S3", async () => {
+    await s3.send(new CreateBucketCommand({ Bucket: "media-s3" }));
+
+    // 1. Upload diverse media (image, video, audio, HLS, PDF, 3D model, font, subtitle, RAW) without explicit Content-Type
+    const pngBytes = Uint8Array.from([
+      137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 31, 21,
+      196, 137, 0, 0, 0, 10, 73, 68, 65, 84, 120, 156, 99, 0, 1, 0, 0, 5, 0, 1, 13, 10, 45, 180, 0, 0, 0, 0, 73, 69,
+      78, 68, 174, 66, 96, 130,
+    ]);
+    const mediaSamples: Array<{ key: string; expectedMime: string; bytes: Uint8Array }> = [
+      { key: "photos/hero.png", expectedMime: "image/png", bytes: pngBytes },
+      { key: "photos/hdr.avif", expectedMime: "image/avif", bytes: randomBytes(2048) },
+      { key: "photos/vector.svg", expectedMime: "image/svg+xml", bytes: new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"/>') },
+      { key: "photos/iphone.heic", expectedMime: "image/heic", bytes: randomBytes(1024) },
+      { key: "photos/camera.dng", expectedMime: "image/x-adobe-dng", bytes: randomBytes(1024) },
+      { key: "audio/track.flac", expectedMime: "audio/flac", bytes: randomBytes(80 * 1024) },
+      { key: "hls/master.m3u8", expectedMime: "application/vnd.apple.mpegurl", bytes: new TextEncoder().encode("#EXTM3U\nseg.m4s\n") },
+      { key: "docs/guide.pdf", expectedMime: "application/pdf", bytes: new TextEncoder().encode("%PDF-1.7\n%%EOF\n") },
+      { key: "models/scene.glb", expectedMime: "model/gltf-binary", bytes: new TextEncoder().encode("glTF-BIN") },
+      { key: "fonts/sans.woff2", expectedMime: "font/woff2", bytes: randomBytes(512) },
+      { key: "subs/en.vtt", expectedMime: "text/vtt; charset=utf-8", bytes: new TextEncoder().encode("WEBVTT\n\n") },
+    ];
+
+    for (const item of mediaSamples) {
+      await s3.send(new PutObjectCommand({ Bucket: "media-s3", Key: item.key, Body: item.bytes }));
+      const head = await s3.send(new HeadObjectCommand({ Bucket: "media-s3", Key: item.key }));
+      expect(head.ContentType).toBe(item.expectedMime);
+      expect(head.AcceptRanges).toBe("bytes");
+    }
+
+    // 2. Multi-chunk 4K-style video via S3 Multipart Upload + HEAD ?partNumber=2 + Timestamp Seeking + If-Range + 416 Content-Range
+    const vidPart1 = randomBytes(5 * 1024 * 1024);
+    const vidPart2 = randomBytes(256 * 1024);
+    const mpInit = await s3.send(new CreateMultipartUploadCommand({ Bucket: "media-s3", Key: "movies/film.mp4" }));
+    const mp1 = await s3.send(
+      new UploadPartCommand({ Bucket: "media-s3", Key: "movies/film.mp4", UploadId: mpInit.UploadId!, PartNumber: 1, Body: vidPart1 }),
+    );
+    const mp2 = await s3.send(
+      new UploadPartCommand({ Bucket: "media-s3", Key: "movies/film.mp4", UploadId: mpInit.UploadId!, PartNumber: 2, Body: vidPart2 }),
+    );
+    await s3.send(
+      new CompleteMultipartUploadCommand({
+        Bucket: "media-s3",
+        Key: "movies/film.mp4",
+        UploadId: mpInit.UploadId!,
+        MultipartUpload: { Parts: [{ PartNumber: 1, ETag: mp1.ETag }, { PartNumber: 2, ETag: mp2.ETag }] },
+      }),
+    );
+
+    const headVid = await s3.send(new HeadObjectCommand({ Bucket: "media-s3", Key: "movies/film.mp4" }));
+    expect(headVid.ContentType).toBe("video/mp4");
+    expect(headVid.PartsCount).toBe(2);
+
+    // HEAD ?partNumber=2 MUST return 206 Partial Content with exact part length & Content-Range!
+    const headPart2Url = await getSignedUrl(
+      s3,
+      new HeadObjectCommand({ Bucket: "media-s3", Key: "movies/film.mp4", PartNumber: 2 }),
+      { expiresIn: 120 },
+    );
+    const headPart2Res = await fetch(headPart2Url, { method: "HEAD" });
+    expect(headPart2Res.status).toBe(206);
+    expect(headPart2Res.headers.get("content-length")).toBe(String(vidPart2.length));
+    expect(headPart2Res.headers.get("content-range")).toBe(
+      `bytes ${vidPart1.length}-${vidPart1.length + vidPart2.length - 1}/${vidPart1.length + vidPart2.length}`,
+    );
+
+    // Presigned S3 GET URL: suffix moov seek, mid-file If-Range seek, stale If-Range fallback, 416 Content-Range, & CORS/CORP/CSP!
+    const vidUrl = await getSignedUrl(
+      s3,
+      new GetObjectCommand({
+        Bucket: "media-s3",
+        Key: "movies/film.mp4",
+        ResponseContentDisposition: 'inline; filename="film.mp4"',
+        ResponseCacheControl: "private, max-age=3600",
+      }),
+      { expiresIn: 300 },
+    );
+    const totalVidLen = vidPart1.length + vidPart2.length;
+
+    // MP4 moov tail seek via S3 Presigned URL touches ONLY 1 chunk!
+    const dlBefore = transport.downloadCount;
+    const moovRes = await fetch(vidUrl, {
+      headers: { Range: "bytes=-32768", Origin: "https://player.example.com" },
+    });
+    expect(moovRes.status).toBe(206);
+    expect(moovRes.headers.get("content-type")).toBe("video/mp4");
+    expect(moovRes.headers.get("content-disposition")).toContain("inline");
+    expect(moovRes.headers.get("access-control-allow-origin")).toBe("*");
+    expect(moovRes.headers.get("access-control-expose-headers")).toContain("Content-Range");
+    expect(moovRes.headers.get("cross-origin-resource-policy")).toBe("cross-origin");
+    expect(moovRes.headers.get("content-security-policy")).toContain("font-src 'self' data:");
+    expect(new Uint8Array(await moovRes.arrayBuffer())).toEqual(vidPart2.subarray(vidPart2.length - 32768));
+    expect(transport.downloadCount - dlBefore).toBe(1);
+
+    // Matching If-Range seek -> 206
+    const seekRes = await fetch(vidUrl, {
+      headers: { Range: "bytes=100000-165535", "If-Range": headVid.ETag! },
+    });
+    expect(seekRes.status).toBe(206);
+    expect(new Uint8Array(await seekRes.arrayBuffer())).toEqual(vidPart1.subarray(100000, 165536));
+
+    // Stale If-Range -> falls back to full 200 OK (entire 5.25 MiB movie!)
+    const staleIfRange = await fetch(vidUrl, {
+      headers: { Range: "bytes=0-100", "If-Range": '"wrong-etag"' },
+    });
+    expect(staleIfRange.status).toBe(200);
+    expect(staleIfRange.headers.get("content-range")).toBeNull();
+    const staleBody = new Uint8Array(await staleIfRange.arrayBuffer());
+    expect(staleBody.length).toBe(totalVidLen);
+    expect(staleBody.subarray(0, 64)).toEqual(vidPart1.subarray(0, 64));
+    expect(staleBody.subarray(totalVidLen - 64)).toEqual(vidPart2.subarray(vidPart2.length - 64));
+
+    // Out-of-bounds Range -> 416 InvalidRange WITH RFC 9110 Content-Range: bytes */<total> header!
+    const oobRes = await fetch(vidUrl, { headers: { Range: "bytes=999999999-" } });
+    expect(oobRes.status).toBe(416);
+    expect(oobRes.headers.get("content-range")).toBe(`bytes */${totalVidLen}`);
+
+    // 304 Not Modified on Presigned Image GET preserves CORS headers!
+    const imgUrl = await getSignedUrl(s3, new GetObjectCommand({ Bucket: "media-s3", Key: "photos/hero.png" }), { expiresIn: 120 });
+    const imgFirst = await fetch(imgUrl, { headers: { Origin: "https://gallery.example.com" } });
+    expect(imgFirst.status).toBe(200);
+    expect(imgFirst.headers.get("content-type")).toBe("image/png");
+    expect(imgFirst.headers.get("access-control-allow-origin")).toBe("*");
+    const img304 = await fetch(imgUrl, {
+      headers: { "If-None-Match": imgFirst.headers.get("etag")!, Origin: "https://gallery.example.com" },
+    });
+    expect(img304.status).toBe(304);
+    expect(img304.headers.get("access-control-allow-origin")).toBe("*");
+
+    // 3. Browser Direct Upload via S3 SigV4 Presigned POST (POST /{bucket} multipart/form-data)!
+    const dateStamp = "20261228";
+    const amzDate = `${dateStamp}T120000Z`;
+    const credential = `${accessKeyId}/${dateStamp}/us-east-1/s3/aws4_request`;
+    const policyJson = JSON.stringify({
+      expiration: new Date(Date.now() + 10 * 60 * 1000).toISOString(),
+      conditions: [
+        { bucket: "media-s3" },
+        ["starts-with", "$key", "uploads/"],
+        ["content-length-range", 1, 1024 * 1024],
+        { "x-amz-algorithm": "AWS4-HMAC-SHA256" },
+        { "x-amz-credential": credential },
+        { "x-amz-date": amzDate },
+      ],
+    });
+    const policyB64 = Buffer.from(policyJson, "utf8").toString("base64");
+    const signingKey = await deriveSigV4SigningKey(secretAccessKey, dateStamp, "us-east-1", "s3");
+    const postSig = await hmacSha256Hex(signingKey, policyB64);
+
+    const form = new FormData();
+    form.set("key", "uploads/${filename}");
+    form.set("policy", policyB64);
+    form.set("X-Amz-Algorithm", "AWS4-HMAC-SHA256");
+    form.set("X-Amz-Credential", credential);
+    form.set("X-Amz-Date", amzDate);
+    form.set("X-Amz-Signature", postSig);
+    form.set("success_action_status", "201");
+    form.set("x-amz-meta-source", "browser-post");
+    form.set("file", new File([pngBytes], "avatar.png", { type: "application/octet-stream" }));
+
+    const postRes = await fetch(`${endpoint}/media-s3`, { method: "POST", body: form });
+    expect(postRes.status).toBe(201);
+    const postXml = await postRes.text();
+    expect(postXml).toContain("<Key>uploads/avatar.png</Key>");
+
+    const uploadedAvatar = await s3.send(new GetObjectCommand({ Bucket: "media-s3", Key: "uploads/avatar.png" }));
+    expect(uploadedAvatar.ContentType).toBe("image/png");
+    expect(uploadedAvatar.Metadata?.source).toBe("browser-post");
+    expect(await uploadedAvatar.Body!.transformToByteArray()).toEqual(pngBytes);
+
+    // Tampered Presigned POST signature MUST be rejected with 403!
+    const badForm = new FormData();
+    badForm.set("key", "uploads/evil.png");
+    badForm.set("policy", policyB64);
+    badForm.set("X-Amz-Algorithm", "AWS4-HMAC-SHA256");
+    badForm.set("X-Amz-Credential", credential);
+    badForm.set("X-Amz-Date", amzDate);
+    badForm.set("X-Amz-Signature", "0".repeat(64));
+    badForm.set("file", new File([pngBytes], "evil.png"));
+    const badPostRes = await fetch(`${endpoint}/media-s3`, { method: "POST", body: badForm });
+    expect(badPostRes.status).toBe(403);
+
+    // 4. Cloudflare Free S3 Presigned GET open-ended `Range: bytes=0-` adaptive sliding 206 window!
+    const cfFreeS3Handler = createS3Handler({
+      engine: engineRef,
+      masterEncryptionKey: MASTER_KEY,
+      region: "us-east-1",
+      deploymentProfile: "cloudflare-free",
+      openRangeWindowBytes: 1024 * 1024, // 1 MiB window test on 5.25 MiB video
+    });
+    const cfFreeServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: (req) => cfFreeS3Handler({ req: { raw: req } } as any),
+    });
+    try {
+      const cfFreeS3 = new S3Client({
+        region: "us-east-1",
+        endpoint: `http://127.0.0.1:${cfFreeServer.port}`,
+        forcePathStyle: true,
+        credentials: { accessKeyId, secretAccessKey },
+      });
+      const cfVidUrl = await getSignedUrl(
+        cfFreeS3,
+        new GetObjectCommand({ Bucket: "media-s3", Key: "movies/film.mp4" }),
+        { expiresIn: 120 },
+      );
+      const win1 = await fetch(cfVidUrl, { headers: { Range: "bytes=0-" } });
+      expect(win1.status).toBe(206);
+      expect(win1.headers.get("content-range")).toBe(`bytes 0-${1024 * 1024 - 1}/${totalVidLen}`);
+      expect(new Uint8Array(await win1.arrayBuffer())).toEqual(vidPart1.subarray(0, 1024 * 1024));
+    } finally {
+      cfFreeServer.stop(true);
+    }
   });
 
   it("maps Telegram FloodWait cleanly to S3 503 SlowDown + Retry-After header", async () => {

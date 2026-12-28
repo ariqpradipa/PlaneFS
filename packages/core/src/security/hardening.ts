@@ -359,12 +359,16 @@ export function applyHttpSecurityHeaders(res: Response, req: Request): void {
       }
     }
   } else {
-    // S3 Data Plane: block script execution on untrusted uploaded files opened directly in a browser
+    // S3 Data Plane: allow cross-origin asset embedding (<img>/<video>/<audio>/<font>/3D/PDF)
+    // while strictly blocking script execution on untrusted uploaded files opened directly in a browser
+    if (!h.has("cross-origin-resource-policy")) {
+      h.set("cross-origin-resource-policy", "cross-origin");
+    }
     const ct = (h.get("content-type") ?? "").toLowerCase();
     if (!ct.includes("application/xml") && !h.has("content-security-policy")) {
       h.set(
         "content-security-policy",
-        "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; media-src 'self'; object-src 'self'",
+        "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; media-src 'self'; font-src 'self' data:; object-src 'self'",
       );
     }
   }
