@@ -1,0 +1,128 @@
+# TeleFS Self-Hosted Full Stack
+# Default (SQLite + local LRU disk cache + Rust engine):
+#   docker compose up -d
+# With PostgreSQL and/or Redis:
+#   docker compose --profile postgres --profile redis up -d
+# With Local Telegram Bot API (2,000 MB chunks):
+#   docker compose --profile local-bot-api up -d
+
+services:
+  telefs:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    image: ${TELEFS_IMAGE:-ghcr.io/telefs/telefs:latest}
+    restart: unless-stopped
+    ports:
+      - "${TELEFS_PORT:-9000}:9000"
+    environment:
+      NODE_ENV: production
+      HOST: "0.0.0.0"
+      PORT: "9000"
+      BETTER_AUTH_SECRET: "${BETTER_AUTH_SECRET:?Set BETTER_AUTH_SECRET (openssl rand -hex 32)}"
+      BETTER_AUTH_URL: "${BETTER_AUTH_URL:-http://localhost:9000}"
+      MASTER_ENCRYPTION_KEY: "${MASTER_ENCRYPTION_KEY:?Set MASTER_ENCRYPTION_KEY (openssl rand -hex 32)}"
+      SQLITE_PATH: "${SQLITE_PATH:-/app/data/telefs.db}"
+      DATABASE_URL: "${DATABASE_URL:-}"
+      REDIS_URL: "${REDIS_URL:-}"
+      LOCAL_CACHE_DIR: "/app/data/cache"
+      LOCAL_CACHE_MAX_BYTES: "${LOCAL_CACHE_MAX_BYTES:-1073741824}"
+      S3_REGION: "${S3_REGION:-us-east-1}"
+      S3_BASE_DOMAINS: "${S3_BASE_DOMAINS:-localhost:9000}"
+      TELEFS_TRANSPORT_MODE: "${TELEFS_TRANSPORT_MODE:-telegram}"
+      TELEFS_ENGINE_URL: "${TELEFS_ENGINE_URL:-http://telefs-engine:8080}"
+      TELEFS_PASSWORD_ALGO: "${TELEFS_PASSWORD_ALGO:-pbkdf2}"
+    volumes:
+      - telefs_data:/app/data
+    depends_on:
+      telefs-engine:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - telefs_net
+
+  telefs-engine:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.engine
+    image: ${TELEFS_ENGINE_IMAGE:-ghcr.io/telefs/telefs-engine:latest}
+    restart: unless-stopped
+    environment:
+      TELEFS_ENGINE_HOST: "0.0.0.0"
+      TELEFS_ENGINE_PORT: "8080"
+      TELEFS_ENGINE_MODE: "${TELEFS_ENGINE_MODE:-telegram}"
+      TELEFS_JWKS_URL: "${TELEFS_JWKS_URL:-http://telefs:9000/_telefs/api/auth/jwks}"
+      TELEGRAM_API_BASE: "${TELEGRAM_API_BASE:-https://api.telegram.org}"
+      TELEFS_MAX_BODY_BYTES: "${TELEFS_MAX_BODY_BYTES:-536870912}"
+      RUST_LOG: "${RUST_LOG:-telefs_engine=info,tower_http=info}"
+    expose:
+      - "8080"
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - telefs_net
+
+  postgres:
+    image: postgres:17-alpine
+    profiles: ["postgres"]
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: "${POSTGRES_DB:-telefs}"
+      POSTGRES_USER: "${POSTGRES_USER:-telefs}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-telefs-change-me}"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-telefs} -d ${POSTGRES_DB:-telefs}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - telefs_net
+
+  redis:
+    image: redis:7-alpine
+    profiles: ["redis"]
+    restart: unless-stopped
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    networks:
+      - telefs_net
+
+  local-bot-api:
+    image: aiogram/telegram-bot-api:latest
+    profiles: ["local-bot-api"]
+    restart: unless-stopped
+    environment:
+      TELEGRAM_API_ID: "${TELEGRAM_API_ID:-}"
+      TELEGRAM_API_HASH: "${TELEGRAM_API_HASH:-}"
+      TELEGRAM_LOCAL: "1"
+    volumes:
+      - bot_api_data:/var/lib/telegram-bot-api
+    expose:
+      - "8081"
+    networks:
+      - telefs_net
+
+volumes:
+  telefs_data:
+  postgres_data:
+  redis_data:
+  bot_api_data:
+
+networks:
+  telefs_net:
+    driver: bridge

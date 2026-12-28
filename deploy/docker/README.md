@@ -1,0 +1,61 @@
+# TeleFS — Self-Hosted Docker Stack
+
+Run the entire TeleFS control plane, S3 API, Admin Console, and high-throughput Rust `telefs-engine` (with `ffmpeg` thumbnails & Reed-Solomon erasure coding) on any Linux server, NAS, or VPS.
+
+## Quickstart (SQLite + Local LRU Cache + Rust Engine)
+
+```bash
+# 1. Create a .env file in deploy/docker/
+cd deploy/docker
+cat > .env <<EOF
+BETTER_AUTH_SECRET=$(openssl rand -hex 32)
+MASTER_ENCRYPTION_KEY=$(openssl rand -hex 32)
+BETTER_AUTH_URL=http://localhost:9000
+S3_BASE_DOMAINS=localhost:9000
+EOF
+
+# 2. Build and start TeleFS + Rust engine
+docker compose up -d --build
+
+# 3. Open the Admin Console & First-Run Setup Wizard
+open http://localhost:9000/_telefs/
+```
+
+## Optional Production Profiles
+
+### PostgreSQL + Redis
+Enable PostgreSQL for multi-node HA metadata and Redis for Better Auth secondary session storage:
+
+```bash
+# Add to deploy/docker/.env:
+# DATABASE_URL=postgres://telefs:telefs-change-me@postgres:5432/telefs
+# REDIS_URL=redis://redis:6379
+docker compose --profile postgres --profile redis up -d
+```
+
+### Local Telegram Bot API (2,000 MB Chunks)
+Bypass Telegram Cloud Bot API's 20 MB download cap by running a local Bot API server alongside `telefs-engine`:
+
+```bash
+# Add to deploy/docker/.env:
+# TELEGRAM_API_ID=12345678
+# TELEGRAM_API_HASH=your_api_hash
+# TELEGRAM_API_BASE=http://local-bot-api:8081
+docker compose --profile local-bot-api up -d
+```
+
+## Seamless Cloudflare <-> Docker Migration
+
+Because `TELEFS_PASSWORD_ALGO=pbkdf2` (default) and `TFENC1` envelope encryption are 100% identical across Cloudflare Workers and Docker:
+
+```bash
+# Export portable metadata from your existing deployment
+bun apps/cli/src/index.ts export-meta --url https://old.example.com --out backup.json
+
+# Import into the new host (reuse the same MASTER_ENCRYPTION_KEY — zero Telegram re-uploads!)
+bun apps/cli/src/index.ts import-meta --url https://new.example.com --in backup.json
+```
+
+## Reverse Proxy (Virtual-Hosted S3 Buckets)
+
+Point both `storage.example.com` and `*.storage.example.com` to port `9000`, forwarding `Host`, `X-Forwarded-Proto`, and `X-Forwarded-For`, and disable proxy request buffering (`proxy_request_buffering off;` in Nginx) for streaming S3 uploads.

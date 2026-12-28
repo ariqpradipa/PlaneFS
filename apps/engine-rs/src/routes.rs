@@ -1,0 +1,606 @@
+//! Axum HTTP router for `telefs-engine`: health, chunk streaming (PUT/GET Range/DELETE),
+//! bot probing, Reed-Solomon erasure coding, and ffmpeg/SVG/PNG thumbnail generation.
+
+use axum::body::Body;
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::middleware;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
+use base64::Engine as _;
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::sync::Arc;
+use std::time::Instant;
+use tower_http::cors::{Any, CorsLayer};
+use tower_http::trace::TraceLayer;
+
+use crate::auth::{require_auth, JwksVerifier};
+use crate::erasure::{encode_stripe, reconstruct_stripe};
+use crate::telegram::{EngineMode, TelegramEngine, TelegramError};
+
+pub struct AppState {
+    pub auth: Arc<JwksVerifier>,
+    pub telegram: Arc<TelegramEngine>,
+    pub started_at: Instant,
+    pub max_body_bytes: usize,
+    pub ffmpeg_available: bool,
+}
+
+impl AppState {
+    pub fn new(
+        auth: Arc<JwksVerifier>,
+        telegram: Arc<TelegramEngine>,
+        max_body_bytes: usize,
+    ) -> Arc<Self> {
+        let ffmpeg_available = detect_ffmpeg();
+        Arc::new(Self {
+            auth,
+            telegram,
+            started_at: Instant::now(),
+            max_body_bytes,
+            ffmpeg_available,
+        })
+    }
+}
+
+fn detect_ffmpeg() -> bool {
+    std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+pub fn build_router(state: Arc<AppState>) -> Router {
+    let protected = Router::new()
+        .route("/v1/chunks", put(upload_chunk))
+        .route(
+            "/v1/chunks/{chat_id}/{message_id}",
+            get(download_chunk).delete(delete_chunk),
+        )
+        .route("/v1/bots/test", post(test_bot))
+        .route("/v1/erasure/encode", post(erasure_encode))
+        .route("/v1/erasure/reconstruct", post(erasure_reconstruct))
+        .route("/v1/thumbnails", post(generate_thumbnail))
+        .layer(middleware::from_fn_with_state(state.clone(), require_auth));
+
+    Router::new()
+        .route("/health", get(health))
+        .merge(protected)
+        .layer(DefaultBodyLimit::max(state.max_body_bytes))
+        .layer(
+            CorsLayer::new()
+                .allow_origin(Any)
+                .allow_methods(Any)
+                .allow_headers(Any),
+        )
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}
+
+async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let memory_mode = state.telegram.mode() == EngineMode::Memory;
+    Json(json!({
+        "ok": true,
+        "version": env!("CARGO_PKG_VERSION"),
+        "capabilities": {
+            "mtproto_ready": true,
+            "range_seek": true,
+            "reed_solomon": true,
+            "thumbnails": true,
+            "ffmpeg_available": state.ffmpeg_available,
+            "memory_mode": memory_mode
+        },
+        "uptime_secs": state.started_at.elapsed().as_secs()
+    }))
+}
+
+async fn upload_chunk(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let bot_token = header_str(&headers, "x-telefs-bot-token").unwrap_or_default();
+    let chat_id = header_str(&headers, "x-telefs-chat-id").unwrap_or_default();
+    let filename = header_str(&headers, "x-telefs-filename").unwrap_or("chunk.bin");
+
+    match state
+        .telegram
+        .upload_chunk(bot_token, chat_id, filename, body)
+        .await
+    {
+        Ok(receipt) => (StatusCode::OK, Json(receipt)).into_response(),
+        Err(err) => telegram_error_response(err),
+    }
+}
+
+async fn download_chunk(
+    State(state): State<Arc<AppState>>,
+    Path((chat_id, message_id)): Path<(String, i64)>,
+    headers: HeaderMap,
+) -> Response {
+    let bot_token = header_str(&headers, "x-telefs-bot-token").unwrap_or_default();
+    let file_id = header_str(&headers, "x-telefs-file-id");
+    let range_header = header_str(&headers, "range");
+
+    match state
+        .telegram
+        .download_chunk(bot_token, &chat_id, message_id, file_id, range_header)
+        .await
+    {
+        Ok(chunk) => {
+            let mut builder = Response::builder()
+                .header(header::CONTENT_TYPE, "application/octet-stream")
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(header::CONTENT_LENGTH, chunk.bytes.len());
+
+            if let Some(range) = chunk.range {
+                builder = builder.status(StatusCode::PARTIAL_CONTENT).header(
+                    header::CONTENT_RANGE,
+                    format!(
+                        "bytes {}-{}/{}",
+                        range.start, range.end_inclusive, chunk.total_size
+                    ),
+                );
+            } else {
+                builder = builder.status(StatusCode::OK);
+            }
+
+            builder
+                .body(Body::from(chunk.bytes))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        Err(err) => telegram_error_response(err),
+    }
+}
+
+async fn delete_chunk(
+    State(state): State<Arc<AppState>>,
+    Path((chat_id, message_id)): Path<(String, i64)>,
+    headers: HeaderMap,
+) -> Response {
+    let bot_token = header_str(&headers, "x-telefs-bot-token").unwrap_or_default();
+
+    match state
+        .telegram
+        .delete_chunk(bot_token, &chat_id, message_id)
+        .await
+    {
+        Ok(deleted) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "deleted": deleted })),
+        )
+            .into_response(),
+        Err(err) => telegram_error_response(err),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct TestBotBody {
+    token: Option<String>,
+}
+
+async fn test_bot(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> impl IntoResponse {
+    let token = header_str(&headers, "x-telefs-bot-token")
+        .map(str::to_string)
+        .or_else(|| {
+            serde_json::from_slice::<TestBotBody>(&body)
+                .ok()
+                .and_then(|b| b.token)
+        })
+        .unwrap_or_default();
+
+    let result = state.telegram.test_bot(&token).await;
+    (StatusCode::OK, Json(result))
+}
+
+#[derive(Debug, Deserialize)]
+struct ErasureEncodeRequest {
+    data_base64: String,
+    data_shards: usize,
+    parity_shards: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct ErasureEncodeResponse {
+    data_shards: usize,
+    parity_shards: usize,
+    original_size: usize,
+    shard_size: usize,
+    shards_base64: Vec<String>,
+}
+
+async fn erasure_encode(Json(req): Json<ErasureEncodeRequest>) -> Response {
+    let raw = match base64::engine::general_purpose::STANDARD.decode(&req.data_base64) {
+        Ok(b) => b,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("Invalid base64 payload: {e}") })),
+            )
+                .into_response();
+        }
+    };
+
+    match encode_stripe(&raw, req.data_shards, req.parity_shards) {
+        Ok(stripe) => {
+            let shards_base64 = stripe
+                .shards
+                .iter()
+                .map(|s| base64::engine::general_purpose::STANDARD.encode(s))
+                .collect();
+            (
+                StatusCode::OK,
+                Json(ErasureEncodeResponse {
+                    data_shards: stripe.data_shards,
+                    parity_shards: stripe.parity_shards,
+                    original_size: stripe.original_size,
+                    shard_size: stripe.shard_size,
+                    shards_base64,
+                }),
+            )
+                .into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ErasureReconstructRequest {
+    data_shards: usize,
+    parity_shards: usize,
+    original_size: usize,
+    shards_base64: Vec<Option<String>>,
+}
+
+#[derive(Debug, Serialize)]
+struct ErasureReconstructResponse {
+    original_size: usize,
+    data_base64: String,
+}
+
+async fn erasure_reconstruct(Json(req): Json<ErasureReconstructRequest>) -> Response {
+    let mut decoded_shards: Vec<Option<Vec<u8>>> = Vec::with_capacity(req.shards_base64.len());
+    for opt in req.shards_base64 {
+        match opt {
+            Some(b64) => match base64::engine::general_purpose::STANDARD.decode(&b64) {
+                Ok(bytes) => decoded_shards.push(Some(bytes)),
+                Err(e) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "error": format!("Invalid shard base64: {e}") })),
+                    )
+                        .into_response();
+                }
+            },
+            None => decoded_shards.push(None),
+        }
+    }
+
+    match reconstruct_stripe(
+        decoded_shards,
+        req.data_shards,
+        req.parity_shards,
+        req.original_size,
+    ) {
+        Ok(data) => (
+            StatusCode::OK,
+            Json(ErasureReconstructResponse {
+                original_size: data.len(),
+                data_base64: base64::engine::general_purpose::STANDARD.encode(&data),
+            }),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ThumbnailQuery {
+    filename: Option<String>,
+    content_type: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+    format: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ThumbnailJsonRequest {
+    filename: Option<String>,
+    content_type: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+    format: Option<String>,
+    data_base64: Option<String>,
+}
+
+async fn generate_thumbnail(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<ThumbnailQuery>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let is_json = header_str(&headers, "content-type")
+        .map(|ct| ct.contains("application/json"))
+        .unwrap_or(false);
+
+    let (filename, content_type, width, height, format, media_bytes) = if is_json {
+        let req = match serde_json::from_slice::<ThumbnailJsonRequest>(&body) {
+            Ok(r) => r,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!("Invalid thumbnail JSON: {e}") })),
+                )
+                    .into_response();
+            }
+        };
+        let raw = req
+            .data_base64
+            .as_deref()
+            .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
+            .unwrap_or_default();
+        (
+            req.filename.or(query.filename).unwrap_or_else(|| "object".to_string()),
+            req.content_type
+                .or(query.content_type)
+                .unwrap_or_else(|| "application/octet-stream".to_string()),
+            req.width.or(query.width).unwrap_or(320).clamp(32, 1280),
+            req.height.or(query.height).unwrap_or(180).clamp(32, 1280),
+            req.format.or(query.format).unwrap_or_else(|| "svg".to_string()),
+            raw,
+        )
+    } else {
+        (
+            query.filename.unwrap_or_else(|| "object".to_string()),
+            query
+                .content_type
+                .or_else(|| header_str(&headers, "x-telefs-content-type").map(str::to_string))
+                .unwrap_or_else(|| "application/octet-stream".to_string()),
+            query.width.unwrap_or(320).clamp(32, 1280),
+            query.height.unwrap_or(180).clamp(32, 1280),
+            query.format.unwrap_or_else(|| "svg".to_string()),
+            body.to_vec(),
+        )
+    };
+
+    // If ffmpeg is installed and raw media bytes were provided, attempt real frame extraction.
+    if state.ffmpeg_available && !media_bytes.is_empty() {
+        if let Some(png_bytes) = run_ffmpeg_thumbnail(&media_bytes, width, height).await {
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "image/png")
+                .header("x-telefs-thumbnail-engine", "ffmpeg")
+                .body(Body::from(png_bytes))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        }
+    }
+
+    if format.eq_ignore_ascii_case("png") {
+        let png = render_placeholder_png(width.min(256), height.min(256));
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "image/png")
+            .header("x-telefs-thumbnail-engine", "placeholder-png")
+            .body(Body::from(png))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+
+    let svg = render_placeholder_svg(&filename, &content_type, width, height);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "image/svg+xml; charset=utf-8")
+        .header("x-telefs-thumbnail-engine", "placeholder-svg")
+        .body(Body::from(svg))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn run_ffmpeg_thumbnail(input_bytes: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
+    let unique = rand::random::<u64>();
+    let dir = std::env::temp_dir();
+    let in_path = dir.join(format!("telefs_thumb_in_{unique}.bin"));
+    let out_path = dir.join(format!("telefs_thumb_out_{unique}.png"));
+
+    if tokio::fs::write(&in_path, input_bytes).await.is_err() {
+        return None;
+    }
+
+    let scale_filter = format!(
+        "scale='min({width},iw)':'min({height},ih)':force_original_aspect_ratio=decrease"
+    );
+    let status = tokio::process::Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "error", "-i"])
+        .arg(&in_path)
+        .args(["-frames:v", "1", "-vf", &scale_filter, "-f", "image2", "-vcodec", "png"])
+        .arg(&out_path)
+        .status()
+        .await
+        .ok();
+
+    let result = match status {
+        Some(s) if s.success() => tokio::fs::read(&out_path).await.ok(),
+        _ => None,
+    };
+
+    let _ = tokio::fs::remove_file(&in_path).await;
+    let _ = tokio::fs::remove_file(&out_path).await;
+    result.filter(|b| !b.is_empty())
+}
+
+fn render_placeholder_svg(filename: &str, content_type: &str, width: u32, height: u32) -> String {
+    let badge = content_type
+        .split('/')
+        .next()
+        .unwrap_or("file")
+        .to_ascii_uppercase();
+    let safe_name = escape_xml(filename);
+    let safe_ct = escape_xml(content_type);
+    format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#1e293b"/>
+    </linearGradient>
+  </defs>
+  <rect width="{width}" height="{height}" rx="12" fill="url(#bg)"/>
+  <rect x="16" y="16" width="84" height="24" rx="6" fill="#0ea5e9" fill-opacity="0.2" stroke="#38bdf8" stroke-width="1"/>
+  <text x="58" y="32" text-anchor="middle" fill="#38bdf8" font-family="ui-monospace, monospace" font-size="11" font-weight="600">{badge}</text>
+  <text x="16" y="{mid_y}" fill="#f8fafc" font-family="system-ui, sans-serif" font-size="14" font-weight="600">{safe_name}</text>
+  <text x="16" y="{sub_y}" fill="#94a3b8" font-family="ui-monospace, monospace" font-size="11">{safe_ct}</text>
+</svg>"##,
+        mid_y = (height / 2).max(60),
+        sub_y = (height / 2 + 22).max(82),
+    )
+}
+
+fn escape_xml(input: &str) -> String {
+    let truncated: String = input.chars().take(48).collect();
+    truncated
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// Generates a minimal standards-compliant RGB PNG placeholder (uncompressed DEFLATE stored blocks).
+fn render_placeholder_png(width: u32, height: u32) -> Vec<u8> {
+    let w = width.clamp(1, 256);
+    let h = height.clamp(1, 256);
+
+    // Build raw scanlines: filter byte (0) + RGB pixels
+    let row_len = 1 + (w as usize) * 3;
+    let mut raw = Vec::with_capacity(row_len * (h as usize));
+    for y in 0..h {
+        raw.push(0u8); // filter type: None
+        for x in 0..w {
+            let r = (15 + (x * 20 / w.max(1))) as u8;
+            let g = (23 + (y * 30 / h.max(1))) as u8;
+            let b = (42 + ((x + y) * 35 / (w + h).max(1))) as u8;
+            raw.extend_from_slice(&[r, g, b]);
+        }
+    }
+
+    // Wrap raw scanlines in valid zlib stream using uncompressed DEFLATE stored blocks
+    let mut zlib = Vec::with_capacity(raw.len() + 32);
+    zlib.extend_from_slice(&[0x78, 0x01]); // zlib header (no compression)
+    let chunks: Vec<&[u8]> = raw.chunks(65_535).collect();
+    for (i, chunk) in chunks.iter().enumerate() {
+        let is_final = if i + 1 == chunks.len() { 1u8 } else { 0u8 };
+        zlib.push(is_final);
+        let len = chunk.len() as u16;
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(chunk);
+    }
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut png = Vec::with_capacity(zlib.len() + 64);
+    png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]); // PNG signature
+
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&w.to_be_bytes());
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit RGB
+    write_png_chunk(&mut png, b"IHDR", &ihdr);
+    write_png_chunk(&mut png, b"IDAT", &zlib);
+    write_png_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+fn write_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(chunk_type);
+    out.extend_from_slice(data);
+    let mut crc_input = Vec::with_capacity(4 + data.len());
+    crc_input.extend_from_slice(chunk_type);
+    crc_input.extend_from_slice(data);
+    out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    const MOD: u32 = 65_521;
+    let mut s1: u32 = 1;
+    let mut s2: u32 = 0;
+    for &b in data {
+        s1 = (s1 + b as u32) % MOD;
+        s2 = (s2 + s1) % MOD;
+    }
+    (s2 << 16) | s1
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|v| v.to_str().ok())
+}
+
+fn telegram_error_response(err: TelegramError) -> Response {
+    match err {
+        TelegramError::BadRequest(msg) => {
+            (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response()
+        }
+        TelegramError::NotFound(msg) => {
+            (StatusCode::NOT_FOUND, Json(json!({ "error": msg }))).into_response()
+        }
+        TelegramError::RangeNotSatisfiable { total_size } => {
+            let mut resp = (
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                Json(json!({ "error": "Range Not Satisfiable" })),
+            )
+                .into_response();
+            if let Ok(val) = HeaderValue::from_str(&format!("bytes */{total_size}")) {
+                resp.headers_mut().insert(header::CONTENT_RANGE, val);
+            }
+            resp
+        }
+        TelegramError::FloodWait {
+            retry_after,
+            message,
+        } => {
+            let mut resp = (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({ "error": message, "retry_after": retry_after })),
+            )
+                .into_response();
+            if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, val);
+            }
+            resp
+        }
+        TelegramError::Upstream(msg) => {
+            (StatusCode::BAD_GATEWAY, Json(json!({ "error": msg }))).into_response()
+        }
+    }
+}

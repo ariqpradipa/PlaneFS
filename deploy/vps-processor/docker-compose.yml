@@ -1,0 +1,73 @@
+# TeleFS External VPS Processor + Free Cloudflare Tunnel (`cloudflared`)
+# Attach any cheap/free VPS, Raspberry Pi, or homelab to a Cloudflare Workers Free ($0/mo)
+# TeleFS control plane with ZERO open firewall ports!
+
+services:
+  telefs-engine:
+    image: ${TELEFS_ENGINE_IMAGE:-ghcr.io/telefs/telefs-engine:latest}
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.engine
+    restart: unless-stopped
+    environment:
+      TELEFS_ENGINE_HOST: "0.0.0.0"
+      TELEFS_ENGINE_PORT: "8080"
+      TELEFS_ENGINE_MODE: "${TELEFS_ENGINE_MODE:-telegram}"
+      # Verifies short-lived EdDSA/RS256 JWTs issued by your TeleFS Better Auth control plane
+      TELEFS_JWKS_URL: "${TELEFS_JWKS_URL:?Set TELEFS_JWKS_URL to https://<your-telefs>/_telefs/api/auth/jwks}"
+      TELEFS_JWT_ISSUER: "${TELEFS_JWT_ISSUER:-}"
+      TELEGRAM_API_BASE: "${TELEGRAM_API_BASE:-https://api.telegram.org}"
+      TELEFS_MAX_BODY_BYTES: "${TELEFS_MAX_BODY_BYTES:-536870912}"
+      RUST_LOG: "${RUST_LOG:-telefs_engine=info,tower_http=info}"
+    # Intentionally NO host `ports:` published — traffic enters exclusively via cloudflared Tunnel!
+    expose:
+      - "8080"
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - telefs_edge
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: "${CLOUDFLARED_TUNNEL_TOKEN:?Set CLOUDFLARED_TUNNEL_TOKEN from Cloudflare Zero Trust Dashboard}"
+    depends_on:
+      telefs-engine:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - telefs_edge
+
+  # Optional: Local Telegram Bot API server unlocks up to 2,000 MB chunks!
+  # Start with: docker compose --profile local-bot-api up -d
+  # And set TELEGRAM_API_BASE=http://local-bot-api:8081 in .env
+  local-bot-api:
+    image: aiogram/telegram-bot-api:latest
+    profiles: ["local-bot-api"]
+    restart: unless-stopped
+    environment:
+      TELEGRAM_API_ID: "${TELEGRAM_API_ID:-}"
+      TELEGRAM_API_HASH: "${TELEGRAM_API_HASH:-}"
+      TELEGRAM_LOCAL: "1"
+    volumes:
+      - bot_api_data:/var/lib/telegram-bot-api
+    expose:
+      - "8081"
+    networks:
+      - telefs_edge
+
+volumes:
+  bot_api_data:
+
+networks:
+  telefs_edge:
+    driver: bridge

@@ -1,0 +1,82 @@
+{
+  // TeleFS — Cloudflare Workers Free + Opt-In Bounded Micro-R2 Staging & Hot Cache
+  // R2 is strictly capped below 8 GiB in the UI with a 24-hour staging lifecycle rule,
+  // keeping you inside Cloudflare R2's 10 GB/mo free allowance while Telegram holds multi-TB blobs.
+  "$schema": "../../apps/worker/node_modules/wrangler/config-schema.json",
+  "name": "telefs",
+  "main": "../../apps/worker/src/index.ts",
+  "compatibility_date": "2026-08-04",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true
+  },
+  "assets": {
+    "directory": "../../apps/web/dist",
+    "binding": "ASSETS",
+    "not_found_handling": "none",
+    "run_worker_first": ["/*", "!/_telefs/assets/*"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "telefs-db",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "../../packages/core/src/db/migrations/sqlite"
+    }
+  ],
+  // Opt-in bounded micro-R2 bucket (<8 GiB cap + 24h ephemeral staging expiration rule)
+  "r2_buckets": [
+    {
+      "binding": "R2_MICRO",
+      "bucket_name": "telefs-r2-micro"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "BOT_COORDINATOR",
+        "class_name": "BotCoordinatorDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["BotCoordinatorDO"]
+    }
+  ],
+  // Default 24-hour message retention (Cloudflare Free compatible)
+  "queues": {
+    "producers": [
+      {
+        "binding": "GC_QUEUE",
+        "queue": "telefs-gc"
+      }
+    ],
+    "consumers": [
+      {
+        "queue": "telefs-gc",
+        "max_batch_size": 10,
+        "max_batch_timeout": 10,
+        "max_retries": 3
+      }
+    ]
+  },
+  "workflows": [
+    {
+      "name": "telefs-background-workflow",
+      "binding": "TELEFS_WORKFLOW",
+      "class_name": "TelefsBackgroundWorkflow"
+    }
+  ],
+  "triggers": {
+    "crons": ["*/15 * * * *"]
+  },
+  "vars": {
+    "TELEFS_PLAN": "free",
+    "R2_CACHE_CAP_BYTES": "8589934592",
+    "S3_REGION": "us-east-1",
+    "TELEFS_TRANSPORT_MODE": "telegram",
+    "TELEFS_PASSWORD_ALGO": "pbkdf2"
+  }
+}

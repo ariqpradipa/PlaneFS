@@ -1,0 +1,74 @@
+{
+  // TeleFS — Cloudflare Workers Free ($0/mo, zero credit card required)
+  // Authoritative multi-TB storage lives in Telegram Channels; D1 stores only compact metadata.
+  // Strictly NO r2_buckets, NO containers, NO paid limits overrides.
+  "$schema": "../../apps/worker/node_modules/wrangler/config-schema.json",
+  "name": "telefs",
+  "main": "../../apps/worker/src/index.ts",
+  "compatibility_date": "2026-08-04",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true
+  },
+  "assets": {
+    "directory": "../../apps/web/dist",
+    "binding": "ASSETS",
+    "not_found_handling": "none",
+    "run_worker_first": ["/*", "!/_telefs/assets/*"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "telefs-db",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "../../packages/core/src/db/migrations/sqlite"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "BOT_COORDINATOR",
+        "class_name": "BotCoordinatorDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["BotCoordinatorDO"]
+    }
+  ],
+  // Default 24-hour message retention (included in Cloudflare Free tier)
+  "queues": {
+    "producers": [
+      {
+        "binding": "GC_QUEUE",
+        "queue": "telefs-gc"
+      }
+    ],
+    "consumers": [
+      {
+        "queue": "telefs-gc",
+        "max_batch_size": 10,
+        "max_batch_timeout": 10,
+        "max_retries": 3
+      }
+    ]
+  },
+  "workflows": [
+    {
+      "name": "telefs-background-workflow",
+      "binding": "TELEFS_WORKFLOW",
+      "class_name": "TelefsBackgroundWorkflow"
+    }
+  ],
+  "triggers": {
+    "crons": ["*/15 * * * *"]
+  },
+  "vars": {
+    "TELEFS_PLAN": "free",
+    "S3_REGION": "us-east-1",
+    "TELEFS_TRANSPORT_MODE": "telegram",
+    "TELEFS_PASSWORD_ALGO": "pbkdf2"
+  }
+}

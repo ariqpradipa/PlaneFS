@@ -1,0 +1,107 @@
+{
+  // TeleFS — Cloudflare Workers Paid Pro ($5/mo base)
+  // Full-power edge stack: D1 + AUTH_KV + Bounded Micro-R2 + Pre-built GHCR Rust Container
+  // (zero Docker daemon needed in Workers Builds!) + High CPU/Subrequest Limits + 14-day Queue retention.
+  "$schema": "../../apps/worker/node_modules/wrangler/config-schema.json",
+  "name": "telefs",
+  "main": "../../apps/worker/src/index.ts",
+  "compatibility_date": "2026-08-04",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true
+  },
+  // Workers Paid high-throughput limits for large S3 streams & multi-chunk assembly
+  "limits": {
+    "cpu_ms": 300000,
+    "subrequests": 10000
+  },
+  "assets": {
+    "directory": "../../apps/web/dist",
+    "binding": "ASSETS",
+    "not_found_handling": "none",
+    "run_worker_first": ["/*", "!/_telefs/assets/*"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "telefs-db",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "../../packages/core/src/db/migrations/sqlite"
+    }
+  ],
+  // Low-latency Better Auth session & rate-limit secondary storage
+  "kv_namespaces": [
+    {
+      "binding": "AUTH_KV",
+      "id": "00000000000000000000000000000000"
+    }
+  ],
+  // Bounded micro-R2 hot-chunk & 24h staging cache (<8 GiB UI cap)
+  "r2_buckets": [
+    {
+      "binding": "R2_MICRO",
+      "bucket_name": "telefs-r2-micro"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "BOT_COORDINATOR",
+        "class_name": "BotCoordinatorDO"
+      },
+      {
+        "name": "TELEFS_ENGINE_CONTAINER",
+        "class_name": "TelefsEngineContainer"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["BotCoordinatorDO", "TelefsEngineContainer"]
+    }
+  ],
+  // Pre-built Rust telefs-engine image from GHCR — deploys natively in Cloudflare Workers Builds with ZERO Docker daemon!
+  "containers": [
+    {
+      "class_name": "TelefsEngineContainer",
+      "image": "ghcr.io/telefs/telefs-engine:latest",
+      "max_instances": 4,
+      "instance_type": "basic"
+    }
+  ],
+  // Run `pnpm queues:retention` after creation to configure 14-day (1,209,600s) message retention on Workers Paid
+  "queues": {
+    "producers": [
+      {
+        "binding": "GC_QUEUE",
+        "queue": "telefs-gc"
+      }
+    ],
+    "consumers": [
+      {
+        "queue": "telefs-gc",
+        "max_batch_size": 25,
+        "max_batch_timeout": 5,
+        "max_retries": 5
+      }
+    ]
+  },
+  "workflows": [
+    {
+      "name": "telefs-background-workflow",
+      "binding": "TELEFS_WORKFLOW",
+      "class_name": "TelefsBackgroundWorkflow"
+    }
+  ],
+  "triggers": {
+    "crons": ["*/15 * * * *"]
+  },
+  "vars": {
+    "TELEFS_PLAN": "paid",
+    "R2_CACHE_CAP_BYTES": "8589934592",
+    "S3_REGION": "us-east-1",
+    "TELEFS_TRANSPORT_MODE": "telegram",
+    "TELEFS_PASSWORD_ALGO": "pbkdf2"
+  }
+}
