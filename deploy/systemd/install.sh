@@ -14,7 +14,7 @@ SOURCE_FILE="${BASH_SOURCE[0]:-}"
 SCRIPT_DIR=""
 REPO_ROOT=""
 TEMP_CLONE_DIR=""
-REPO_URL="${PLANEFS_REPO_URL:-https://github.com/planefs/planefs.git}"
+REPO_URL="${PLANEFS_REPO_URL:-https://github.com/ariqpradipa/PlaneFS.git}"
 REPO_REF="${PLANEFS_REF:-main}"
 
 if [[ -n "$SOURCE_FILE" && -f "$SOURCE_FILE" ]]; then
@@ -62,7 +62,7 @@ Options:
   --bind-ip <ip>                 Bind IP for NFS/SMB/iSCSI (default: 127.0.0.1 — use LAN/WireGuard/Tailscale!)
   --install-dir <path>           App install root (default: /opt/planefs)
   --data-dir <path>              Persistent data/WAL root (default: /var/lib/planefs)
-  --repo <git-url>               Git repository URL when running via curl | bash (default: https://github.com/planefs/planefs.git)
+  --repo <git-url>               Git repository URL when running via curl | bash (default: https://github.com/ariqpradipa/PlaneFS.git)
   --ref <branch-or-tag>          Git branch or tag to clone when running via curl | bash (default: main)
   --skip-build                   Skip pnpm/cargo builds (use pre-built artifacts in repo)
   --dry-run                      Print detected distro & exact planned steps without modifying the system

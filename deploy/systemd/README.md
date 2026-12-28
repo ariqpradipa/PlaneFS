@@ -34,7 +34,7 @@ Run **PlaneFS** natively on any Linux VM or bare-metal server with **zero Docker
 Installs Bun, builds the Console UI, generates 256-bit secrets into `/etc/planefs/planefs.env` (`0600`), enables hardened `systemd` (or Alpine OpenRC), and sets up auto-HTTPS via Caddy:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/planefs/planefs/main/deploy/systemd/install.sh | sudo bash -s -- --profile minimal --domain storage.example.com --proxy caddy
+curl -fsSL https://raw.githubusercontent.com/ariqpradipa/PlaneFS/main/deploy/systemd/install.sh | sudo bash -s -- --profile minimal --domain storage.example.com --proxy caddy
 ```
 
 ### Install — Fullstack (~130–220 MB RAM — All 6 Protocols: S3, WebDAV, FUSE, NFSv3+TLS, SMB 3.1.1, iSCSI)
@@ -42,7 +42,7 @@ curl -fsSL https://raw.githubusercontent.com/planefs/planefs/main/deploy/systemd
 > **Security:** Replace `10.66.0.1` with your private LAN, WireGuard, or Tailscale IP—never bind raw NFS/SMB/iSCSI to public `0.0.0.0`.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/planefs/planefs/main/deploy/systemd/install.sh | sudo bash -s -- --profile fullstack --domain storage.example.com --bind-ip 10.66.0.1 --proxy caddy
+curl -fsSL https://raw.githubusercontent.com/ariqpradipa/PlaneFS/main/deploy/systemd/install.sh | sudo bash -s -- --profile fullstack --domain storage.example.com --bind-ip 10.66.0.1 --proxy caddy
 ```
 
 *(Want to preview before changing anything? Append `--dry-run`, or inspect the script first by cloning the repo and running `sudo ./deploy/systemd/install.sh ...`.)*
@@ -51,10 +51,10 @@ curl -fsSL https://raw.githubusercontent.com/planefs/planefs/main/deploy/systemd
 
 ```bash
 # Uninstall services & binaries (SAFE: keeps /var/lib/planefs database & /etc/planefs secrets)
-curl -fsSL https://raw.githubusercontent.com/planefs/planefs/main/deploy/systemd/uninstall.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/ariqpradipa/PlaneFS/main/deploy/systemd/uninstall.sh | sudo bash
 
 # Complete purge (DESTRUCTIVE: also deletes /var/lib/planefs & /etc/planefs secrets!)
-curl -fsSL https://raw.githubusercontent.com/planefs/planefs/main/deploy/systemd/uninstall.sh | sudo bash -s -- --purge
+curl -fsSL https://raw.githubusercontent.com/ariqpradipa/PlaneFS/main/deploy/systemd/uninstall.sh | sudo bash -s -- --purge
 ```
 
 ### Post-Install (Fullstack Gateways Only)

@@ -115,7 +115,7 @@ export function buildVpsProcessorCompose(jwksUrl: string): string {
 # zero-CPU-limit uploads, and 1 KiB exact Range seeking behind Cloudflare Free!
 services:
   planefs-engine:
-    image: ghcr.io/planefs/planefs-engine:latest
+    image: ghcr.io/ariqpradipa/planefs-engine:latest
     restart: unless-stopped
     environment:
       PORT: "8080"

@@ -1,0 +1,241 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  packages: read
+  id-token: write
+  attestations: write
+
+jobs:
+  verify:
+    name: Pre-Release Verification Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/engine-rs -> target
+
+      - name: Install dependencies & run full verification suite
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm verify:all
+
+  build-rust-binaries:
+    name: Build Rust Binaries (${{ matrix.target_label }})
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target_label: linux-x86_64
+            os: ubuntu-24.04
+            features: "--features fuse"
+            archive: tar.gz
+            ext: ""
+          - target_label: linux-aarch64
+            os: ubuntu-24.04-arm
+            features: "--features fuse"
+            archive: tar.gz
+            ext: ""
+          - target_label: macos-aarch64
+            os: macos-15
+            features: ""
+            archive: tar.gz
+            ext: ""
+          - target_label: windows-x86_64
+            os: windows-latest
+            features: ""
+            archive: zip
+            ext: ".exe"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine release tag
+        id: tag
+        shell: bash
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          echo "value=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Linux FUSE3 headers
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq pkg-config libfuse3-dev
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/engine-rs -> target
+
+      - name: Build release binaries (planefs-engine, planefs-gateway, planefs-mount)
+        shell: bash
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          cargo build --release --manifest-path apps/engine-rs/Cargo.toml ${{ matrix.features }} \
+            --bin planefs-engine --bin planefs-gateway --bin planefs-mount
+
+      - name: Package release archive
+        shell: bash
+        run: |
+          TAG="${{ steps.tag.outputs.value }}"
+          STAGE="dist-stage/planefs-${TAG}-${{ matrix.target_label }}"
+          mkdir -p "${STAGE}" dist-out
+          cp "apps/engine-rs/target/release/planefs-engine${{ matrix.ext }}" "${STAGE}/"
+          cp "apps/engine-rs/target/release/planefs-gateway${{ matrix.ext }}" "${STAGE}/"
+          cp "apps/engine-rs/target/release/planefs-mount${{ matrix.ext }}" "${STAGE}/"
+          cp LICENSE README.md "${STAGE}/"
+          if [[ "${{ matrix.archive }}" == "zip" ]]; then
+            7z a -tzip "dist-out/planefs-${TAG}-${{ matrix.target_label }}.zip" "./${STAGE}"
+          else
+            tar -C dist-stage -czf "dist-out/planefs-${TAG}-${{ matrix.target_label }}.tar.gz" "planefs-${TAG}-${{ matrix.target_label }}"
+          fi
+
+      - name: Upload binary archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: binaries-${{ matrix.target_label }}
+          path: dist-out/*
+
+  build-web-and-cli:
+    name: Build Console SPA & Standalone CLI Bundles
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine release tag
+        id: tag
+        run: echo "value=${{ inputs.tag || github.ref_name }}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Build Web Console SPA & standalone CLI binaries
+        run: |
+          TAG="${{ steps.tag.outputs.value }}"
+          pnpm install --frozen-lockfile
+          pnpm build:web
+          mkdir -p dist-out
+          tar -C apps/web -czf "dist-out/planefs-web-dist-${TAG}.tar.gz" dist
+          bun build apps/cli/src/index.ts --compile --target=bun-linux-x64 --outfile "dist-out/planefs-cli-${TAG}-linux-x86_64"
+          bun build apps/cli/src/index.ts --compile --target=bun-linux-arm64 --outfile "dist-out/planefs-cli-${TAG}-linux-aarch64"
+          bun build apps/cli/src/index.ts --compile --target=bun-darwin-arm64 --outfile "dist-out/planefs-cli-${TAG}-macos-aarch64"
+          bun build apps/cli/src/index.ts --compile --target=bun-windows-x64 --outfile "dist-out/planefs-cli-${TAG}-windows-x86_64.exe"
+
+      - name: Upload web & CLI artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-and-cli
+          path: dist-out/*
+
+  publish-release:
+    name: Publish GitHub Release & Checksums
+    needs: [build-rust-binaries, build-web-and-cli]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine release tag & lowercase owner
+        id: meta
+        run: |
+          echo "tag=${{ inputs.tag || github.ref_name }}" >> "$GITHUB_OUTPUT"
+          echo "owner=$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attest build provenance for release artifacts
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "release-assets/*"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: PlaneFS ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          draft: false
+          prerelease: ${{ contains(steps.meta.outputs.tag, '-') }}
+          files: release-assets/*
+          body: |
+            ## Container Images (GHCR — `linux/amd64` & `linux/arm64`)
+
+            ```bash
+            docker pull ghcr.io/${{ steps.meta.outputs.owner }}/planefs:${{ steps.meta.outputs.tag }}
+            docker pull ghcr.io/${{ steps.meta.outputs.owner }}/planefs-engine:${{ steps.meta.outputs.tag }}
+            docker pull ghcr.io/${{ steps.meta.outputs.owner }}/planefs-gateway:${{ steps.meta.outputs.tag }}
+            docker pull ghcr.io/${{ steps.meta.outputs.owner }}/planefs-smb:${{ steps.meta.outputs.tag }}
+            ```
+
+            ## Bare-Metal One-Line Install (Debian, Ubuntu, Arch, Fedora, Alpine OpenRC)
+
+            ```bash
+            curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/${{ steps.meta.outputs.tag }}/deploy/systemd/install.sh | sudo bash -s -- --profile minimal --domain storage.example.com --proxy caddy
+            ```
+
+            Verify downloaded release binaries against `SHA256SUMS.txt`.

@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 # Multi-stage Rust `planefs-engine` + ffmpeg minimal Debian slim image
-# Used for Docker Compose sidecar, External VPS Processor, and Cloudflare Paid Containers (ghcr.io/planefs/planefs-engine).
+# Used for Docker Compose sidecar, External VPS Processor, and Cloudflare Paid Containers (ghcr.io/ariqpradipa/planefs-engine).
 
 FROM rust:1-slim-bookworm AS builder
 WORKDIR /usr/src/planefs-engine
@@ -9,17 +9,26 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config ca-certificates && \
     rm -rf /var/lib/apt/lists/*
 
-# Cache dependency compilation separately from source changes
+# Cache dependency compilation separately from source changes (stub all [[bin]] targets from Cargo.toml)
 COPY apps/engine-rs/Cargo.toml apps/engine-rs/Cargo.lock* ./
-RUN mkdir -p src && \
+RUN mkdir -p src/bin && \
     echo "fn main() {}" > src/main.rs && \
     echo "" > src/lib.rs && \
-    cargo build --release && \
+    awk ' \
+      /^\[\[bin\]\]/ { if (in_bin) { t=(path!=""?path:(name!=""?"src/bin/" name ".rs":"")); if (t!="") print t }; in_bin=1; name=""; path=""; next } \
+      /^\[/ { if (in_bin) { t=(path!=""?path:(name!=""?"src/bin/" name ".rs":"")); if (t!="") print t }; in_bin=0 } \
+      in_bin && /^[[:space:]]*name[[:space:]]*=/ { gsub(/.*=[[:space:]]*"|".*/, "", $0); name=$0 } \
+      in_bin && /^[[:space:]]*path[[:space:]]*=/ { gsub(/.*=[[:space:]]*"|".*/, "", $0); path=$0 } \
+      END { if (in_bin) { t=(path!=""?path:(name!=""?"src/bin/" name ".rs":"")); if (t!="") print t } } \
+    ' Cargo.toml | while IFS= read -r target; do \
+      mkdir -p "$(dirname "$target")" && echo "fn main() {}" > "$target"; \
+    done && \
+    cargo build --release --bin planefs-engine && \
     rm -rf src
 
 # Build real planefs-engine release binary
 COPY apps/engine-rs/src ./src
-RUN touch src/main.rs src/lib.rs && \
+RUN find src -type f -name '*.rs' -exec touch {} + && \
     cargo build --release --bin planefs-engine && \
     strip target/release/planefs-engine
 

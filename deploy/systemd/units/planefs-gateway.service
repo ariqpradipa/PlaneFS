@@ -1,6 +1,6 @@
 [Unit]
 Description=PlaneFS Rust Multi-Protocol Gateway (NFSv3 + RFC 9289 TLS & iSCSI Block Target)
-Documentation=https://github.com/planefs/planefs/tree/main/deploy/systemd
+Documentation=https://github.com/ariqpradipa/PlaneFS/tree/main/deploy/systemd
 After=network-online.target planefs.service
 Wants=network-online.target planefs.service
 

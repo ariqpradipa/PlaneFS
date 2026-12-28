@@ -10,20 +10,22 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
-  verify:
-    name: Typecheck, Lint, Build & Test (TS + Rust)
+  ts-verify:
+    name: TypeScript, Web UI, Worker & Bun Suites
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # Version is intentionally omitted — pnpm/action-setup reads `packageManager` from package.json
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
-        with:
-          version: 11
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -35,14 +37,6 @@ jobs:
         uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo registry & build artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: apps/engine-rs -> target
 
       - name: Install workspace dependencies
         run: pnpm install --frozen-lockfile
@@ -59,10 +53,78 @@ jobs:
       - name: Dry-run bundle Cloudflare Worker
         run: pnpm build:worker
 
-      - name: Run Bun test suites (S3, Auth, Crypto, PQC, Streaming, MCP)
+      - name: Run Bun test suites (S3, Auth, Crypto, PQC, Streaming, MCP, Gateways, WebDAV)
         run: pnpm test
 
-      - name: Run Rust planefs-engine tests (deny warnings)
+  rust-verify:
+    name: Rust Engine, VFS, FUSE3, NFSv3+TLS & iSCSI
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install FUSE3 headers for Linux feature verification
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq pkg-config libfuse3-dev
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/engine-rs -> target
+
+      - name: Run Rust unit & protocol wire tests (deny warnings)
         env:
           RUSTFLAGS: "-D warnings"
-        run: pnpm test:rust
+        run: cargo test --manifest-path apps/engine-rs/Cargo.toml
+
+      - name: Verify Linux FUSE3 feature compilation across all targets
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo check --manifest-path apps/engine-rs/Cargo.toml --features fuse --all-targets
+
+      - name: Run Clippy across all targets (deny warnings)
+        run: cargo clippy --manifest-path apps/engine-rs/Cargo.toml --all-targets -- -D warnings
+
+  deploy-verify:
+    name: Bare-Metal Scripts, SMB Sync & Compose Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Syntax-check Bash, OpenRC & Python scripts
+        run: |
+          bash -n deploy/systemd/install.sh
+          bash -n deploy/systemd/uninstall.sh
+          bash -n deploy/docker/smb/entrypoint.sh
+          sh -n deploy/systemd/openrc/planefs.initd
+          sh -n deploy/systemd/openrc/planefs-engine.initd
+          sh -n deploy/systemd/openrc/planefs-gateway.initd
+          sh -n deploy/systemd/openrc/planefs-smb-sync.initd
+          python3 -m py_compile deploy/docker/smb/sync-smb.py
+
+      - name: Dry-run piped bare-metal installer (minimal & fullstack)
+        run: |
+          cat deploy/systemd/install.sh | bash -s -- --profile minimal --domain storage.example.com --proxy caddy --dry-run
+          cat deploy/systemd/install.sh | bash -s -- --profile fullstack --domain storage.example.com --bind-ip 10.66.0.1 --proxy nginx --dry-run
+          cat deploy/systemd/uninstall.sh | bash -s -- --help
+
+      - name: Validate Docker Compose manifests
+        env:
+          BETTER_AUTH_SECRET: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          MASTER_ENCRYPTION_KEY: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+          PLANEFS_JWKS_URL: "https://storage.example.com/_planefs/api/auth/jwks"
+          CLOUDFLARED_TUNNEL_TOKEN: "dummy-tunnel-token-for-lint"
+        run: |
+          docker compose -f deploy/docker/docker-compose.yml config --quiet
+          docker compose -f deploy/docker/docker-compose.yml --profile gateway config --quiet
+          docker compose -f deploy/vps-processor/docker-compose.yml config --quiet
+          docker compose -f deploy/vps-processor/docker-compose.yml --profile gateway config --quiet

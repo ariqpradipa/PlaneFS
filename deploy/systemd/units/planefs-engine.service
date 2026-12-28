@@ -1,6 +1,6 @@
 [Unit]
 Description=PlaneFS Rust Native Processor (PFENC1 Seek, Reed-Solomon & FFmpeg Thumbnails)
-Documentation=https://github.com/planefs/planefs/tree/main/deploy/systemd
+Documentation=https://github.com/ariqpradipa/PlaneFS/tree/main/deploy/systemd
 After=network-online.target
 Wants=network-online.target
 Before=planefs.service

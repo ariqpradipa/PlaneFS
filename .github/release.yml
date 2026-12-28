@@ -1,0 +1,28 @@
+changelog:
+  exclude:
+    labels:
+      - ignore-for-release
+    authors:
+      - dependabot
+  categories:
+    - title: Features & Protocols
+      labels:
+        - feat
+        - enhancement
+        - protocols
+    - title: Security & Post-Quantum Cryptography
+      labels:
+        - security
+        - pqc
+    - title: Bug Fixes
+      labels:
+        - bug
+        - fix
+    - title: Deployment, CI/CD & Documentation
+      labels:
+        - deploy
+        - docs
+        - ci
+    - title: Other Changes
+      labels:
+        - "*"

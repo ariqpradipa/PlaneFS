@@ -10,7 +10,7 @@
 
 services:
   planefs-engine:
-    image: ${PLANEFS_ENGINE_IMAGE:-ghcr.io/planefs/planefs-engine:latest}
+    image: ${PLANEFS_ENGINE_IMAGE:-ghcr.io/ariqpradipa/planefs-engine:latest}
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.engine
@@ -84,7 +84,7 @@ services:
   # Optional: Rust Protocol Gateway — NFSv3 (+ RFC 9289 TLS) & iSCSI Target
   # Start with: docker compose --profile nfs up -d   (or --profile iscsi / --profile gateway)
   planefs-gateway:
-    image: ${PLANEFS_GATEWAY_IMAGE:-ghcr.io/planefs/planefs-gateway:latest}
+    image: ${PLANEFS_GATEWAY_IMAGE:-ghcr.io/ariqpradipa/planefs-gateway:latest}
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.gateway
@@ -133,7 +133,7 @@ services:
   # Optional: Hardened Enterprise SMB 3.1.1 Sidecar (Samba 4.x + planefs-mount FUSE3)
   # Start with: docker compose --profile smb up -d   (or --profile gateway)
   planefs-smb:
-    image: ${PLANEFS_SMB_IMAGE:-ghcr.io/planefs/planefs-smb:latest}
+    image: ${PLANEFS_SMB_IMAGE:-ghcr.io/ariqpradipa/planefs-smb:latest}
     build:
       context: ../..
       dockerfile: deploy/docker/smb/Dockerfile.smb

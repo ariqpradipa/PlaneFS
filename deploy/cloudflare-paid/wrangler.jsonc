@@ -65,7 +65,7 @@
   "containers": [
     {
       "class_name": "PlanefsEngineContainer",
-      "image": "ghcr.io/planefs/planefs-engine:latest",
+      "image": "ghcr.io/ariqpradipa/planefs-engine:latest",
       "max_instances": 4,
       "instance_type": "basic"
     }

@@ -16,7 +16,7 @@ services:
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile
-    image: ${PLANEFS_IMAGE:-ghcr.io/planefs/planefs:latest}
+    image: ${PLANEFS_IMAGE:-ghcr.io/ariqpradipa/planefs:latest}
     restart: unless-stopped
     ports:
       - "${PLANEFS_PORT:-9000}:9000"
@@ -57,7 +57,7 @@ services:
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.engine
-    image: ${PLANEFS_ENGINE_IMAGE:-ghcr.io/planefs/planefs-engine:latest}
+    image: ${PLANEFS_ENGINE_IMAGE:-ghcr.io/ariqpradipa/planefs-engine:latest}
     restart: unless-stopped
     environment:
       PLANEFS_ENGINE_HOST: "0.0.0.0"
@@ -136,7 +136,7 @@ services:
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.gateway
-    image: ${PLANEFS_GATEWAY_IMAGE:-ghcr.io/planefs/planefs-gateway:latest}
+    image: ${PLANEFS_GATEWAY_IMAGE:-ghcr.io/ariqpradipa/planefs-gateway:latest}
     profiles: ["nfs", "iscsi", "gateway"]
     restart: unless-stopped
     ports:
@@ -189,7 +189,7 @@ services:
     build:
       context: ../..
       dockerfile: deploy/docker/smb/Dockerfile.smb
-    image: ${PLANEFS_SMB_IMAGE:-ghcr.io/planefs/planefs-smb:latest}
+    image: ${PLANEFS_SMB_IMAGE:-ghcr.io/ariqpradipa/planefs-smb:latest}
     profiles: ["smb", "gateway"]
     restart: unless-stopped
     ports:

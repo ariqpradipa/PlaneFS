@@ -138,11 +138,11 @@ Read the full deep dive in [`docs/architecture.md`](docs/architecture.md), [`doc
 ### One-Click Cloudflare Deploy
 
 - **Cloudflare Workers Free (Zero Credit Card):**
-  `https://deploy.workers.cloudflare.com/?url=https://github.com/planefs/planefs/tree/main/deploy/cloudflare-free`
+  `https://deploy.workers.cloudflare.com/?url=https://github.com/ariqpradipa/PlaneFS/tree/main/deploy/cloudflare-free`
 - **Cloudflare Workers Free + Opt-In Bounded Micro-R2:**
-  `https://deploy.workers.cloudflare.com/?url=https://github.com/planefs/planefs/tree/main/deploy/cloudflare-free-r2`
+  `https://deploy.workers.cloudflare.com/?url=https://github.com/ariqpradipa/PlaneFS/tree/main/deploy/cloudflare-free-r2`
 - **Cloudflare Workers Paid Pro (+ Rust Container):**
-  `https://deploy.workers.cloudflare.com/?url=https://github.com/planefs/planefs/tree/main/deploy/cloudflare-paid`
+  `https://deploy.workers.cloudflare.com/?url=https://github.com/ariqpradipa/PlaneFS/tree/main/deploy/cloudflare-paid`
 
 ---
 
@@ -175,13 +175,13 @@ Works on **Debian, Ubuntu, Arch Linux, Fedora/RHEL/Rocky, openSUSE, Alpine (Open
 
 ```bash
 # Install Minimal (512 MB RAM ready — S3, WebDAV, Streaming, MCP, Console UI + Caddy HTTPS):
-curl -fsSL https://raw.githubusercontent.com/planefs/planefs/main/deploy/systemd/install.sh | sudo bash -s -- --profile minimal --domain storage.example.com --proxy caddy
+curl -fsSL https://raw.githubusercontent.com/ariqpradipa/PlaneFS/main/deploy/systemd/install.sh | sudo bash -s -- --profile minimal --domain storage.example.com --proxy caddy
 
 # Install Fullstack (1 GB RAM ready — adds Rust engine, NFSv3+TLS, native SMB 3.1.1 & iSCSI):
-curl -fsSL https://raw.githubusercontent.com/planefs/planefs/main/deploy/systemd/install.sh | sudo bash -s -- --profile fullstack --domain storage.example.com --bind-ip 10.66.0.1 --proxy caddy
+curl -fsSL https://raw.githubusercontent.com/ariqpradipa/PlaneFS/main/deploy/systemd/install.sh | sudo bash -s -- --profile fullstack --domain storage.example.com --bind-ip 10.66.0.1 --proxy caddy
 
 # Uninstall (keeps /var/lib/planefs & /etc/planefs; add `-- --purge` to wipe data & secrets):
-curl -fsSL https://raw.githubusercontent.com/planefs/planefs/main/deploy/systemd/uninstall.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/ariqpradipa/PlaneFS/main/deploy/systemd/uninstall.sh | sudo bash
 ```
 
 See [`deploy/systemd/README.md`](deploy/systemd/README.md) for local-clone install, `--dry-run`, Nginx, Alpine OpenRC, and declarative NixOS instructions.

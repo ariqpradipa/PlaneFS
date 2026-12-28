@@ -1,6 +1,6 @@
 [Unit]
 Description=PlaneFS Bare-Metal Fullstack Target (Core + Rust Engine + NFS/iSCSI Gateway + SMB3 Sync)
-Documentation=https://github.com/planefs/planefs/tree/main/deploy/systemd
+Documentation=https://github.com/ariqpradipa/PlaneFS/tree/main/deploy/systemd
 Wants=planefs.service planefs-engine.service planefs-gateway.service planefs-smb-sync.service
 After=network-online.target
 

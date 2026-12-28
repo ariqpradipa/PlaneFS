@@ -2,7 +2,7 @@
 
 Enterprise-grade Cloudflare Workers Paid deployment combining **zero-egress Telegram multi-TB storage** with every Cloudflare Paid superpower:
 
-- **Pre-Built Rust `planefs-engine` Container (`ghcr.io/planefs/planefs-engine:latest`):** Deployed directly via Cloudflare Containers without needing a Docker daemon during Cloudflare Workers Builds. Enables 512 MiB chunks, 1 KiB exact HTTP `206` byte-range seek, Reed-Solomon `RS(k, m)` cross-channel erasure coding, and `ffmpeg` media thumbnails.
+- **Pre-Built Rust `planefs-engine` Container (`ghcr.io/ariqpradipa/planefs-engine:latest`):** Deployed directly via Cloudflare Containers without needing a Docker daemon during Cloudflare Workers Builds. Enables 512 MiB chunks, 1 KiB exact HTTP `206` byte-range seek, Reed-Solomon `RS(k, m)` cross-channel erasure coding, and `ffmpeg` media thumbnails.
 - **`AUTH_KV` Namespace:** Sub-5ms Better Auth session cache & distributed rate limiting.
 - **`R2_MICRO` Bounded Micro-Cache:** Hot chunks and 24-hour ephemeral multipart staging capped below 8 GiB.
 - **Elevated Runtime Limits:** `cpu_ms: 300000` (5 min) and `subrequests: 10000` for massive S3 multipart streams and multi-chunk assemblies.
