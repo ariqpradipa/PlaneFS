@@ -1,0 +1,556 @@
+import type {
+  ObjectDetailDTO,
+  OverviewMetricsDTO,
+  RegistrationMode,
+  S3KeyScopeRule,
+  SystemStatusDTO,
+} from "@telefs/contracts";
+
+const API_BASE = "/_telefs/api/v1";
+
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers = new Headers(init?.headers);
+  if (init?.body && !(init.body instanceof FormData) && !headers.has("content-type")) {
+    headers.set("content-type", "application/json");
+  }
+
+  const res = await fetch(`${API_BASE}${path}`, {
+    ...init,
+    headers,
+    credentials: "include",
+  });
+
+  if (!res.ok) {
+    let msg = `Request failed (${res.status})`;
+    let code: string | undefined;
+    try {
+      const errBody = (await res.json()) as { error?: string; message?: string; code?: string };
+      msg = errBody.error || errBody.message || msg;
+      code = errBody.code;
+    } catch {
+      // non-json error
+    }
+    throw new ApiError(msg, res.status, code);
+  }
+
+  const ct = res.headers.get("content-type") || "";
+  if (ct.includes("application/json")) {
+    return (await res.json()) as T;
+  }
+  return (await res.text()) as unknown as T;
+}
+
+export interface BucketSummaryDTO {
+  id: string;
+  name: string;
+  region: string;
+  ownerType: "user" | "organization";
+  ownerUserId: string | null;
+  ownerOrgId: string | null;
+  teamId: string | null;
+  storagePoolId: string | null;
+  versioningStatus: "disabled" | "enabled" | "suspended";
+  encryptionEnabled: boolean;
+  dedupEnabled: boolean;
+  inlineThresholdBytes: number;
+  replicationFactor: number;
+  createdAt: number;
+  objectCount: number;
+  totalBytes: number;
+  r2CachedBytes: number;
+}
+
+export interface ObjectListEntryDTO {
+  key: string;
+  name: string;
+  versionId: string;
+  size: number;
+  etag: string;
+  contentType: string;
+  lastModified: string;
+  isInline: boolean;
+  isHotInR2: boolean;
+  chunkCount: number;
+  encrypted: boolean;
+}
+
+export interface ObjectListResponseDTO {
+  bucket: string;
+  prefix: string;
+  folders: Array<{ prefix: string; name: string }>;
+  objects: ObjectListEntryDTO[];
+}
+
+export interface ObjectVerifyResultDTO {
+  ok: boolean;
+  sizeVerified: boolean;
+  bytesChecked: number;
+  etagMatch: boolean;
+  sha256: string;
+}
+
+export interface TelegramBotDTO {
+  id: string;
+  poolId: string;
+  label: string;
+  username: string;
+  tokenHint: string;
+  enabled: boolean;
+  weight: number;
+  maxConcurrency: number;
+  floodWaitUntil: number;
+  totalBytesTransferred: number;
+  lastHealthStatus: string;
+  lastHealthCheckAt: number | null;
+}
+
+export interface TelegramChannelDTO {
+  id: string;
+  poolId: string;
+  chatId: string;
+  title: string;
+  role: "primary" | "replica" | "manifest";
+  lastVerifiedAt: number | null;
+  createdAt: number;
+}
+
+export interface StoragePoolDTO {
+  id: string;
+  name: string;
+  scope: string;
+  isDefault: boolean;
+  transportMode: string;
+  chunkSizeBytes: number;
+  createdAt: number;
+  bots: TelegramBotDTO[];
+  channels: TelegramChannelDTO[];
+}
+
+export interface ManifestSnapshotDTO {
+  id: string;
+  channelId: string;
+  messageId: number;
+  objectCount: number;
+  chunkCount: number;
+  sizeBytes: number;
+  checksumSha256: string;
+  createdAt: number;
+}
+
+export interface BotProbeResultDTO {
+  ok: boolean;
+  botId?: string;
+  username?: string;
+  firstName?: string;
+  latencyMs: number;
+  error?: string;
+}
+
+export interface ChannelProbeResultDTO {
+  ok: boolean;
+  steps: Array<{
+    name: string;
+    ok: boolean;
+    latencyMs: number;
+    detail: string;
+  }>;
+}
+
+export interface S3AccessKeyDTO {
+  accessKeyId: string;
+  label: string;
+  ownerType: "user" | "organization";
+  organizationId: string | null;
+  scopes: S3KeyScopeRule[];
+  enabled: boolean;
+  suspendedByBan: boolean;
+  expiresAt: number | null;
+  lastUsedAt: number | null;
+  createdAt: number;
+}
+
+export interface CreatedS3KeyDTO {
+  accessKeyId: string;
+  secretAccessKey: string;
+  label: string;
+}
+
+export interface SystemSettingsDTO {
+  id: number;
+  setupCompleted: boolean;
+  bootstrapClaimed: boolean;
+  registrationMode: RegistrationMode;
+  allowByoOrgPools: boolean;
+  enforceBucketPrefix: boolean;
+  r2CacheEnabled: boolean;
+  r2CacheCapBytes: number;
+  r2EvictionPolicy: "lru" | "lfu" | "ttl";
+  defaultInlineThresholdBytes: number;
+  defaultEncryptionEnabled: boolean;
+  s3PublicEndpoint: string | null;
+  virtualHostedStyleEnabled: boolean;
+  turnstileSiteKey: string | null;
+  kekVersion: number;
+  updatedAt: number;
+}
+
+export interface SystemInvitationDTO {
+  id: string;
+  email: string;
+  role: string;
+  invitedByUserId: string | null;
+  usedAt: number | null;
+  expiresAt: number;
+  createdAt: number;
+}
+
+export interface TenantQuotaDTO {
+  id: string;
+  ownerType: "user" | "organization";
+  ownerId: string;
+  usedTelegramBytes: number;
+  maxTelegramBytes: number;
+  usedR2CacheBytes: number;
+  maxR2CacheBytes: number;
+  maxBuckets: number;
+  maxDailyEgressBytes: number;
+  updatedAt: number;
+}
+
+export interface ProcessorNodeDTO {
+  id: string;
+  name: string;
+  kind: "vps" | "cloudflare-container" | "local-bot-api" | "docker-sidecar";
+  baseUrl: string;
+  enabled: boolean;
+  supportsMtproto: boolean;
+  supportsThumbnails: boolean;
+  maxChunkBytes: number;
+  priority: number;
+  lastStatus: string;
+  lastLatencyMs: number | null;
+  lastCheckedAt: number | null;
+  hasCfAccessAuth: boolean;
+}
+
+export interface AuditLogRowDTO {
+  id: string;
+  actorUserId: string | null;
+  actorEmail: string | null;
+  organizationId: string | null;
+  action: string;
+  target: string;
+  status: "ok" | "warn" | "error";
+  detailsJson: string | null;
+  createdAt: number;
+}
+
+export type InitiateUploadResponseDTO =
+  | { mode: "single"; putUrl: string; partSize: number; concurrency?: number }
+  | { mode: "multipart"; uploadId: string; partSize: number; concurrency: number };
+
+export const api = {
+  // System & Setup
+  getSystemStatus: () => request<SystemStatusDTO>("/system/status"),
+  completeSetup: (payload: {
+    registrationMode: RegistrationMode;
+    botTokens?: string[];
+    primaryChatId?: string;
+    primaryChannelTitle?: string;
+    replicaChatId?: string;
+    manifestChatId?: string;
+    r2CacheEnabled?: boolean;
+    r2CacheCapBytes?: number;
+    firstBucketName?: string;
+    useDemoMemoryPool?: boolean;
+  }) =>
+    request<{
+      ok: boolean;
+      bucket: string | null;
+      initialS3Key: { accessKeyId: string; secretAccessKey: string };
+    }>("/setup/complete", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  // Overview
+  getOverview: () => request<OverviewMetricsDTO>("/overview"),
+
+  // Buckets
+  listBuckets: () => request<{ buckets: BucketSummaryDTO[] }>("/buckets"),
+  createBucket: (payload: {
+    name: string;
+    ownerType?: "user" | "organization";
+    organizationId?: string | null;
+    versioning?: "disabled" | "enabled" | "suspended";
+    encryptionEnabled?: boolean;
+    dedupEnabled?: boolean;
+    inlineThresholdBytes?: number;
+    replicationFactor?: number;
+  }) =>
+    request<{ id: string; name: string; createdAt: number }>("/buckets", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateBucket: (
+    name: string,
+    payload: Partial<{
+      versioningStatus: "disabled" | "enabled" | "suspended";
+      encryptionEnabled: boolean;
+      dedupEnabled: boolean;
+      inlineThresholdBytes: number;
+      replicationFactor: number;
+    }>
+  ) =>
+    request<{ ok: boolean }>(`/buckets/${encodeURIComponent(name)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  deleteBucket: (name: string, force = false) =>
+    request<{ ok: boolean }>(`/buckets/${encodeURIComponent(name)}${force ? "?force=true" : ""}`, {
+      method: "DELETE",
+    }),
+
+  // Objects
+  listObjects: (bucket: string, params?: { prefix?: string; search?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.prefix) qs.set("prefix", params.prefix);
+    if (params?.search) qs.set("search", params.search);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request<ObjectListResponseDTO>(`/buckets/${encodeURIComponent(bucket)}/objects${suffix}`);
+  },
+  getObjectDetail: (bucket: string, key: string, versionId?: string) => {
+    const qs = new URLSearchParams({ key });
+    if (versionId) qs.set("versionId", versionId);
+    return request<ObjectDetailDTO>(`/buckets/${encodeURIComponent(bucket)}/object-detail?${qs.toString()}`);
+  },
+  verifyObject: (bucket: string, key: string) =>
+    request<ObjectVerifyResultDTO>(`/buckets/${encodeURIComponent(bucket)}/object-verify`, {
+      method: "POST",
+      body: JSON.stringify({ key }),
+    }),
+  createFolder: (bucket: string, prefix: string) =>
+    request<{ ok: boolean; prefix: string }>(`/buckets/${encodeURIComponent(bucket)}/folder`, {
+      method: "POST",
+      body: JSON.stringify({ prefix }),
+    }),
+  updateObjectMeta: (
+    bucket: string,
+    payload: {
+      key: string;
+      metadata?: Record<string, string>;
+      tags?: Record<string, string>;
+      contentType?: string;
+    }
+  ) =>
+    request<{ ok: boolean }>(`/buckets/${encodeURIComponent(bucket)}/object-meta`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  deleteObjects: (bucket: string, keys: string[]) =>
+    request<{ ok: boolean; deleted: number }>(`/buckets/${encodeURIComponent(bucket)}/objects`, {
+      method: "DELETE",
+      body: JSON.stringify({ keys }),
+    }),
+
+  // Presign & Uploads
+  presignObject: (payload: {
+    bucket: string;
+    key: string;
+    method?: "GET" | "PUT";
+    expiresSeconds?: number;
+    downloadFilename?: string;
+    inline?: boolean;
+  }) =>
+    request<{ url: string; expiresSeconds: number }>("/objects/presign", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  initiateUpload: (payload: { bucket: string; key: string; contentType?: string; size: number }) =>
+    request<InitiateUploadResponseDTO>("/uploads/initiate", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  presignUploadParts: (payload: { bucket: string; key: string; uploadId: string; partNumbers: number[] }) =>
+    request<{ urls: Record<number, string> }>("/uploads/presign-parts", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  completeUpload: (payload: { bucket: string; uploadId: string; parts: Array<{ partNumber: number; etag: string }> }) =>
+    request<{ etag: string; size: number; versionId: string }>("/uploads/complete", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  abortUpload: (payload: { bucket: string; uploadId: string }) =>
+    request<{ ok: boolean }>("/uploads/abort", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  // Telegram Engine
+  getTelegramPools: () =>
+    request<{ pools: StoragePoolDTO[]; snapshots: ManifestSnapshotDTO[] }>("/telegram/pools"),
+  testTelegramBot: (token: string) =>
+    request<BotProbeResultDTO>("/telegram/bots/test", {
+      method: "POST",
+      body: JSON.stringify({ token }),
+    }),
+  addTelegramBot: (payload: {
+    poolId: string;
+    token: string;
+    label?: string;
+    maxConcurrency?: number;
+    weight?: number;
+  }) =>
+    request<{ id: string; probe: BotProbeResultDTO }>("/telegram/bots", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateTelegramBot: (id: string, payload: { enabled?: boolean; weight?: number; maxConcurrency?: number }) =>
+    request<{ ok: boolean }>(`/telegram/bots/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  deleteTelegramBot: (id: string) =>
+    request<{ ok: boolean }>(`/telegram/bots/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  addTelegramChannel: (payload: {
+    poolId: string;
+    chatId: string;
+    title: string;
+    role: "primary" | "replica" | "manifest";
+  }) =>
+    request<{ id: string }>("/telegram/channels", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  probeTelegramChannel: (id: string) =>
+    request<ChannelProbeResultDTO>(`/telegram/channels/${encodeURIComponent(id)}/probe`, {
+      method: "POST",
+    }),
+  deleteTelegramChannel: (id: string) =>
+    request<{ ok: boolean }>(`/telegram/channels/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  createManifestSnapshot: () =>
+    request<{
+      snapshotId: string;
+      messageId: number;
+      objectCount: number;
+      chunkCount: number;
+      sizeBytes: number;
+      checksumSha256: string;
+    }>("/telegram/snapshot", {
+      method: "POST",
+    }),
+
+  // S3 Access Keys
+  listS3Keys: () => request<{ keys: S3AccessKeyDTO[] }>("/s3-keys"),
+  createS3Key: (payload: {
+    label: string;
+    ownerType?: "user" | "organization";
+    organizationId?: string | null;
+    scopes: S3KeyScopeRule[];
+    expiresAt?: number | null;
+  }) =>
+    request<CreatedS3KeyDTO>("/s3-keys", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateS3Key: (accessKeyId: string, enabled: boolean) =>
+    request<{ ok: boolean }>(`/s3-keys/${encodeURIComponent(accessKeyId)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ enabled }),
+    }),
+  revokeS3Key: (accessKeyId: string) =>
+    request<{ ok: boolean }>(`/s3-keys/${encodeURIComponent(accessKeyId)}`, {
+      method: "DELETE",
+    }),
+
+  // Super Admin & Infrastructure
+  getAdminSettings: () => request<{ settings: SystemSettingsDTO }>("/admin/settings"),
+  updateAdminSettings: (payload: Partial<SystemSettingsDTO>) =>
+    request<{ settings: SystemSettingsDTO }>("/admin/settings", {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  listInvitations: () => request<{ invitations: SystemInvitationDTO[] }>("/admin/invitations"),
+  createInvitation: (payload: { email: string; role?: "user" | "admin"; expiresDays?: number }) =>
+    request<{ id: string; email: string }>("/admin/invitations", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  deleteInvitation: (id: string) =>
+    request<{ ok: boolean }>(`/admin/invitations/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  listQuotas: () => request<{ quotas: TenantQuotaDTO[] }>("/admin/quotas"),
+  updateQuota: (payload: {
+    ownerType: "user" | "organization";
+    ownerId: string;
+    maxTelegramBytes: number;
+    maxR2CacheBytes: number;
+    maxBuckets: number;
+    maxDailyEgressBytes: number;
+  }) =>
+    request<{ ok: boolean }>("/admin/quotas", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  listProcessorNodes: () =>
+    request<{ nodes: ProcessorNodeDTO[]; jwksUrl: string }>("/admin/processor-nodes"),
+  addProcessorNode: (payload: {
+    name: string;
+    kind: "vps" | "cloudflare-container" | "local-bot-api" | "docker-sidecar";
+    baseUrl: string;
+    cfAccessClientId?: string | null;
+    cfAccessClientSecret?: string | null;
+    supportsMtproto?: boolean;
+    supportsThumbnails?: boolean;
+    maxChunkBytes?: number;
+    priority?: number;
+  }) =>
+    request<{ id: string }>("/admin/processor-nodes", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  probeProcessorNode: (id: string) =>
+    request<{ ok: boolean; latencyMs: number; version?: string; error?: string }>(
+      `/admin/processor-nodes/${encodeURIComponent(id)}/probe`,
+      { method: "POST" }
+    ),
+  deleteProcessorNode: (id: string) =>
+    request<{ ok: boolean }>(`/admin/processor-nodes/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  purgeR2Cache: (bucketId?: string) =>
+    request<{ purgedCount: number; freedBytes: number }>("/admin/r2/purge", {
+      method: "POST",
+      body: JSON.stringify(bucketId ? { bucketId } : {}),
+    }),
+  runGcSweep: (forceImmediate = false) =>
+    request<{ scanned: number; deletedChunks: number; deletedMessages: number }>("/admin/jobs/gc", {
+      method: "POST",
+      body: JSON.stringify({ forceImmediate }),
+    }),
+  listAuditLogs: (limit = 150) =>
+    request<{ logs: AuditLogRowDTO[] }>(`/admin/audit-logs?limit=${limit}`),
+  exportMetadata: () => request<Record<string, unknown>>("/admin/export-meta"),
+  rotateKek: () =>
+    request<{ ok: boolean; kekVersion: number; rotated: number }>("/admin/rotate-kek", {
+      method: "POST",
+    }),
+};
