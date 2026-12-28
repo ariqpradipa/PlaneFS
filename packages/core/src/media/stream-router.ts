@@ -57,7 +57,7 @@ function applyStreamCorsHeaders(h: Headers, req: Request) {
   const origin = req.headers.get("origin");
   h.set("Access-Control-Allow-Origin", origin || "*");
   h.set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
-  h.set("Access-Control-Allow-Headers", "Range, If-Range, If-None-Match, If-Modified-Since, Authorization");
+  h.set("Access-Control-Allow-Headers", "Range, If-Range, If-None-Match, If-Modified-Since, Authorization, x-api-key");
   h.set("Access-Control-Expose-Headers", "Accept-Ranges, Content-Range, Content-Length, Content-Type, ETag, Last-Modified");
   if (origin) {
     h.set("Access-Control-Allow-Credentials", "true");
@@ -127,20 +127,48 @@ export function createMediaStreamRouter(deps: MediaStreamRouterDeps) {
       authorized = true;
     }
 
+    const userCanReadBucket = async (userId: string, role: string): Promise<boolean> => {
+      if (role === "admin" || bucket.ownerUserId === userId) return true;
+      if (bucket.ownerType === "organization" && bucket.ownerOrgId) {
+        const [m] = await db
+          .select()
+          .from(schema.member)
+          .where(and(eq(schema.member.organizationId, bucket.ownerOrgId), eq(schema.member.userId, userId)))
+          .limit(1);
+        return Boolean(m);
+      }
+      return false;
+    };
+
+    // (2) Direct REST Management API Key (`x-api-key: tfs_mgmt_...`)
+    if (!authorized) {
+      const rawApiKey = req.headers.get("x-api-key");
+      if (rawApiKey) {
+        try {
+          const verified = await (deps.auth.api as any).verifyApiKey({ body: { key: rawApiKey } });
+          if (verified?.valid && verified?.key?.referenceId) {
+            const [u] = await db
+              .select()
+              .from(schema.user)
+              .where(eq(schema.user.id, verified.key.referenceId))
+              .limit(1);
+            if (u && !u.banned && (await userCanReadBucket(u.id, u.role ?? "user"))) {
+              authorized = true;
+            }
+          }
+        } catch {
+          // fall through
+        }
+      }
+    }
+
+    // (3) Better Auth session cookie OR `Authorization: Bearer <token>`
     if (!authorized) {
       try {
         const session = await deps.auth.api.getSession({ headers: req.headers });
         if (session?.user && !(session.user as any).banned) {
-          const role = (session.user as any).role ?? "user";
-          if (role === "admin" || bucket.ownerUserId === session.user.id) {
+          if (await userCanReadBucket(session.user.id, (session.user as any).role ?? "user")) {
             authorized = true;
-          } else if (bucket.ownerType === "organization" && bucket.ownerOrgId) {
-            const [m] = await db
-              .select()
-              .from(schema.member)
-              .where(and(eq(schema.member.organizationId, bucket.ownerOrgId), eq(schema.member.userId, session.user.id)))
-              .limit(1);
-            if (m) authorized = true;
           }
         }
       } catch {

@@ -393,4 +393,35 @@ describe("Media Streaming, Timestamp Seeking, HLS Rewriting, & Partial TFENC1 Fr
     );
     expect(escapeRes.status).toBe(403);
   });
+
+  it("supports direct programmatic API streaming via Better Auth x-api-key header on both minting and stream endpoints", async () => {
+    // Create a Better Auth REST API Key (`tfs_mgmt_...`)
+    const keyRes = await fetch(`${baseURL}/_telefs/api/auth/api-key/create`, {
+      method: "POST",
+      headers: { "content-type": "application/json", cookie: adminCookie },
+      body: JSON.stringify({ name: "Backend Media App" }),
+    });
+    expect(keyRes.status).toBe(200);
+    const keyJson = (await keyRes.json()) as { key: string };
+    expect(keyJson.key.startsWith("tfs_mgmt_")).toBe(true);
+
+    // 1. Mint a streaming URL programmatically using ONLY `x-api-key` (no cookies!)
+    const mintRes = await fetch(`${baseURL}/_telefs/api/v1/objects/stream-url`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-api-key": keyJson.key },
+      body: JSON.stringify({ bucket: "cinema-vault", key: "music/symphony-lossless.flac", expiresSeconds: 3600 }),
+    });
+    expect(mintRes.status).toBe(200);
+    const mint = (await mintRes.json()) as { streamUrl: string; contentType: string };
+    expect(mint.contentType).toBe("audio/flac");
+
+    // 2. Stream directly using ONLY `x-api-key` + HTTP Range (no extra mint step needed!)
+    const directRes = await fetch(`${baseURL}/_telefs/stream/cinema-vault/music/symphony-lossless.flac`, {
+      headers: { "x-api-key": keyJson.key, Range: "bytes=0-4095" },
+    });
+    expect(directRes.status).toBe(206);
+    expect(directRes.headers.get("content-type")).toBe("audio/flac");
+    expect(directRes.headers.get("content-range")).toBe(`bytes 0-4095/${flacBytes.length}`);
+    expect(new Uint8Array(await directRes.arrayBuffer())).toEqual(flacBytes.subarray(0, 4096));
+  });
 });
