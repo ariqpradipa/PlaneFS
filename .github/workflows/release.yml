@@ -118,16 +118,17 @@ jobs:
         shell: bash
         run: |
           TAG="${{ steps.tag.outputs.value }}"
-          STAGE="dist-stage/planefs-${TAG}-${{ matrix.target_label }}"
-          mkdir -p "${STAGE}" dist-out
-          cp "apps/engine-rs/target/release/planefs-engine${{ matrix.ext }}" "${STAGE}/"
-          cp "apps/engine-rs/target/release/planefs-gateway${{ matrix.ext }}" "${STAGE}/"
-          cp "apps/engine-rs/target/release/planefs-mount${{ matrix.ext }}" "${STAGE}/"
+          ARCHIVE_BASE="planefs-rust-${TAG}-${{ matrix.target_label }}"
+          STAGE="dist-stage/${ARCHIVE_BASE}"
+          mkdir -p "${STAGE}/bin" dist-out
+          cp "apps/engine-rs/target/release/planefs-engine${{ matrix.ext }}" "${STAGE}/bin/"
+          cp "apps/engine-rs/target/release/planefs-gateway${{ matrix.ext }}" "${STAGE}/bin/"
+          cp "apps/engine-rs/target/release/planefs-mount${{ matrix.ext }}" "${STAGE}/bin/"
           cp LICENSE README.md "${STAGE}/"
           if [[ "${{ matrix.archive }}" == "zip" ]]; then
-            7z a -tzip "dist-out/planefs-${TAG}-${{ matrix.target_label }}.zip" "./${STAGE}"
+            7z a -tzip "dist-out/${ARCHIVE_BASE}.zip" "./${STAGE}"
           else
-            tar -C dist-stage -czf "dist-out/planefs-${TAG}-${{ matrix.target_label }}.tar.gz" "planefs-${TAG}-${{ matrix.target_label }}"
+            tar -C dist-stage -czf "dist-out/${ARCHIVE_BASE}.tar.gz" "${ARCHIVE_BASE}"
           fi
 
       - name: Upload binary archive artifact
@@ -136,11 +137,11 @@ jobs:
           name: binaries-${{ matrix.target_label }}
           path: dist-out/*
 
-  build-web-and-cli:
-    name: Build Console SPA & Standalone CLI Bundles
+  build-server-web-cli:
+    name: Build Pre-Built Server Bundles, Console SPA & Standalone CLIs
     needs: verify
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
 
     steps:
       - name: Checkout repository
@@ -162,27 +163,95 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
 
-      - name: Build Web Console SPA & standalone CLI binaries
+      - name: Build Console SPA, standalone Server + CLI bundles & desktop CLIs
         run: |
+          set -euo pipefail
           TAG="${{ steps.tag.outputs.value }}"
           pnpm install --frozen-lockfile
           pnpm build:web
-          mkdir -p dist-out
+          mkdir -p dist-out dist-stage
+
+          # Standalone Console SPA archive (useful for static CDN / custom deployments)
           tar -C apps/web -czf "dist-out/planefs-web-dist-${TAG}.tar.gz" dist
-          bun build apps/cli/src/index.ts --compile --target=bun-linux-x64 --outfile "dist-out/planefs-cli-${TAG}-linux-x86_64"
-          bun build apps/cli/src/index.ts --compile --target=bun-linux-arm64 --outfile "dist-out/planefs-cli-${TAG}-linux-aarch64"
-          bun build apps/cli/src/index.ts --compile --target=bun-darwin-arm64 --outfile "dist-out/planefs-cli-${TAG}-macos-aarch64"
+
+          # Build complete self-contained Server + CLI + Web Console + systemd/OpenRC/SMB bundles
+          # Zero Bun, Node, pnpm, or git required on target VMs!
+          TARGETS=(
+            "linux-x86_64:bun-linux-x64"
+            "linux-aarch64:bun-linux-arm64"
+            "linux-x86_64-musl:bun-linux-x64-musl"
+            "linux-aarch64-musl:bun-linux-arm64-musl"
+            "macos-aarch64:bun-darwin-arm64"
+          )
+
+          for entry in "${TARGETS[@]}"; do
+            LABEL="${entry%%:*}"
+            BUN_TARGET="${entry##*:}"
+            BUNDLE_NAME="planefs-server-${TAG}-${LABEL}"
+            STAGE="dist-stage/${BUNDLE_NAME}"
+            mkdir -p "${STAGE}/bin" "${STAGE}/web-dist" "${STAGE}/deploy/systemd" "${STAGE}/deploy/docker/smb"
+
+            echo "==> Compiling standalone planefs-server & planefs CLI for ${LABEL} (${BUN_TARGET})"
+            bun build apps/server/src/index.ts --compile --target="${BUN_TARGET}" --outfile "${STAGE}/bin/planefs-server"
+            bun build apps/cli/src/index.ts --compile --target="${BUN_TARGET}" --outfile "${STAGE}/bin/planefs"
+            chmod 0755 "${STAGE}/bin/planefs-server" "${STAGE}/bin/planefs"
+
+            # Publish standalone CLI binary as well for desktop `planefs mount` / `planefs login` users
+            cp "${STAGE}/bin/planefs" "dist-out/planefs-cli-${TAG}-${LABEL}"
+
+            # Bundle pre-built Console SPA + systemd/OpenRC/proxy/SMB templates
+            cp -R apps/web/dist/. "${STAGE}/web-dist/"
+            cp -R deploy/systemd/units deploy/systemd/openrc deploy/systemd/proxy "${STAGE}/deploy/systemd/"
+            cp deploy/systemd/planefs.env.example "${STAGE}/deploy/systemd/"
+            cp deploy/docker/smb/sync-smb.py deploy/docker/smb/smb.conf.template "${STAGE}/deploy/docker/smb/"
+            cp LICENSE "${STAGE}/"
+            printf '%s\n' "${TAG}" > "${STAGE}/VERSION"
+
+            tar -C dist-stage -czf "dist-out/${BUNDLE_NAME}.tar.gz" "${BUNDLE_NAME}"
+          done
+
+          # Standalone Windows CLI binary
           bun build apps/cli/src/index.ts --compile --target=bun-windows-x64 --outfile "dist-out/planefs-cli-${TAG}-windows-x86_64.exe"
 
-      - name: Upload web & CLI artifacts
+      - name: Smoke-test compiled linux-x86_64 server binary
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.tag.outputs.value }}"
+          TMP_TEST="$(mktemp -d)"
+          trap 'rm -rf "$TMP_TEST"' EXIT
+          tar -xzf "dist-out/planefs-server-${TAG}-linux-x86_64.tar.gz" -C "$TMP_TEST"
+          BUNDLE="$TMP_TEST/planefs-server-${TAG}-linux-x86_64"
+          PORT=19099 HOST=127.0.0.1 \
+            SQLITE_PATH="$TMP_TEST/test.db" \
+            LOCAL_CACHE_DIR="$TMP_TEST/cache" \
+            PLANEFS_WEB_DIST="$BUNDLE/web-dist" \
+            PLANEFS_TRANSPORT_MODE=memory \
+            BETTER_AUTH_SECRET="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" \
+            MASTER_ENCRYPTION_KEY="fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210" \
+            "$BUNDLE/bin/planefs-server" &
+          SERVER_PID=$!
+          trap 'kill "$SERVER_PID" 2>/dev/null || true; rm -rf "$TMP_TEST"' EXIT
+          for _ in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:19099/_planefs/healthz >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.25
+          done
+          curl -fsS http://127.0.0.1:19099/_planefs/healthz | grep -q '"pqcReady":true'
+          curl -fsS http://127.0.0.1:19099/_planefs/ | grep -qi 'PlaneFS'
+          "$BUNDLE/bin/planefs" --help >/dev/null
+          kill "$SERVER_PID" 2>/dev/null || true
+          wait "$SERVER_PID" 2>/dev/null || true
+
+      - name: Upload server, web & CLI artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: web-and-cli
+          name: server-web-and-cli
           path: dist-out/*
 
   publish-release:
     name: Publish GitHub Release & Checksums
-    needs: [build-rust-binaries, build-web-and-cli]
+    needs: [build-rust-binaries, build-server-web-cli]
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -205,7 +274,7 @@ jobs:
       - name: Generate SHA256SUMS.txt
         run: |
           cd release-assets
-          sha256sum * > SHA256SUMS.txt
+          LC_ALL=C sha256sum $(ls -1 | sort) > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Attest build provenance for release artifacts
@@ -223,6 +292,20 @@ jobs:
           prerelease: ${{ contains(steps.meta.outputs.tag, '-') }}
           files: release-assets/*
           body: |
+            ## Fast Bare-Metal Install / Upgrade (Pre-Built, SHA-256 Verified — Zero Local Build!)
+
+            Works on **Debian, Ubuntu, Arch Linux, Fedora/RHEL/Rocky, openSUSE, and Alpine OpenRC** (`x86_64` & `aarch64`, native `glibc` + Alpine `musl`):
+
+            ```bash
+            # Minimal (~65–100 MB RAM — 512 MB VPS Ready: S3, WebDAV, Streaming, MCP, Console UI)
+            curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/${{ steps.meta.outputs.tag }}/deploy/systemd/install.sh | sudo bash -s -- --version ${{ steps.meta.outputs.tag }} --profile minimal --domain storage.example.com --proxy caddy
+
+            # Fullstack (~130–220 MB RAM — adds pre-built Rust engine, NFSv3+TLS, native SMB 3.1.1 & iSCSI)
+            curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/${{ steps.meta.outputs.tag }}/deploy/systemd/install.sh | sudo bash -s -- --version ${{ steps.meta.outputs.tag }} --profile fullstack --domain storage.example.com --bind-ip 10.66.0.1 --proxy caddy
+            ```
+
+            *(Prefer compiling locally on the VM? Append `--build-from-source`.)*
+
             ## Container Images (GHCR — `linux/amd64` & `linux/arm64`)
 
             ```bash
@@ -232,10 +315,4 @@ jobs:
             docker pull ghcr.io/${{ steps.meta.outputs.owner }}/planefs-smb:${{ steps.meta.outputs.tag }}
             ```
 
-            ## Bare-Metal One-Line Install (Debian, Ubuntu, Arch, Fedora, Alpine OpenRC)
-
-            ```bash
-            curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/${{ steps.meta.outputs.tag }}/deploy/systemd/install.sh | sudo bash -s -- --profile minimal --domain storage.example.com --proxy caddy
-            ```
-
-            Verify downloaded release binaries against `SHA256SUMS.txt`.
+            All release tarballs and CLI executables are cryptographically verified against `SHA256SUMS.txt` and attested via GitHub Build Provenance.

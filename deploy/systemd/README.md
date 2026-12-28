@@ -8,8 +8,10 @@ Run **PlaneFS** natively on any Linux VM or bare-metal server with **zero Docker
 
 | Profile | Services Running | Idle RAM | Minimum VM | Supported Protocols |
 | :--- | :--- | :--- | :--- | :--- |
-| **`minimal`** | `planefs.service` (Bun + SQLite WAL + LRU cache) + optional Caddy/Nginx | **~65–100 MB** | **512 MB RAM / 1 vCPU** | **S3 API**, **WebDAV (`/_planefs/dav/*`)**, **Media Streaming**, **MCP Server**, **Console UI**, **Client-Side FUSE (`planefs mount`)** |
-| **`fullstack`** | `planefs` + Rust `planefs-engine` + Rust `planefs-gateway` + native Samba `smbd` & `planefs-smb-sync` | **~130–220 MB** | **1 GB RAM / 1–2 vCPU** | **All 6 Protocols:** S3, WebDAV, FUSE, **NFSv3 + RFC 9289 TLS**, **SMB 3.1.1**, **iSCSI Block Target** (+ FFmpeg thumbnails & Reed-Solomon `RS(k,m)`) |
+| **`minimal`** | Pre-built standalone `planefs-server` + SQLite WAL + LRU cache (+ optional Caddy/Nginx) | **~65–100 MB** | **512 MB RAM / 1 vCPU** | **S3 API**, **WebDAV (`/_planefs/dav/*`)**, **Media Streaming**, **MCP Server**, **Console UI**, **Client-Side FUSE (`planefs mount`)** |
+| **`fullstack`** | `planefs-server` + pre-built Rust `planefs-engine` + `planefs-gateway` + native Samba `smbd` & `planefs-smb-sync` | **~130–220 MB** | **1 GB RAM / 1–2 vCPU** | **All 6 Protocols:** S3, WebDAV, FUSE, **NFSv3 + RFC 9289 TLS**, **SMB 3.1.1**, **iSCSI Block Target** (+ FFmpeg thumbnails & Reed-Solomon `RS(k,m)`) |
+
+> **Pre-Built by Default (Zero Local Build):** `install.sh` downloads **SHA-256 verified** pre-built binaries from GitHub Releases (`x86_64` & `aarch64`, native `glibc` + native Alpine `musl`). Target VMs need **zero Bun, Node, pnpm, Rust/Cargo, or git**—even 512 MB VPSs install and upgrade in seconds. Pass `--build-from-source` only if you prefer compiling locally on the VM.
 
 ---
 
@@ -31,7 +33,7 @@ Run **PlaneFS** natively on any Linux VM or bare-metal server with **zero Docker
 
 ### Install — Minimal (~65–100 MB RAM — 512 MB VPS Ready)
 
-Installs Bun, builds the Console UI, generates 256-bit secrets into `/etc/planefs/planefs.env` (`0600`), enables hardened `systemd` (or Alpine OpenRC), and sets up auto-HTTPS via Caddy:
+Downloads the SHA-256 verified standalone `planefs-server`, `planefs` CLI, and pre-built Console SPA from GitHub Releases (no Bun, Node, or git needed), generates 256-bit secrets into `/etc/planefs/planefs.env` (`0600`), enables hardened `systemd` (or Alpine OpenRC), and configures auto-HTTPS via Caddy:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/ariqpradipa/PlaneFS/main/deploy/systemd/install.sh | sudo bash -s -- --profile minimal --domain storage.example.com --proxy caddy
@@ -39,10 +41,27 @@ curl -fsSL https://raw.githubusercontent.com/ariqpradipa/PlaneFS/main/deploy/sys
 
 ### Install — Fullstack (~130–220 MB RAM — All 6 Protocols: S3, WebDAV, FUSE, NFSv3+TLS, SMB 3.1.1, iSCSI)
 
+Downloads both the standalone `planefs-server` bundle and the pre-built Rust `planefs-engine`, `planefs-gateway`, and `planefs-mount` binaries (no Rust compiler needed on the VM!).
+
 > **Security:** Replace `10.66.0.1` with your private LAN, WireGuard, or Tailscale IP—never bind raw NFS/SMB/iSCSI to public `0.0.0.0`.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/ariqpradipa/PlaneFS/main/deploy/systemd/install.sh | sudo bash -s -- --profile fullstack --domain storage.example.com --bind-ip 10.66.0.1 --proxy caddy
+```
+
+### Upgrade, Pin a Release Version, or Opt-In Local Source Build
+
+Re-running `install.sh` atomically swaps `/usr/local/bin/planefs*` and `/opt/planefs/web-dist`, preserves `/etc/planefs/planefs.env`, `/var/lib/planefs`, and `/etc/samba/smb.conf`, and restarts your services cleanly:
+
+```bash
+# Upgrade to latest GitHub Release (Minimal):
+curl -fsSL https://raw.githubusercontent.com/ariqpradipa/PlaneFS/main/deploy/systemd/install.sh | sudo bash -s -- --profile minimal
+
+# Upgrade to a pinned release tag (e.g. v0.2.0):
+curl -fsSL https://raw.githubusercontent.com/ariqpradipa/PlaneFS/main/deploy/systemd/install.sh | sudo bash -s -- --version v0.2.0 --profile fullstack
+
+# Opt-in: compile locally from source instead of downloading pre-built releases:
+curl -fsSL https://raw.githubusercontent.com/ariqpradipa/PlaneFS/main/deploy/systemd/install.sh | sudo bash -s -- --build-from-source --profile minimal --domain storage.example.com --proxy caddy
 ```
 
 *(Want to preview before changing anything? Append `--dry-run`, or inspect the script first by cloning the repo and running `sudo ./deploy/systemd/install.sh ...`.)*
@@ -84,7 +103,9 @@ Import [`deploy/systemd/nixos/module.nix`](nixos/module.nix) directly into `/etc
   services.planefs = {
     enable = true;
     profile = "fullstack"; # or "minimal"
-    sourceDir = "/opt/planefs";
+    # Pre-built release binaries (or set serverBin = null & sourceDir = "/opt/planefs" to run via pkgs.bun):
+    serverBin = "/usr/local/bin/planefs-server";
+    webDistDir = "/opt/planefs/web-dist";
     environmentFile = "/etc/planefs/planefs.env"; # 0600 with BETTER_AUTH_SECRET & MASTER_ENCRYPTION_KEY
     domain = "storage.example.com";
     gatewayBindIp = "10.66.0.1"; # LAN / WireGuard / Tailscale IP

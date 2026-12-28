@@ -4,10 +4,9 @@
 name="planefs"
 description="PlaneFS Control Plane, S3, WebDAV & MCP Server"
 
-command="/usr/local/bin/bun"
-command_args="run /opt/planefs/apps/server/src/index.ts"
+command="/usr/local/bin/planefs-server"
 command_user="planefs:planefs"
-directory="/opt/planefs"
+directory="/var/lib/planefs"
 supervisor="supervise-daemon"
 respawn_delay=3
 respawn_max=0

@@ -21,6 +21,15 @@ let
   enableIscsi = cfg.enableIscsi || isFullstack;
   enableSmb = cfg.enableSmb || isFullstack;
   enableGateway = enableNfs || enableIscsi;
+  usePrebuiltServer = cfg.serverBin != null;
+  resolvedWebDist =
+    if cfg.webDistDir != null then cfg.webDistDir
+    else if usePrebuiltServer then "/opt/planefs/web-dist"
+    else "${cfg.sourceDir}/apps/web/dist";
+  resolvedSmbSync =
+    if cfg.smbSyncScript != null then cfg.smbSyncScript
+    else if usePrebuiltServer then "/usr/local/bin/planefs-sync-smb"
+    else "${cfg.sourceDir}/deploy/docker/smb/sync-smb.py";
 in
 {
   options.services.planefs = {
@@ -38,7 +47,28 @@ in
     sourceDir = lib.mkOption {
       type = lib.types.path;
       default = "/opt/planefs";
-      description = "Checkout directory containing PlaneFS monorepo (with built apps/web/dist).";
+      description = "Checkout directory containing PlaneFS monorepo (only needed when serverBin is null).";
+    };
+
+    serverBin = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "/usr/local/bin/planefs-server";
+      description = "Optional path to pre-built standalone planefs-server binary from GitHub Releases (eliminates Bun runtime & sourceDir requirement).";
+    };
+
+    webDistDir = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "/opt/planefs/web-dist";
+      description = "Path to pre-built Console SPA dist directory (defaults to /opt/planefs/web-dist when serverBin is set, else <sourceDir>/apps/web/dist).";
+    };
+
+    smbSyncScript = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "/usr/local/bin/planefs-sync-smb";
+      description = "Path to sync-smb.py controller script (defaults to /usr/local/bin/planefs-sync-smb when serverBin is set).";
     };
 
     dataDir = lib.mkOption {
@@ -162,7 +192,7 @@ in
         PORT = toString cfg.port;
         SQLITE_PATH = "${cfg.dataDir}/data/planefs.db";
         LOCAL_CACHE_DIR = "${cfg.dataDir}/cache";
-        PLANEFS_WEB_DIST = "${cfg.sourceDir}/apps/web/dist";
+        PLANEFS_WEB_DIST = resolvedWebDist;
         PLANEFS_PASSWORD_ALGO = "pbkdf2";
       } // lib.optionalAttrs (cfg.domain != null) {
         BETTER_AUTH_URL = "https://${cfg.domain}";
@@ -175,9 +205,12 @@ in
         Type = "simple";
         User = "planefs";
         Group = "planefs";
-        WorkingDirectory = cfg.sourceDir;
+        WorkingDirectory = if usePrebuiltServer then cfg.dataDir else cfg.sourceDir;
         EnvironmentFile = cfg.environmentFile;
-        ExecStart = "${cfg.bunPackage}/bin/bun run ${cfg.sourceDir}/apps/server/src/index.ts";
+        ExecStart =
+          if usePrebuiltServer
+          then cfg.serverBin
+          else "${cfg.bunPackage}/bin/bun run ${cfg.sourceDir}/apps/server/src/index.ts";
         Restart = "on-failure";
         RestartSec = "3s";
         LimitNOFILE = 65536;
@@ -302,7 +335,7 @@ in
       serviceConfig = {
         Type = "simple";
         EnvironmentFile = cfg.environmentFile;
-        ExecStart = "${pkgs.python3}/bin/python3 ${cfg.sourceDir}/deploy/docker/smb/sync-smb.py";
+        ExecStart = "${pkgs.python3}/bin/python3 ${resolvedSmbSync}";
         Restart = "on-failure";
         RestartSec = "5s";
       };

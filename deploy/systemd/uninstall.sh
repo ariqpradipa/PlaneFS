@@ -38,7 +38,9 @@ elif command -v rc-service >/dev/null 2>&1; then
   done
 fi
 
-rm -f /usr/local/bin/planefs-engine \
+rm -f /usr/local/bin/planefs-server \
+      /usr/local/bin/planefs \
+      /usr/local/bin/planefs-engine \
       /usr/local/bin/planefs-gateway \
       /usr/local/bin/planefs-mount \
       /usr/local/bin/planefs-sync-smb
