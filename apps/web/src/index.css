@@ -122,7 +122,8 @@
     @apply border-border outline-ring/50;
   }
   body {
-    @apply bg-background text-foreground;
+    @apply bg-background text-foreground antialiased selection:bg-sky-500/20 selection:text-foreground;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   }
   button:not(:disabled), [role="button"]:not(:disabled) {
     cursor: pointer;
@@ -132,23 +133,111 @@
   }
 }
 
+/* Subtle architectural grid background (Auth, Setup, Boot) */
 .telefs-grid-bg {
   background-image:
-    radial-gradient(circle at 50% 0%, oklch(0.68 0.15 232 / 14%), transparent 52%),
-    linear-gradient(to right, oklch(1 0 0 / 3%) 1px, transparent 1px),
-    linear-gradient(to bottom, oklch(1 0 0 / 3%) 1px, transparent 1px);
-  background-size: 100% 100%, 36px 36px, 36px 36px;
+    radial-gradient(ellipse 70% 45% at 50% -10%, oklch(0.68 0.14 232 / 11%), transparent 60%),
+    linear-gradient(to right, oklch(1 0 0 / 2.8%) 1px, transparent 1px),
+    linear-gradient(to bottom, oklch(1 0 0 / 2.8%) 1px, transparent 1px);
+  background-size: 100% 100%, 40px 40px, 40px 40px;
 }
 
 :root:not(.dark) .telefs-grid-bg {
   background-image:
-    radial-gradient(circle at 50% 0%, oklch(0.58 0.17 232 / 10%), transparent 52%),
-    linear-gradient(to right, oklch(0 0 0 / 3.5%) 1px, transparent 1px),
-    linear-gradient(to bottom, oklch(0 0 0 / 3.5%) 1px, transparent 1px);
-  background-size: 100% 100%, 36px 36px, 36px 36px;
+    radial-gradient(ellipse 70% 45% at 50% -10%, oklch(0.58 0.16 232 / 8%), transparent 60%),
+    linear-gradient(to right, oklch(0 0 0 / 3.2%) 1px, transparent 1px),
+    linear-gradient(to bottom, oklch(0 0 0 / 3.2%) 1px, transparent 1px);
+  background-size: 100% 100%, 40px 40px, 40px 40px;
+}
+
+/* Smooth enterprise page & staggered card transitions */
+@keyframes telefs-fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes telefs-shimmer {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+.telefs-page-enter {
+  animation: telefs-fade-up 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.telefs-stagger > * {
+  animation: telefs-fade-up 240ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+.telefs-stagger > *:nth-child(2) {
+  animation-delay: 40ms;
+}
+.telefs-stagger > *:nth-child(3) {
+  animation-delay: 80ms;
+}
+.telefs-stagger > *:nth-child(4) {
+  animation-delay: 120ms;
+}
+.telefs-stagger > *:nth-child(5) {
+  animation-delay: 160ms;
+}
+.telefs-stagger > *:nth-child(6) {
+  animation-delay: 200ms;
+}
+
+.telefs-shimmer {
+  position: relative;
+  overflow: hidden;
+}
+
+.telefs-shimmer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    oklch(1 0 0 / 7%) 45%,
+    oklch(1 0 0 / 12%) 50%,
+    oklch(1 0 0 / 7%) 55%,
+    transparent 100%
+  );
+  animation: telefs-shimmer 1.6s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+:root:not(.dark) .telefs-shimmer::after {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    oklch(1 0 0 / 45%) 45%,
+    oklch(1 0 0 / 70%) 50%,
+    oklch(1 0 0 / 45%) 55%,
+    transparent 100%
+  );
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .telefs-page-enter,
+  .telefs-stagger > *,
+  .telefs-shimmer::after {
+    animation: none !important;
+  }
 }
 
 [data-density="compact"] [data-slot="table-cell"] {
-  padding-top: 0.35rem;
-  padding-bottom: 0.35rem;
+  padding-top: 0.45rem;
+  padding-bottom: 0.45rem;
+}
+
+[data-density="compact"] [data-slot="table-head"] {
+  height: 2.25rem;
 }

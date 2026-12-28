@@ -185,7 +185,7 @@ export function FloatingUploadDock() {
   const totalSpeed = activeTasks.reduce((sum, t) => sum + t.speedBps, 0);
 
   return (
-    <div className="fixed right-4 bottom-4 z-40 w-72 rounded-xl border bg-popover/95 p-3 text-popover-foreground shadow-xl backdrop-blur-md">
+    <div className="fixed right-5 bottom-5 z-40 w-80 rounded-xl border bg-popover/95 p-3.5 text-popover-foreground shadow-2xl backdrop-blur-md animate-in slide-in-from-bottom-4 fade-in-0 duration-200">
       <div className="flex items-center justify-between gap-2 pb-2">
         <div className="flex items-center gap-2 text-xs font-medium">
           <Spinner className="size-3.5 text-sky-500" />

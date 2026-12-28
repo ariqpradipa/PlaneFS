@@ -321,10 +321,21 @@ export function TelegramView({ isAdmin }: TelegramViewProps) {
       </div>
 
       {/* Pool summary strip */}
-      {pools.length > 0 && (
+      {poolsQuery.isLoading ? (
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          {Array.from({ length: 2 }).map((_, i) => (
+            <Card key={i} size="sm">
+              <CardHeader className="space-y-2 pb-1">
+                <Skeleton className="h-4 w-40" />
+                <Skeleton className="h-3 w-48" />
+              </CardHeader>
+            </Card>
+          ))}
+        </div>
+      ) : pools.length > 0 ? (
+        <div className="telefs-stagger grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
           {pools.map((p) => (
-            <Card key={p.id} size="sm">
+            <Card key={p.id} size="sm" className="hover:ring-foreground/20">
               <CardHeader className="pb-1">
                 <div className="flex items-center justify-between">
                   <CardTitle className="text-sm">{p.name}</CardTitle>
@@ -339,10 +350,35 @@ export function TelegramView({ isAdmin }: TelegramViewProps) {
             </Card>
           ))}
         </div>
-      )}
+      ) : null}
 
       {poolsQuery.isLoading ? (
-        <Skeleton className="h-64 w-full rounded-xl" />
+        <Card className="overflow-hidden py-0">
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Bot</TableHead>
+                <TableHead>Token Hint</TableHead>
+                <TableHead>Status</TableHead>
+                <TableHead className="text-right">Concurrency / Weight</TableHead>
+                <TableHead className="text-right">Transferred</TableHead>
+                <TableHead>Enabled</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {Array.from({ length: 3 }).map((_, i) => (
+                <TableRow key={i}>
+                  <TableCell><Skeleton className="h-4 w-32" /></TableCell>
+                  <TableCell><Skeleton className="h-3.5 w-24" /></TableCell>
+                  <TableCell><Skeleton className="h-5 w-16 rounded-full" /></TableCell>
+                  <TableCell className="text-right"><Skeleton className="ml-auto h-3.5 w-16" /></TableCell>
+                  <TableCell className="text-right"><Skeleton className="ml-auto h-3.5 w-16" /></TableCell>
+                  <TableCell><Skeleton className="h-5 w-9 rounded-full" /></TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </Card>
       ) : (
         <Tabs defaultValue="bots">
           <TabsList>

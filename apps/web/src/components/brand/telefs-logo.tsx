@@ -4,7 +4,7 @@ export function TelefsLogo({ className }: { className?: string }) {
   return (
     <div
       className={cn(
-        "flex size-7 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-sky-500 via-cyan-500 to-indigo-600 text-white shadow-sm ring-1 ring-white/20",
+        "flex size-7 shrink-0 items-center justify-center rounded-lg bg-zinc-950 text-sky-400 shadow-xs ring-1 ring-white/15 dark:bg-zinc-900 dark:ring-white/12",
         className
       )}
     >

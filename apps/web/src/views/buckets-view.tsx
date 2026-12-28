@@ -5,6 +5,7 @@ import {
   FolderOpenIcon,
   HardDriveIcon,
   LockIcon,
+  MoreHorizontalIcon,
   PlusIcon,
   RefreshCwIcon,
   SearchIcon,
@@ -35,6 +36,13 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import {
   Empty,
   EmptyContent,
@@ -228,11 +236,32 @@ export function BucketsView() {
       </div>
 
       {bucketsQuery.isLoading ? (
-        <div className="space-y-2">
-          {Array.from({ length: 4 }).map((_, i) => (
-            <Skeleton key={i} className="h-12 w-full rounded-lg" />
-          ))}
-        </div>
+        <Card className="overflow-hidden py-0">
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Bucket</TableHead>
+                <TableHead>Scope</TableHead>
+                <TableHead className="text-right">Objects</TableHead>
+                <TableHead className="text-right">Logical Size</TableHead>
+                <TableHead>Policies</TableHead>
+                <TableHead className="text-right">Actions</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {Array.from({ length: 5 }).map((_, i) => (
+                <TableRow key={i}>
+                  <TableCell><Skeleton className="h-4 w-36" /></TableCell>
+                  <TableCell><Skeleton className="h-5 w-16 rounded-full" /></TableCell>
+                  <TableCell className="text-right"><Skeleton className="ml-auto h-4 w-12" /></TableCell>
+                  <TableCell className="text-right"><Skeleton className="ml-auto h-4 w-16" /></TableCell>
+                  <TableCell><Skeleton className="h-5 w-24 rounded-full" /></TableCell>
+                  <TableCell className="text-right"><Skeleton className="ml-auto h-7 w-16 rounded-md" /></TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </Card>
       ) : filteredBuckets.length === 0 ? (
         <Card>
           <CardContent className="py-10">
@@ -343,25 +372,36 @@ export function BucketsView() {
                       >
                         Browse
                       </Button>
-                      <Button
-                        variant="ghost"
-                        size="icon-xs"
-                        title="Bucket settings"
-                        onClick={() => openEdit(b)}
-                      >
-                        <Settings2Icon className="size-3.5" />
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="icon-xs"
-                        title="Delete bucket"
-                        onClick={() => {
-                          setDeleteTarget(b);
-                          setForceDelete(false);
-                        }}
-                      >
-                        <Trash2Icon className="size-3.5 text-destructive" />
-                      </Button>
+                      <DropdownMenu>
+                        <DropdownMenuTrigger
+                          render={
+                            <Button variant="ghost" size="icon-xs" aria-label={`Actions for ${b.name}`} />
+                          }
+                        >
+                          <MoreHorizontalIcon className="size-4" />
+                        </DropdownMenuTrigger>
+                        <DropdownMenuContent align="end" className="w-44">
+                          <DropdownMenuItem onClick={() => navigate(`/buckets/${encodeURIComponent(b.name)}`)}>
+                            <FolderOpenIcon className="size-4" />
+                            <span>Browse Objects</span>
+                          </DropdownMenuItem>
+                          <DropdownMenuItem onClick={() => openEdit(b)}>
+                            <Settings2Icon className="size-4" />
+                            <span>Bucket Settings</span>
+                          </DropdownMenuItem>
+                          <DropdownMenuSeparator />
+                          <DropdownMenuItem
+                            variant="destructive"
+                            onClick={() => {
+                              setDeleteTarget(b);
+                              setForceDelete(false);
+                            }}
+                          >
+                            <Trash2Icon className="size-4" />
+                            <span>Delete Bucket</span>
+                          </DropdownMenuItem>
+                        </DropdownMenuContent>
+                      </DropdownMenu>
                     </div>
                   </TableCell>
                 </TableRow>

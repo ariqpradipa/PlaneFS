@@ -9,6 +9,7 @@ import {
   EyeIcon,
   FlameIcon,
   MailPlusIcon,
+  MoreHorizontalIcon,
   PlusIcon,
   RefreshCwIcon,
   SearchIcon,
@@ -44,6 +45,13 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import {
   Empty,
   EmptyDescription,
   EmptyHeader,
@@ -61,6 +69,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Slider } from "@/components/ui/slider";
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
@@ -137,10 +146,13 @@ export function AdminView({ isAdmin, currentUserId, status }: AdminViewProps) {
     queryFn: () => api.listAuditLogs(150),
   });
 
-  // Ban / Unban state
+  // Ban / Unban & Destructive Confirmations state
   const [banTarget, setBanTarget] = React.useState<AdminUserRow | null>(null);
   const [banReason, setBanReason] = React.useState("");
   const [banning, setBanning] = React.useState(false);
+  const [impersonateTarget, setImpersonateTarget] = React.useState<AdminUserRow | null>(null);
+  const [deleteInvTarget, setDeleteInvTarget] = React.useState<{ id: string; email: string } | null>(null);
+  const [deleteNodeTarget, setDeleteNodeTarget] = React.useState<ProcessorNodeDTO | null>(null);
 
   // Invitation dialog
   const [invOpen, setInvOpen] = React.useState(false);
@@ -276,10 +288,21 @@ export function AdminView({ isAdmin, currentUserId, status }: AdminViewProps) {
         toast.error(res.error.message || "Impersonation failed");
         return;
       }
+      setImpersonateTarget(null);
       toast.success(`Impersonating ${u.email}...`);
       window.location.reload();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Impersonation failed");
+    }
+  };
+
+  const handleSetUserRole = async (u: AdminUserRow, nextRole: "admin" | "user") => {
+    try {
+      await api.setAdminUserRole(u.id, nextRole);
+      await queryClient.invalidateQueries({ queryKey: ["admin-users"] });
+      toast.success(`Updated ${u.email} role to ${nextRole}`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to update user role");
     }
   };
 
@@ -525,80 +548,124 @@ export function AdminView({ isAdmin, currentUserId, status }: AdminViewProps) {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {users.map((u) => {
-                  const isSelf = u.id === currentUserId;
-                  return (
-                    <TableRow key={u.id}>
+                {usersQuery.isLoading ? (
+                  Array.from({ length: 4 }).map((_, i) => (
+                    <TableRow key={i}>
                       <TableCell>
                         <div className="flex items-center gap-2.5">
-                          <Avatar size="sm">
-                            <AvatarFallback className="text-[11px]">
-                              {(u.name || u.email).slice(0, 2).toUpperCase()}
-                            </AvatarFallback>
-                          </Avatar>
-                          <div>
-                            <div className="text-sm font-medium">
-                              {u.name} {isSelf && <Badge variant="secondary" className="ml-1 text-[10px]">You</Badge>}
-                            </div>
-                            <div className="text-xs text-muted-foreground">{u.email}</div>
+                          <Skeleton className="size-7 rounded-full" />
+                          <div className="space-y-1.5">
+                            <Skeleton className="h-3.5 w-28" />
+                            <Skeleton className="h-3 w-40" />
                           </div>
                         </div>
                       </TableCell>
-                      <TableCell>
-                        <Badge variant={u.role === "admin" ? "default" : "outline"} className="capitalize">
-                          {u.role || "user"}
-                        </Badge>
-                      </TableCell>
-                      <TableCell>
-                        {u.banned ? (
-                          <Badge variant="destructive">Banned</Badge>
-                        ) : (
-                          <Badge variant="secondary" className="text-emerald-500">
-                            Active
-                          </Badge>
-                        )}
-                      </TableCell>
-                      <TableCell className="text-xs text-muted-foreground tabular-nums">
-                        {formatDate(u.createdAt)}
-                      </TableCell>
-                      <TableCell className="text-right">
-                        {!isSelf && (
-                          <div className="flex items-center justify-end gap-1">
-                            <Button
-                              variant="outline"
-                              size="xs"
-                              onClick={() => void handleImpersonate(u)}
-                              disabled={Boolean(u.banned)}
-                            >
-                              <UserCogIcon className="size-3" />
-                              Impersonate
-                            </Button>
-                            <Button
-                              variant={u.banned ? "secondary" : "destructive"}
-                              size="xs"
-                              onClick={() => {
-                                setBanTarget(u);
-                                setBanReason("");
+                      <TableCell><Skeleton className="h-7 w-24 rounded-md" /></TableCell>
+                      <TableCell><Skeleton className="h-5 w-16 rounded-full" /></TableCell>
+                      <TableCell><Skeleton className="h-3.5 w-20" /></TableCell>
+                      <TableCell className="text-right"><Skeleton className="ml-auto h-7 w-8 rounded-md" /></TableCell>
+                    </TableRow>
+                  ))
+                ) : (
+                  users.map((u) => {
+                    const isSelf = u.id === currentUserId;
+                    return (
+                      <TableRow key={u.id}>
+                        <TableCell>
+                          <div className="flex items-center gap-2.5">
+                            <Avatar size="sm">
+                              <AvatarFallback className="text-[11px]">
+                                {(u.name || u.email).slice(0, 2).toUpperCase()}
+                              </AvatarFallback>
+                            </Avatar>
+                            <div>
+                              <div className="text-sm font-medium">
+                                {u.name} {isSelf && <Badge variant="secondary" className="ml-1 text-[10px]">You</Badge>}
+                              </div>
+                              <div className="text-xs text-muted-foreground">{u.email}</div>
+                            </div>
+                          </div>
+                        </TableCell>
+                        <TableCell>
+                          {isSelf ? (
+                            <Badge variant={u.role === "admin" ? "default" : "outline"} className="capitalize">
+                              {u.role || "user"}
+                            </Badge>
+                          ) : (
+                            <Select
+                              value={u.role === "admin" ? "admin" : "user"}
+                              onValueChange={(v) => {
+                                if (v === "admin" || v === "user") void handleSetUserRole(u, v);
                               }}
                             >
-                              {u.banned ? (
-                                <>
-                                  <UserCheckIcon className="size-3" />
-                                  Unban
-                                </>
-                              ) : (
-                                <>
-                                  <BanIcon className="size-3" />
-                                  Ban
-                                </>
-                              )}
-                            </Button>
-                          </div>
-                        )}
-                      </TableCell>
-                    </TableRow>
-                  );
-                })}
+                              <SelectTrigger size="sm" className="w-28 capitalize">
+                                <SelectValue />
+                              </SelectTrigger>
+                              <SelectContent>
+                                <SelectItem value="user">User</SelectItem>
+                                <SelectItem value="admin">Admin</SelectItem>
+                              </SelectContent>
+                            </Select>
+                          )}
+                        </TableCell>
+                        <TableCell>
+                          {u.banned ? (
+                            <Badge variant="destructive">Banned</Badge>
+                          ) : (
+                            <Badge variant="secondary" className="text-emerald-500">
+                              Active
+                            </Badge>
+                          )}
+                        </TableCell>
+                        <TableCell className="text-xs text-muted-foreground tabular-nums">
+                          {formatDate(u.createdAt)}
+                        </TableCell>
+                        <TableCell className="text-right">
+                          {!isSelf && (
+                            <DropdownMenu>
+                              <DropdownMenuTrigger
+                                render={
+                                  <Button variant="ghost" size="icon-xs" aria-label={`Manage ${u.email}`} />
+                                }
+                              >
+                                <MoreHorizontalIcon className="size-4" />
+                              </DropdownMenuTrigger>
+                              <DropdownMenuContent align="end" className="w-44">
+                                <DropdownMenuItem
+                                  disabled={Boolean(u.banned)}
+                                  onClick={() => setImpersonateTarget(u)}
+                                >
+                                  <UserCogIcon className="size-4" />
+                                  <span>Impersonate User</span>
+                                </DropdownMenuItem>
+                                <DropdownMenuSeparator />
+                                <DropdownMenuItem
+                                  variant={u.banned ? "default" : "destructive"}
+                                  onClick={() => {
+                                    setBanTarget(u);
+                                    setBanReason("");
+                                  }}
+                                >
+                                  {u.banned ? (
+                                    <>
+                                      <UserCheckIcon className="size-4" />
+                                      <span>Unban User</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <BanIcon className="size-4" />
+                                      <span>Ban User</span>
+                                    </>
+                                  )}
+                                </DropdownMenuItem>
+                              </DropdownMenuContent>
+                            </DropdownMenu>
+                          )}
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })
+                )}
               </TableBody>
             </Table>
           </Card>
@@ -656,7 +723,8 @@ export function AdminView({ isAdmin, currentUserId, status }: AdminViewProps) {
                           <Button
                             variant="ghost"
                             size="icon-xs"
-                            onClick={() => void handleDeleteInvitation(inv.id)}
+                            aria-label={`Revoke invitation for ${inv.email}`}
+                            onClick={() => setDeleteInvTarget({ id: inv.id, email: inv.email })}
                           >
                             <Trash2Icon className="size-3.5 text-destructive" />
                           </Button>
@@ -953,7 +1021,17 @@ export function AdminView({ isAdmin, currentUserId, status }: AdminViewProps) {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {nodes.length === 0 ? (
+                {nodesQuery.isLoading ? (
+                  Array.from({ length: 3 }).map((_, i) => (
+                    <TableRow key={i}>
+                      <TableCell><Skeleton className="h-4 w-36" /></TableCell>
+                      <TableCell><Skeleton className="h-5 w-16 rounded-full" /></TableCell>
+                      <TableCell><Skeleton className="h-5 w-28 rounded-full" /></TableCell>
+                      <TableCell><Skeleton className="h-5 w-20 rounded-full" /></TableCell>
+                      <TableCell className="text-right"><Skeleton className="ml-auto h-7 w-20 rounded-md" /></TableCell>
+                    </TableRow>
+                  ))
+                ) : nodes.length === 0 ? (
                   <TableRow>
                     <TableCell colSpan={5} className="py-8 text-center text-xs text-muted-foreground">
                       No external processor nodes registered. Deploy one using the docker-compose snippet below.
@@ -1031,7 +1109,8 @@ export function AdminView({ isAdmin, currentUserId, status }: AdminViewProps) {
                           <Button
                             variant="ghost"
                             size="icon-xs"
-                            onClick={() => void handleDeleteNode(node.id)}
+                            aria-label={`Delete processor node ${node.name}`}
+                            onClick={() => setDeleteNodeTarget(node)}
                           >
                             <Trash2Icon className="size-3.5 text-destructive" />
                           </Button>
@@ -1096,7 +1175,18 @@ export function AdminView({ isAdmin, currentUserId, status }: AdminViewProps) {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {filteredLogs.length === 0 ? (
+                {auditQuery.isLoading ? (
+                  Array.from({ length: 6 }).map((_, i) => (
+                    <TableRow key={i}>
+                      <TableCell><Skeleton className="h-3.5 w-16" /></TableCell>
+                      <TableCell><Skeleton className="h-5 w-28 rounded-full" /></TableCell>
+                      <TableCell><Skeleton className="h-3.5 w-32" /></TableCell>
+                      <TableCell><Skeleton className="h-3.5 w-36" /></TableCell>
+                      <TableCell><Skeleton className="h-5 w-12 rounded-full" /></TableCell>
+                      <TableCell className="text-right"><Skeleton className="ml-auto h-6 w-6 rounded-md" /></TableCell>
+                    </TableRow>
+                  ))
+                ) : filteredLogs.length === 0 ? (
                   <TableRow>
                     <TableCell colSpan={6} className="py-8 text-center text-xs text-muted-foreground">
                       No audit logs match the current filter.
@@ -1466,6 +1556,78 @@ export function AdminView({ isAdmin, currentUserId, status }: AdminViewProps) {
           <DialogFooter showCloseButton />
         </DialogContent>
       </Dialog>
+
+      {/* Impersonate User Confirmation AlertDialog */}
+      <AlertDialog open={Boolean(impersonateTarget)} onOpenChange={(o) => !o && setImpersonateTarget(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Impersonate {impersonateTarget?.email}?</AlertDialogTitle>
+            <AlertDialogDescription>
+              Switches your browser session to act as <span className="font-medium text-foreground">{impersonateTarget?.name}</span>.
+              An amber banner remains pinned at the top so you can exit impersonation at any time.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction onClick={() => impersonateTarget && void handleImpersonate(impersonateTarget)}>
+              Start Impersonation
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      {/* Revoke Invitation Confirmation AlertDialog */}
+      <AlertDialog open={Boolean(deleteInvTarget)} onOpenChange={(o) => !o && setDeleteInvTarget(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Revoke invitation for {deleteInvTarget?.email}?</AlertDialogTitle>
+            <AlertDialogDescription>
+              This email will no longer be able to register while registration is set to invite-only.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              variant="destructive"
+              onClick={() => {
+                if (deleteInvTarget) {
+                  void handleDeleteInvitation(deleteInvTarget.id);
+                  setDeleteInvTarget(null);
+                }
+              }}
+            >
+              Revoke Invitation
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      {/* Delete Processor Node Confirmation AlertDialog */}
+      <AlertDialog open={Boolean(deleteNodeTarget)} onOpenChange={(o) => !o && setDeleteNodeTarget(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Remove processor node &quot;{deleteNodeTarget?.name}&quot;?</AlertDialogTitle>
+            <AlertDialogDescription>
+              TeleFS will stop routing MTProto chunk streaming and thumbnail generation to{" "}
+              <span className="font-mono">{deleteNodeTarget?.baseUrl}</span>. Existing Telegram chunks remain intact.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              variant="destructive"
+              onClick={() => {
+                if (deleteNodeTarget) {
+                  void handleDeleteNode(deleteNodeTarget.id);
+                  setDeleteNodeTarget(null);
+                }
+              }}
+            >
+              Remove Node
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }

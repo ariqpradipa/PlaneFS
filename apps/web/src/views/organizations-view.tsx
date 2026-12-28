@@ -11,6 +11,16 @@ import {
   UsersIcon,
 } from "lucide-react";
 import { toast } from "sonner";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -40,6 +50,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import {
   Table,
@@ -75,10 +86,13 @@ export function OrganizationsView() {
   const [inviteRole, setInviteRole] = React.useState<TelefsOrgRole>("uploader");
   const [inviting, setInviting] = React.useState(false);
 
-  // Create Team Dialog
+  // Create Team Dialog & Destructive confirmations
   const [teamOpen, setTeamOpen] = React.useState(false);
   const [teamName, setTeamName] = React.useState("");
   const [creatingTeam, setCreatingTeam] = React.useState(false);
+  const [removeMemberTarget, setRemoveMemberTarget] = React.useState<{ id: string; label: string } | null>(null);
+  const [cancelInviteTarget, setCancelInviteTarget] = React.useState<{ id: string; email: string } | null>(null);
+  const [removeTeamTarget, setRemoveTeamTarget] = React.useState<{ id: string; name: string } | null>(null);
 
   const teamsQuery = useQuery({
     queryKey: ["org-teams", activeOrg?.id],
@@ -272,10 +286,10 @@ export function OrganizationsView() {
       </div>
 
       {/* Organization Selector Cards */}
-      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+      <div className="telefs-stagger grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
         <Card
           size="sm"
-          className={!activeOrg ? "ring-2 ring-primary" : "cursor-pointer hover:bg-muted/40"}
+          className={!activeOrg ? "ring-2 ring-primary" : "cursor-pointer hover:bg-muted/40 hover:ring-foreground/20"}
           onClick={() => void handleSwitchOrg(null)}
         >
           <CardHeader className="pb-1">
@@ -287,28 +301,37 @@ export function OrganizationsView() {
           </CardHeader>
         </Card>
 
-        {orgs.map((org) => {
-          const isCurrent = activeOrg?.id === org.id;
-          return (
-            <Card
-              key={org.id}
-              size="sm"
-              className={isCurrent ? "ring-2 ring-primary" : "cursor-pointer hover:bg-muted/40"}
-              onClick={() => void handleSwitchOrg(org.id)}
-            >
-              <CardHeader className="pb-1">
-                <div className="flex items-center justify-between gap-2">
-                  <CardTitle className="flex items-center gap-1.5 truncate text-sm">
-                    <Building2Icon className="size-3.5 shrink-0 text-sky-500" />
-                    <span className="truncate">{org.name}</span>
-                  </CardTitle>
-                  {isCurrent && <Badge className="text-[10px]">Active</Badge>}
-                </div>
-                <CardDescription className="font-mono text-xs">{org.slug}</CardDescription>
-              </CardHeader>
-            </Card>
-          );
-        })}
+        {orgsHook.isPending
+          ? Array.from({ length: 2 }).map((_, i) => (
+              <Card key={i} size="sm">
+                <CardHeader className="space-y-2 pb-1">
+                  <Skeleton className="h-4 w-32" />
+                  <Skeleton className="h-3 w-24" />
+                </CardHeader>
+              </Card>
+            ))
+          : orgs.map((org) => {
+              const isCurrent = activeOrg?.id === org.id;
+              return (
+                <Card
+                  key={org.id}
+                  size="sm"
+                  className={isCurrent ? "ring-2 ring-primary" : "cursor-pointer hover:bg-muted/40 hover:ring-foreground/20"}
+                  onClick={() => void handleSwitchOrg(org.id)}
+                >
+                  <CardHeader className="pb-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <CardTitle className="flex items-center gap-1.5 truncate text-sm">
+                        <Building2Icon className="size-3.5 shrink-0 text-sky-500" />
+                        <span className="truncate">{org.name}</span>
+                      </CardTitle>
+                      {isCurrent && <Badge className="text-[10px]">Active</Badge>}
+                    </div>
+                    <CardDescription className="font-mono text-xs">{org.slug}</CardDescription>
+                  </CardHeader>
+                </Card>
+              );
+            })}
       </div>
 
       {!activeOrg ? (
@@ -401,7 +424,12 @@ export function OrganizationsView() {
                         <Button
                           variant="ghost"
                           size="icon-xs"
-                          onClick={() => void handleRemoveMember(m.id)}
+                          onClick={() =>
+                            setRemoveMemberTarget({
+                              id: m.id,
+                              label: m.user?.email || m.user?.name || "this member",
+                            })
+                          }
                           aria-label="Remove member"
                         >
                           <Trash2Icon className="size-3.5 text-destructive" />
@@ -445,7 +473,7 @@ export function OrganizationsView() {
                               <Button
                                 variant="ghost"
                                 size="xs"
-                                onClick={() => void handleCancelInvitation(inv.id)}
+                                onClick={() => setCancelInviteTarget({ id: inv.id, email: inv.email })}
                               >
                                 Cancel
                               </Button>
@@ -472,7 +500,18 @@ export function OrganizationsView() {
               </Button>
             </div>
 
-            {(teamsQuery.data?.length ?? 0) === 0 ? (
+            {teamsQuery.isLoading ? (
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                {Array.from({ length: 3 }).map((_, i) => (
+                  <Card key={i} size="sm">
+                    <CardHeader className="space-y-2 pb-1">
+                      <Skeleton className="h-4 w-28" />
+                      <Skeleton className="h-3 w-36" />
+                    </CardHeader>
+                  </Card>
+                ))}
+              </div>
+            ) : (teamsQuery.data?.length ?? 0) === 0 ? (
               <Card>
                 <CardContent className="py-10">
                   <Empty>
@@ -499,7 +538,7 @@ export function OrganizationsView() {
                         <Button
                           variant="ghost"
                           size="icon-xs"
-                          onClick={() => void handleRemoveTeam(t.id)}
+                          onClick={() => setRemoveTeamTarget({ id: t.id, name: t.name })}
                           aria-label="Remove team"
                         >
                           <Trash2Icon className="size-3.5 text-destructive" />
@@ -704,6 +743,85 @@ export function OrganizationsView() {
           </form>
         </DialogContent>
       </Dialog>
+
+      {/* Remove Member Confirmation AlertDialog */}
+      <AlertDialog open={Boolean(removeMemberTarget)} onOpenChange={(o) => !o && setRemoveMemberTarget(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Remove {removeMemberTarget?.label}?</AlertDialogTitle>
+            <AlertDialogDescription>
+              This user will immediately lose access to all buckets, S3 keys, and MCP tokens scoped to{" "}
+              <span className="font-medium text-foreground">{activeOrg?.name}</span>.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              variant="destructive"
+              onClick={() => {
+                if (removeMemberTarget) {
+                  void handleRemoveMember(removeMemberTarget.id);
+                  setRemoveMemberTarget(null);
+                }
+              }}
+            >
+              Remove Member
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      {/* Cancel Invitation Confirmation AlertDialog */}
+      <AlertDialog open={Boolean(cancelInviteTarget)} onOpenChange={(o) => !o && setCancelInviteTarget(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Cancel invitation for {cancelInviteTarget?.email}?</AlertDialogTitle>
+            <AlertDialogDescription>
+              The pending workspace invitation will be revoked immediately.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              variant="destructive"
+              onClick={() => {
+                if (cancelInviteTarget) {
+                  void handleCancelInvitation(cancelInviteTarget.id);
+                  setCancelInviteTarget(null);
+                }
+              }}
+            >
+              Cancel Invitation
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      {/* Remove Team Confirmation AlertDialog */}
+      <AlertDialog open={Boolean(removeTeamTarget)} onOpenChange={(o) => !o && setRemoveTeamTarget(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Delete team &quot;{removeTeamTarget?.name}&quot;?</AlertDialogTitle>
+            <AlertDialogDescription>
+              Removes the team from {activeOrg?.name}. Existing workspace buckets remain intact.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              variant="destructive"
+              onClick={() => {
+                if (removeTeamTarget) {
+                  void handleRemoveTeam(removeTeamTarget.id);
+                  setRemoveTeamTarget(null);
+                }
+              }}
+            >
+              Delete Team
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }

@@ -35,6 +35,7 @@ import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui
 import { Input } from "@/components/ui/input";
 import { InputOTP, InputOTPGroup, InputOTPSeparator, InputOTPSlot } from "@/components/ui/input-otp";
 import { Separator } from "@/components/ui/separator";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import {
   Table,
@@ -74,9 +75,12 @@ export function SettingsView({ user, currentSessionId, onSessionRefresh }: Setti
   const [newPassword, setNewPassword] = React.useState("");
   const [changingPw, setChangingPw] = React.useState(false);
 
-  // Passkeys
+  // Passkeys & Session Confirmations
   const [passkeyName, setPasskeyName] = React.useState("");
   const [addingPasskey, setAddingPasskey] = React.useState(false);
+  const [deletePasskeyTarget, setDeletePasskeyTarget] = React.useState<{ id: string; name: string } | null>(null);
+  const [revokeSessionTarget, setRevokeSessionTarget] = React.useState<{ token: string; label: string } | null>(null);
+  const [revokeOthersOpen, setRevokeOthersOpen] = React.useState(false);
 
   // 2FA TOTP
   const [tfaPassword, setTfaPassword] = React.useState("");
@@ -484,7 +488,11 @@ export function SettingsView({ user, currentSessionId, onSessionRefresh }: Setti
               </div>
 
               <div className="space-y-2">
-                {(passkeysQuery.data ?? []).length === 0 ? (
+                {passkeysQuery.isLoading ? (
+                  Array.from({ length: 2 }).map((_, i) => (
+                    <Skeleton key={i} className="h-14 w-full rounded-lg" />
+                  ))
+                ) : (passkeysQuery.data ?? []).length === 0 ? (
                   <div className="rounded-lg border border-dashed py-6 text-center text-xs text-muted-foreground">
                     No passkeys registered yet.
                   </div>
@@ -492,7 +500,7 @@ export function SettingsView({ user, currentSessionId, onSessionRefresh }: Setti
                   passkeysQuery.data!.map((pk) => (
                     <div
                       key={pk.id}
-                      className="flex items-center justify-between rounded-lg border bg-muted/30 px-3 py-2 text-xs"
+                      className="flex items-center justify-between rounded-lg border bg-muted/30 px-3.5 py-2.5 text-xs"
                     >
                       <div>
                         <div className="font-medium">{pk.name || "Passkey"}</div>
@@ -503,7 +511,7 @@ export function SettingsView({ user, currentSessionId, onSessionRefresh }: Setti
                       <Button
                         variant="ghost"
                         size="icon-xs"
-                        onClick={() => void handleDeletePasskey(pk.id)}
+                        onClick={() => setDeletePasskeyTarget({ id: pk.id, name: pk.name || "Passkey" })}
                         aria-label="Delete passkey"
                       >
                         <Trash2Icon className="size-3.5 text-destructive" />
@@ -622,7 +630,7 @@ export function SettingsView({ user, currentSessionId, onSessionRefresh }: Setti
             <div className="text-xs text-muted-foreground">
               Manage browser sessions and authorized TeleFS CLI device tokens.
             </div>
-            <Button variant="outline" size="sm" onClick={() => void handleRevokeOtherSessions()}>
+            <Button variant="outline" size="sm" onClick={() => setRevokeOthersOpen(true)}>
               Sign Out Other Devices
             </Button>
           </div>
@@ -638,43 +646,59 @@ export function SettingsView({ user, currentSessionId, onSessionRefresh }: Setti
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {(sessionsQuery.data ?? []).map((sess) => {
-                  const isCurrent = sess.id === currentSessionId;
-                  return (
-                    <TableRow key={sess.id}>
-                      <TableCell>
-                        <div className="flex items-center gap-2">
-                          <LaptopIcon className="size-4 shrink-0 text-muted-foreground" />
-                          <div className="max-w-md truncate text-xs">
-                            {sess.userAgent || "TeleFS Client Session"}
-                          </div>
-                          {isCurrent && (
-                            <Badge variant="secondary" className="text-[10px]">
-                              Current
-                            </Badge>
-                          )}
-                        </div>
-                      </TableCell>
-                      <TableCell className="font-mono text-xs text-muted-foreground">
-                        {sess.ipAddress || "—"}
-                      </TableCell>
-                      <TableCell className="text-xs text-muted-foreground tabular-nums">
-                        {formatDate(sess.expiresAt)}
-                      </TableCell>
-                      <TableCell className="text-right">
-                        {!isCurrent && (
-                          <Button
-                            variant="ghost"
-                            size="xs"
-                            onClick={() => void handleRevokeSession(sess.token)}
-                          >
-                            Revoke
-                          </Button>
-                        )}
-                      </TableCell>
+                {sessionsQuery.isLoading ? (
+                  Array.from({ length: 3 }).map((_, i) => (
+                    <TableRow key={i}>
+                      <TableCell><Skeleton className="h-4 w-56" /></TableCell>
+                      <TableCell><Skeleton className="h-3.5 w-24" /></TableCell>
+                      <TableCell><Skeleton className="h-3.5 w-24" /></TableCell>
+                      <TableCell className="text-right"><Skeleton className="ml-auto h-6 w-14 rounded-md" /></TableCell>
                     </TableRow>
-                  );
-                })}
+                  ))
+                ) : (
+                  (sessionsQuery.data ?? []).map((sess) => {
+                    const isCurrent = sess.id === currentSessionId;
+                    return (
+                      <TableRow key={sess.id}>
+                        <TableCell>
+                          <div className="flex items-center gap-2">
+                            <LaptopIcon className="size-4 shrink-0 text-muted-foreground" />
+                            <div className="max-w-md truncate text-xs">
+                              {sess.userAgent || "TeleFS Client Session"}
+                            </div>
+                            {isCurrent && (
+                              <Badge variant="secondary" className="text-[10px]">
+                                Current
+                              </Badge>
+                            )}
+                          </div>
+                        </TableCell>
+                        <TableCell className="font-mono text-xs text-muted-foreground">
+                          {sess.ipAddress || "—"}
+                        </TableCell>
+                        <TableCell className="text-xs text-muted-foreground tabular-nums">
+                          {formatDate(sess.expiresAt)}
+                        </TableCell>
+                        <TableCell className="text-right">
+                          {!isCurrent && (
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              onClick={() =>
+                                setRevokeSessionTarget({
+                                  token: sess.token,
+                                  label: sess.ipAddress || sess.userAgent || "this session",
+                                })
+                              }
+                            >
+                              Revoke
+                            </Button>
+                          )}
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })
+                )}
               </TableBody>
             </Table>
           </Card>
@@ -853,6 +877,83 @@ export function SettingsView({ user, currentSessionId, onSessionRefresh }: Setti
             <AlertDialogCancel>Cancel</AlertDialogCancel>
             <AlertDialogAction disabled={rotatingKek} onClick={() => void handleRotateKek()}>
               {rotatingKek ? "Rotating..." : "Rotate KEK"}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      {/* Delete Passkey AlertDialog */}
+      <AlertDialog open={Boolean(deletePasskeyTarget)} onOpenChange={(o) => !o && setDeletePasskeyTarget(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Remove passkey &quot;{deletePasskeyTarget?.name}&quot;?</AlertDialogTitle>
+            <AlertDialogDescription>
+              You will no longer be able to use this authenticator for passwordless sign-in.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              variant="destructive"
+              onClick={() => {
+                if (deletePasskeyTarget) {
+                  void handleDeletePasskey(deletePasskeyTarget.id);
+                  setDeletePasskeyTarget(null);
+                }
+              }}
+            >
+              Remove Passkey
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      {/* Revoke Single Session AlertDialog */}
+      <AlertDialog open={Boolean(revokeSessionTarget)} onOpenChange={(o) => !o && setRevokeSessionTarget(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Revoke active session?</AlertDialogTitle>
+            <AlertDialogDescription>
+              Signs out the device associated with <span className="font-mono">{revokeSessionTarget?.label}</span>{" "}
+              immediately.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              variant="destructive"
+              onClick={() => {
+                if (revokeSessionTarget) {
+                  void handleRevokeSession(revokeSessionTarget.token);
+                  setRevokeSessionTarget(null);
+                }
+              }}
+            >
+              Revoke Session
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      {/* Sign Out All Other Devices AlertDialog */}
+      <AlertDialog open={revokeOthersOpen} onOpenChange={setRevokeOthersOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Sign out all other devices?</AlertDialogTitle>
+            <AlertDialogDescription>
+              Terminates every other browser and CLI device session while keeping your current session active.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              variant="destructive"
+              onClick={() => {
+                void handleRevokeOtherSessions();
+                setRevokeOthersOpen(false);
+              }}
+            >
+              Sign Out Others
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

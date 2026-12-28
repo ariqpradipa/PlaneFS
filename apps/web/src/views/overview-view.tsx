@@ -4,6 +4,7 @@ import {
   ActivityIcon,
   ArrowUpRightIcon,
   BotIcon,
+  CopyIcon,
   DatabaseIcon,
   FolderOpenIcon,
   HardDriveIcon,
@@ -11,6 +12,7 @@ import {
   ServerIcon,
   ZapIcon,
 } from "lucide-react";
+import { toast } from "sonner";
 import { Area, AreaChart, Bar, BarChart, CartesianGrid, XAxis, YAxis } from "recharts";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -35,6 +37,7 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Skeleton } from "@/components/ui/skeleton";
 import { api } from "@/lib/api";
 import {
+  copyToClipboard,
   deploymentProfileLabel,
   formatBytes,
   formatBytesShort,
@@ -83,19 +86,63 @@ export function OverviewView({ status }: OverviewViewProps) {
   if (overviewQuery.isLoading || !data) {
     return (
       <div className="space-y-6">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-2">
+            <Skeleton className="h-6 w-56" />
+            <Skeleton className="h-4 w-80 max-w-full" />
+          </div>
+          <div className="flex items-center gap-2">
+            <Skeleton className="h-8 w-24 rounded-lg" />
+            <Skeleton className="h-8 w-28 rounded-lg" />
+          </div>
+        </div>
         <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
           {Array.from({ length: 4 }).map((_, i) => (
             <Card key={i}>
-              <CardHeader>
-                <Skeleton className="h-4 w-32" />
-                <Skeleton className="h-8 w-28" />
+              <CardHeader className="pb-2">
+                <Skeleton className="h-3.5 w-28" />
+                <Skeleton className="mt-1 h-7 w-24" />
               </CardHeader>
+              <CardContent>
+                <Skeleton className="h-3.5 w-full" />
+              </CardContent>
             </Card>
           ))}
         </div>
         <div className="grid gap-4 lg:grid-cols-7">
-          <Skeleton className="h-72 rounded-xl lg:col-span-4" />
-          <Skeleton className="h-72 rounded-xl lg:col-span-3" />
+          <Card className="lg:col-span-4">
+            <CardHeader>
+              <Skeleton className="h-4 w-48" />
+              <Skeleton className="h-3.5 w-64" />
+            </CardHeader>
+            <CardContent>
+              <Skeleton className="h-64 w-full rounded-lg" />
+            </CardContent>
+          </Card>
+          <Card className="lg:col-span-3">
+            <CardHeader>
+              <Skeleton className="h-4 w-36" />
+              <Skeleton className="h-3.5 w-52" />
+            </CardHeader>
+            <CardContent>
+              <Skeleton className="h-64 w-full rounded-lg" />
+            </CardContent>
+          </Card>
+        </div>
+        <div className="grid gap-4 lg:grid-cols-3">
+          {Array.from({ length: 3 }).map((_, i) => (
+            <Card key={i}>
+              <CardHeader>
+                <Skeleton className="h-4 w-36" />
+                <Skeleton className="h-3.5 w-48" />
+              </CardHeader>
+              <CardContent className="space-y-2.5">
+                <Skeleton className="h-12 w-full rounded-lg" />
+                <Skeleton className="h-12 w-full rounded-lg" />
+                <Skeleton className="h-12 w-full rounded-lg" />
+              </CardContent>
+            </Card>
+          ))}
         </div>
       </div>
     );
@@ -135,8 +182,8 @@ export function OverviewView({ status }: OverviewViewProps) {
       </div>
 
       {/* 4 KPI Cards */}
-      <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
-        <Card>
+      <div className="telefs-stagger grid gap-4 md:grid-cols-2 xl:grid-cols-4">
+        <Card className="hover:ring-foreground/20">
           <CardHeader className="pb-2">
             <CardDescription className="flex items-center justify-between">
               <span>Stored in Telegram</span>
@@ -154,7 +201,7 @@ export function OverviewView({ status }: OverviewViewProps) {
           </CardContent>
         </Card>
 
-        <Card>
+        <Card className="hover:ring-foreground/20">
           <CardHeader className="pb-2">
             <CardDescription className="flex items-center justify-between">
               <span>R2 Micro-Cache Footprint</span>
@@ -178,7 +225,7 @@ export function OverviewView({ status }: OverviewViewProps) {
           </CardContent>
         </Card>
 
-        <Card>
+        <Card className="hover:ring-foreground/20">
           <CardHeader className="pb-2">
             <CardDescription className="flex items-center justify-between">
               <span>Objects &amp; Buckets</span>
@@ -197,7 +244,7 @@ export function OverviewView({ status }: OverviewViewProps) {
           </CardContent>
         </Card>
 
-        <Card>
+        <Card className="hover:ring-foreground/20">
           <CardHeader className="pb-2">
             <CardDescription className="flex items-center justify-between">
               <span>Telegram Engine Health</span>
@@ -349,17 +396,22 @@ export function OverviewView({ status }: OverviewViewProps) {
                   >
                     <div className="min-w-0">
                       <div className="flex items-center gap-2">
-                        <span
-                          className={
-                            bot.status === "healthy"
-                              ? "size-2 rounded-full bg-emerald-500"
-                              : bot.status === "floodwait"
-                                ? "size-2 rounded-full bg-amber-500"
-                                : bot.status === "error"
-                                  ? "size-2 rounded-full bg-destructive"
-                                  : "size-2 rounded-full bg-muted-foreground"
-                          }
-                        />
+                        <span className="relative flex size-2">
+                          {bot.status === "healthy" && (
+                            <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-60" />
+                          )}
+                          <span
+                            className={
+                              bot.status === "healthy"
+                                ? "relative inline-flex size-2 rounded-full bg-emerald-500"
+                                : bot.status === "floodwait"
+                                  ? "relative inline-flex size-2 rounded-full bg-amber-500"
+                                  : bot.status === "error"
+                                    ? "relative inline-flex size-2 rounded-full bg-destructive"
+                                    : "relative inline-flex size-2 rounded-full bg-muted-foreground"
+                            }
+                          />
+                        </span>
                         <span className="truncate font-mono text-xs font-medium">@{bot.username}</span>
                       </div>
                       <div className="truncate text-[11px] text-muted-foreground tabular-nums">
@@ -501,10 +553,40 @@ export function OverviewView({ status }: OverviewViewProps) {
               </div>
             )}
 
-            <div className="space-y-1.5 rounded-lg border bg-muted/30 p-3 text-xs">
-              <div className="flex items-center justify-between">
+            <div className="space-y-2 rounded-lg border bg-muted/30 p-3.5 text-xs">
+              <div className="flex items-center justify-between gap-2">
                 <span className="text-muted-foreground">S3 Endpoint</span>
-                <span className="max-w-44 truncate font-mono text-foreground">{status.s3Endpoint}</span>
+                <div className="flex items-center gap-1">
+                  <span className="max-w-40 truncate font-mono text-foreground">{status.s3Endpoint}</span>
+                  <Button
+                    variant="ghost"
+                    size="icon-xs"
+                    aria-label="Copy S3 endpoint"
+                    onClick={() => {
+                      void copyToClipboard(status.s3Endpoint);
+                      toast.success("Copied S3 endpoint");
+                    }}
+                  >
+                    <CopyIcon className="size-3" />
+                  </Button>
+                </div>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-muted-foreground">MCP Endpoint</span>
+                <div className="flex items-center gap-1">
+                  <span className="max-w-40 truncate font-mono text-foreground">/_telefs/mcp</span>
+                  <Button
+                    variant="ghost"
+                    size="icon-xs"
+                    aria-label="Copy MCP endpoint"
+                    onClick={() => {
+                      void copyToClipboard(`${(status.s3Endpoint || window.location.origin).replace(/\/$/, "")}/_telefs/mcp`);
+                      toast.success("Copied MCP endpoint URL");
+                    }}
+                  >
+                    <CopyIcon className="size-3" />
+                  </Button>
+                </div>
               </div>
               <div className="flex items-center justify-between">
                 <span className="text-muted-foreground">Region</span>
@@ -518,7 +600,7 @@ export function OverviewView({ status }: OverviewViewProps) {
               </div>
               <div className="flex items-center justify-between">
                 <span className="text-muted-foreground">Transport</span>
-                <Badge variant="outline" className="h-4 px-1.5 font-mono text-[10px]">
+                <Badge variant="outline" className="h-4.5 px-1.5 font-mono text-[10px]">
                   {status.capabilities.transportMode}
                 </Badge>
               </div>

@@ -8,8 +8,8 @@ import {
   HardDriveIcon,
   KeyRoundIcon,
   PlusIcon,
+  ServerIcon,
   ShieldCheckIcon,
-  SparklesIcon,
   Trash2Icon,
   ZapIcon,
 } from "lucide-react";
@@ -156,37 +156,66 @@ export function SetupWizardView({ status, onCompleted }: SetupWizardViewProps) {
     : "";
 
   return (
-    <div className="telefs-grid-bg flex min-h-svh flex-col items-center justify-center p-4 py-10">
-      <div className="w-full max-w-2xl space-y-5">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-2.5">
+    <div className="telefs-grid-bg flex min-h-svh flex-col items-center justify-center p-6 py-12">
+      <div className="telefs-page-enter w-full max-w-2xl space-y-6">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
             <TelefsLogo className="size-9" />
             <div>
-              <h1 className="text-lg font-semibold tracking-tight">TeleFS First-Run Setup</h1>
+              <h1 className="text-lg font-semibold tracking-tight">TeleFS Initial Configuration</h1>
               <p className="text-xs text-muted-foreground">
-                Configure authentication policy, Telegram bot pool, Micro-R2 cache, and initial S3 bucket.
+                Configure access policy, Telegram storage pool, Micro-R2 cache, and initial S3 bucket.
               </p>
             </div>
           </div>
-          <Badge variant="outline">{deploymentProfileLabel(status.deploymentProfile)}</Badge>
+          <Badge variant="outline" className="font-mono text-xs">
+            {deploymentProfileLabel(status.deploymentProfile)}
+          </Badge>
         </div>
 
         {!result && (
-          <div className="space-y-2">
-            <div className="flex items-center justify-between text-xs text-muted-foreground tabular-nums">
-              <span>Step {step} of 4</span>
-              <span>
-                {step === 1 && "Access & Registration Policy"}
-                {step === 2 && "Telegram Storage Pool"}
-                {step === 3 && "Micro-R2 Cache & Encryption"}
-                {step === 4 && "First Bucket & S3 Credentials"}
-              </span>
+          <div className="space-y-3">
+            <div className="grid grid-cols-4 gap-2 text-xs">
+              {[
+                { n: 1, label: "Access Policy" },
+                { n: 2, label: "Telegram Pool" },
+                { n: 3, label: "Cache & Crypto" },
+                { n: 4, label: "First Bucket" },
+              ].map((s) => {
+                const active = step === s.n;
+                const done = step > s.n;
+                return (
+                  <div
+                    key={s.n}
+                    className={
+                      active
+                        ? "flex items-center gap-2 rounded-lg border border-primary/40 bg-card px-2.5 py-2 font-medium text-foreground shadow-xs"
+                        : done
+                          ? "flex items-center gap-2 rounded-lg border bg-muted/40 px-2.5 py-2 text-foreground"
+                          : "flex items-center gap-2 rounded-lg border border-transparent bg-muted/20 px-2.5 py-2 text-muted-foreground"
+                    }
+                  >
+                    <span
+                      className={
+                        done
+                          ? "flex size-5 shrink-0 items-center justify-center rounded-full bg-emerald-500/15 font-mono text-[11px] font-semibold text-emerald-500"
+                          : active
+                            ? "flex size-5 shrink-0 items-center justify-center rounded-full bg-primary font-mono text-[11px] font-semibold text-primary-foreground"
+                            : "flex size-5 shrink-0 items-center justify-center rounded-full bg-muted font-mono text-[11px] text-muted-foreground"
+                      }
+                    >
+                      {s.n}
+                    </span>
+                    <span className="hidden truncate sm:inline">{s.label}</span>
+                  </div>
+                );
+              })}
             </div>
             <Progress value={step * 25} className="gap-0" />
           </div>
         )}
 
-        <Card className="shadow-xl">
+        <Card key={result ? "done" : `step-${step}`} className="telefs-page-enter shadow-2xl">
           {result ? (
             <>
               <CardHeader>
@@ -317,11 +346,11 @@ export function SetupWizardView({ status, onCompleted }: SetupWizardViewProps) {
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-4">
-                <div className="flex items-center justify-between rounded-lg border bg-muted/40 p-3">
+                <div className="flex items-center justify-between rounded-lg border bg-muted/40 p-3.5">
                   <div className="space-y-0.5">
                     <div className="flex items-center gap-1.5 text-sm font-medium">
-                      <SparklesIcon className="size-3.5 text-sky-500" />
-                      Use Demo / In-Memory Transport Pool
+                      <ServerIcon className="size-3.5 text-sky-500" />
+                      Use In-Memory Evaluation Pool
                     </div>
                     <div className="text-xs text-muted-foreground">
                       Skip real Telegram Bot API credentials for local development and evaluation.

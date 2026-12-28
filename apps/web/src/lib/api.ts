@@ -316,6 +316,11 @@ export const api = {
     request<{ members: WorkspaceMemberDTO[]; invitations: unknown[] }>(`/workspaces/${encodeURIComponent(orgId)}/members`),
   listAdminUsers: (search?: string) =>
     request<{ users: AdminUserDTO[] }>(`/admin/users${search ? `?search=${encodeURIComponent(search)}` : ""}`),
+  setAdminUserRole: (userId: string, role: "admin" | "user") =>
+    request<{ ok: boolean; userId: string; role: "admin" | "user" }>(
+      `/admin/users/${encodeURIComponent(userId)}/role`,
+      { method: "PATCH", body: JSON.stringify({ role }) },
+    ),
   completeSetup: (payload: {
     registrationMode: RegistrationMode;
     botTokens?: string[];

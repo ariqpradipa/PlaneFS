@@ -5,8 +5,8 @@ import { AppShell } from "@/components/shell/app-shell";
 import { TelefsLogo } from "@/components/brand/telefs-logo";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Toaster } from "@/components/ui/sonner";
-import { Spinner } from "@/components/ui/spinner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { api } from "@/lib/api";
 import { authClient } from "@/lib/auth-client";
@@ -65,11 +65,19 @@ function ConsoleRouter() {
 
   if (statusQuery.isLoading || sessionState.isPending) {
     return (
-      <div className="telefs-grid-bg flex min-h-svh flex-col items-center justify-center gap-3">
-        <TelefsLogo className="size-10" />
-        <div className="flex items-center gap-2 text-xs text-muted-foreground">
-          <Spinner className="size-4" />
-          <span>Connecting to TeleFS Control Plane...</span>
+      <div className="telefs-grid-bg flex min-h-svh flex-col items-center justify-center p-6">
+        <div className="telefs-page-enter flex w-full max-w-xs flex-col items-center gap-4 rounded-2xl border bg-card/80 p-6 shadow-xl backdrop-blur-md">
+          <TelefsLogo className="size-10" />
+          <div className="w-full space-y-2.5 text-center">
+            <div className="text-sm font-medium tracking-tight text-foreground">TeleFS Control Plane</div>
+            <div className="space-y-1.5 pt-1">
+              <Skeleton className="mx-auto h-2 w-44 rounded-full" />
+              <Skeleton className="mx-auto h-2 w-32 rounded-full" />
+            </div>
+            <div className="pt-1 text-[11px] text-muted-foreground">
+              Verifying session &amp; PQC posture...
+            </div>
+          </div>
         </div>
       </div>
     );

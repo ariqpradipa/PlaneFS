@@ -58,6 +58,8 @@ import { Input } from "@/components/ui/input";
 import { Kbd, KbdGroup } from "@/components/ui/kbd";
 import { Progress } from "@/components/ui/progress";
 import { Separator } from "@/components/ui/separator";
+import { Skeleton } from "@/components/ui/skeleton";
+import { Spinner } from "@/components/ui/spinner";
 import {
   Sidebar,
   SidebarContent,
@@ -381,35 +383,53 @@ export function AppShell({ children, user, session, status }: AppShellProps) {
         </SidebarContent>
 
         <SidebarFooter>
-          <div className="space-y-2.5 rounded-lg border border-sidebar-border bg-card/60 p-2.5 text-xs group-data-[collapsible=icon]:hidden">
-            <div className="flex items-center justify-between gap-1">
-              <span className="font-medium text-foreground">Engine Telemetry</span>
-              <Badge variant="outline" className="h-4 px-1.5 text-[10px]">
+          <div className="space-y-2.5 rounded-xl border border-sidebar-border bg-card/70 p-3 text-xs group-data-[collapsible=icon]:hidden">
+            <div className="flex items-center justify-between gap-1.5">
+              <span className="flex items-center gap-1.5 font-medium text-foreground">
+                <span
+                  className={
+                    overview && overview.botsHealthy > 0
+                      ? "size-1.5 rounded-full bg-emerald-500"
+                      : "size-1.5 rounded-full bg-muted-foreground/50"
+                  }
+                />
+                Telemetry
+              </span>
+              <Badge variant="outline" className="h-4.5 px-1.5 font-mono text-[10px]">
                 {deploymentProfileLabel(status.deploymentProfile)}
               </Badge>
             </div>
-            <div className="space-y-1">
-              <div className="flex items-center justify-between text-[11px] text-muted-foreground tabular-nums">
-                <span>Bot Pool Health</span>
-                <span className="font-medium text-foreground">
-                  {overview ? `${overview.botsHealthy}/${overview.botsTotal}` : "—"}
-                </span>
+            {overviewQuery.isLoading ? (
+              <div className="space-y-2 pt-0.5">
+                <Skeleton className="h-2.5 w-full rounded-full" />
+                <Skeleton className="h-2.5 w-4/5 rounded-full" />
               </div>
-              <Progress value={botHealthPct} className="gap-0" />
-            </div>
-            <div className="space-y-1">
-              <div className="flex items-center justify-between text-[11px] text-muted-foreground tabular-nums">
-                <span>R2 Micro-Cache</span>
-                <span className="font-medium text-foreground">
-                  {overview
-                    ? overview.r2CacheCapBytes > 0
-                      ? `${formatBytes(overview.r2CacheBytes, 0)} / ${formatBytes(overview.r2CacheCapBytes, 0)}`
-                      : "Pure TG"
-                    : "—"}
-                </span>
-              </div>
-              <Progress value={r2Pct} className="gap-0" />
-            </div>
+            ) : (
+              <>
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[11px] text-muted-foreground tabular-nums">
+                    <span>Bot Pool</span>
+                    <span className="font-mono font-medium text-foreground">
+                      {overview ? `${overview.botsHealthy}/${overview.botsTotal}` : "—"}
+                    </span>
+                  </div>
+                  <Progress value={botHealthPct} className="gap-0" />
+                </div>
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[11px] text-muted-foreground tabular-nums">
+                    <span>R2 Cache</span>
+                    <span className="font-mono font-medium text-foreground">
+                      {overview
+                        ? overview.r2CacheCapBytes > 0
+                          ? `${formatBytes(overview.r2CacheBytes, 0)} / ${formatBytes(overview.r2CacheCapBytes, 0)}`
+                          : "Pure TG"
+                        : "—"}
+                    </span>
+                  </div>
+                  <Progress value={r2Pct} className="gap-0" />
+                </div>
+              </>
+            )}
           </div>
         </SidebarFooter>
         <SidebarRail />
@@ -436,7 +456,7 @@ export function AppShell({ children, user, session, status }: AppShellProps) {
           </Alert>
         )}
 
-        <header className="sticky top-0 z-20 flex h-13 shrink-0 items-center gap-2 border-b bg-background/85 px-4 backdrop-blur-md">
+        <header className="sticky top-0 z-20 flex h-14 shrink-0 items-center gap-2 border-b bg-background/85 px-5 backdrop-blur-md md:px-8">
           <SidebarTrigger className="-ml-1" />
           <Separator orientation="vertical" className="mr-1 h-4" />
 
@@ -581,7 +601,11 @@ export function AppShell({ children, user, session, status }: AppShellProps) {
           </div>
         </header>
 
-        <div className="flex-1 p-4 md:p-6">{children}</div>
+        <div className="mx-auto w-full max-w-[1440px] flex-1 px-5 py-6 md:px-8 md:py-7">
+          <div key={path} className="telefs-page-enter">
+            {children}
+          </div>
+        </div>
 
         <FloatingUploadDock />
         <CommandPalette open={cmdOpen} onOpenChange={setCmdOpen} isAdmin={isAdmin} />
@@ -635,6 +659,7 @@ export function AppShell({ children, user, session, status }: AppShellProps) {
                   Cancel
                 </Button>
                 <Button type="submit" disabled={creatingOrg || !orgName.trim()}>
+                  {creatingOrg && <Spinner className="size-4" />}
                   {creatingOrg ? "Creating..." : "Create Workspace"}
                 </Button>
               </DialogFooter>
