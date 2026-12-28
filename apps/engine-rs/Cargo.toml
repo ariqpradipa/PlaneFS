@@ -2,6 +2,7 @@
 name = "telefs-engine"
 version = "0.1.0"
 edition = "2021"
+license = "GPL-3.0-only"
 description = "High-throughput Rust streaming Telegram chunk processor, TFENC1 crypto, Reed-Solomon erasure coding, and media thumbnail engine for TeleFS"
 
 [dependencies]
