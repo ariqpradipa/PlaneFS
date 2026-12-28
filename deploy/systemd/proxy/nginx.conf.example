@@ -1,0 +1,54 @@
+# PlaneFS Ultra-Lightweight Nginx Reverse Proxy (~10 MB RAM)
+# Supports S3 SigV4, Native WebDAV (/_planefs/dav/*), 4K Media Streaming, SSE, and MCP.
+# Place in /etc/nginx/sites-available/planefs.conf (Debian/Ubuntu) or /etc/nginx/conf.d/planefs.conf (Arch/Fedora/Alpine).
+
+upstream planefs_backend {
+    server 127.0.0.1:9000;
+    keepalive 32;
+}
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name storage.example.com *.storage.example.com;
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name storage.example.com *.storage.example.com;
+
+    # Replace with your Certbot / acme.sh / Cloudflare Origin certificates:
+    ssl_certificate     /etc/letsencrypt/live/storage.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/storage.example.com/privkey.pem;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers off;
+
+    # Allow unlimited S3 multipart / WebDAV streaming uploads with zero disk buffering
+    client_max_body_size 0;
+    proxy_request_buffering off;
+    proxy_buffering off;
+    proxy_http_version 1.1;
+
+    # Long timeouts for large S3/WebDAV uploads and streaming media
+    proxy_connect_timeout 30s;
+    proxy_send_timeout    3600s;
+    proxy_read_timeout    3600s;
+    send_timeout          3600s;
+
+    # Preserve exact URI encoding for S3 keys & WebDAV paths (no double-decoding!)
+    ignore_invalid_headers off;
+
+    location / {
+        proxy_pass http://planefs_backend;
+        proxy_set_header Host              $http_host;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Connection        "";
+
+        # Preserve WebDAV Destination & Expect headers cleanly
+        proxy_pass_request_headers on;
+    }
+}

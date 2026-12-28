@@ -1,0 +1,142 @@
+# PlaneFS — Bare-Metal Linux VM Deployment (`systemd`, OpenRC & NixOS — Zero Docker)
+
+Run **PlaneFS** natively on any Linux VM or bare-metal server with **zero Docker daemon overhead** (~150–300 MB RAM saved vs. Docker Compose), direct NVMe WAL I/O for iSCSI, and native `/dev/fuse` + Samba SMB 3.1.1 without privileged container workarounds.
+
+---
+
+## Minimal vs. Fullstack Resource Comparison
+
+| Profile | Services Running | Idle RAM | Minimum VM | Supported Protocols |
+| :--- | :--- | :--- | :--- | :--- |
+| **`minimal`** | `planefs.service` (Bun + SQLite WAL + LRU cache) + optional Caddy/Nginx | **~65–100 MB** | **512 MB RAM / 1 vCPU** | **S3 API**, **WebDAV (`/_planefs/dav/*`)**, **Media Streaming**, **MCP Server**, **Console UI**, **Client-Side FUSE (`planefs mount`)** |
+| **`fullstack`** | `planefs` + Rust `planefs-engine` + Rust `planefs-gateway` + native Samba `smbd` & `planefs-smb-sync` | **~130–220 MB** | **1 GB RAM / 1–2 vCPU** | **All 6 Protocols:** S3, WebDAV, FUSE, **NFSv3 + RFC 9289 TLS**, **SMB 3.1.1**, **iSCSI Block Target** (+ FFmpeg thumbnails & Reed-Solomon `RS(k,m)`) |
+
+---
+
+## Linux Distribution Compatibility Matrix
+
+| Distribution | Init System | Supported | How to Deploy |
+| :--- | :--- | :--- | :--- |
+| **Debian 12 / 13** | `systemd` | Full (`minimal` & `fullstack`) | `sudo ./deploy/systemd/install.sh` |
+| **Ubuntu 22.04 / 24.04 LTS** | `systemd` | Full (`minimal` & `fullstack`) | `sudo ./deploy/systemd/install.sh` |
+| **Arch Linux / EndeavourOS / CachyOS** | `systemd` | Full (`minimal` & `fullstack`) | `sudo ./deploy/systemd/install.sh` |
+| **Fedora / RHEL / Rocky / AlmaLinux** | `systemd` | Full (`minimal` & `fullstack`) | `sudo ./deploy/systemd/install.sh` |
+| **openSUSE Leap / Tumbleweed** | `systemd` | Full (`minimal` & `fullstack`) | `sudo ./deploy/systemd/install.sh` |
+| **Alpine Linux 3.20+** | **OpenRC** | Full (`minimal` & `fullstack`, ~50 MB!) | `sudo ./deploy/systemd/install.sh` *(installs native `/etc/init.d/planefs*` OpenRC scripts)* |
+| **NixOS 24.11 / 25.05+** | `systemd` (declarative) | Full (`minimal` & `fullstack`) | Import [`nixos/module.nix`](nixos/module.nix) in `configuration.nix` or `flake.nix` |
+
+---
+
+## Quickstart
+
+### 1. Minimal VM Install (~65–100 MB RAM — 512 MB VPS Ready)
+
+```bash
+git clone https://github.com/planefs/planefs.git
+cd planefs
+
+# Installs Bun, builds Console UI, provisions 256-bit secrets into /etc/planefs/planefs.env (0600),
+# installs hardened systemd (or Alpine OpenRC) service + auto-HTTPS Caddy reverse proxy:
+sudo ./deploy/systemd/install.sh \
+  --profile minimal \
+  --domain storage.example.com \
+  --proxy caddy
+```
+
+Preview without making changes first with `--dry-run`:
+
+```bash
+./deploy/systemd/install.sh --profile minimal --domain storage.example.com --proxy caddy --dry-run
+```
+
+### 2. Fullstack VM Install (All 6 Protocols: S3, WebDAV, FUSE, NFSv3+TLS, SMB 3.1.1, iSCSI)
+
+```bash
+# SECURITY: Pass your private LAN, WireGuard (e.g. 10.66.0.1), or Tailscale (100.x.y.z) IP to --bind-ip!
+# NEVER bind raw NFS/SMB/iSCSI to public 0.0.0.0 WAN interfaces.
+sudo ./deploy/systemd/install.sh \
+  --profile fullstack \
+  --domain storage.example.com \
+  --bind-ip 10.66.0.1 \
+  --proxy nginx
+```
+
+After bootstrapping your Super Admin in `https://storage.example.com/_planefs/`:
+1. Go to **Access & Keys -> MCP & Management API** and mint an `instance_admin` API token (`pfs_mgmt_...`).
+2. Add `PLANEFS_GATEWAY_TOKEN=pfs_mgmt_...` to `/etc/planefs/planefs.env` (and set `PLANEFS_ENABLE_ISCSI=true` if enabling iSCSI).
+3. Restart the gateway services:
+   ```bash
+   # systemd (Debian / Ubuntu / Arch / Fedora / openSUSE):
+   sudo systemctl restart planefs-gateway planefs-smb-sync
+
+   # OpenRC (Alpine Linux):
+   sudo rc-service planefs-gateway restart && sudo rc-service planefs-smb-sync restart
+   ```
+
+---
+
+## Declarative NixOS Setup
+
+Import [`deploy/systemd/nixos/module.nix`](nixos/module.nix) directly into `/etc/nixos/configuration.nix`:
+
+```nix
+{
+  imports = [ /opt/planefs/deploy/systemd/nixos/module.nix ];
+
+  services.planefs = {
+    enable = true;
+    profile = "fullstack"; # or "minimal"
+    sourceDir = "/opt/planefs";
+    environmentFile = "/etc/planefs/planefs.env"; # 0600 with BETTER_AUTH_SECRET & MASTER_ENCRYPTION_KEY
+    domain = "storage.example.com";
+    gatewayBindIp = "10.66.0.1"; # LAN / WireGuard / Tailscale IP
+    enableCaddy = true;
+  };
+}
+```
+
+Then run `sudo nixos-rebuild switch`.
+
+---
+
+## Zero-RAM Remote VPN Recommendation (Native Kernel WireGuard)
+
+For remote **NFSv3, SMB 3.1.1, and iSCSI** access to a bare-metal VPS, use **native Linux kernel WireGuard (`wg-quick`)** — it runs directly inside the kernel with **0 MB userspace RAM**, sub-millisecond overhead, and no TCP-over-TCP congestion stalls. Set `PLANEFS_GATEWAY_HOST=<your-wg0-ip>` in `/etc/planefs/planefs.env`.
+
+---
+
+## Operations, Logs & Uninstall
+
+```bash
+# View live logs (systemd)
+journalctl -u planefs -u planefs-engine -u planefs-gateway -u planefs-smb-sync -f
+
+# Check service health
+curl -fsS http://127.0.0.1:9000/_planefs/healthz
+curl -fsS http://127.0.0.1:8090/health # fullstack gateway
+
+# Back up critical state (SQLite WAL + 0600 secrets file!)
+sqlite3 /var/lib/planefs/data/planefs.db ".backup '/root/planefs-backup.db'"
+cp -p /etc/planefs/planefs.env /root/planefs.env.bak
+
+# Uninstall (preserves /var/lib/planefs & /etc/planefs unless --purge is passed)
+sudo ./deploy/systemd/uninstall.sh
+```
+
+---
+
+## Files in This Kit
+
+- [`units/planefs.service`](units/planefs.service) — Hardened core server unit (`minimal` & `fullstack`)
+- [`units/planefs-engine.service`](units/planefs-engine.service) — Optional Rust streaming / Reed-Solomon / FFmpeg engine
+- [`units/planefs-gateway.service`](units/planefs-gateway.service) — Optional Rust NFSv3+TLS & iSCSI target
+- [`units/planefs-smb-sync.service`](units/planefs-smb-sync.service) — Optional native Samba SMB 3.1.1 + FUSE3 sync daemon
+- [`units/planefs-fullstack.target`](units/planefs-fullstack.target) — Grouped target for fullstack lifecycle control
+- [`openrc/`](openrc/planefs.initd) — Native Alpine Linux OpenRC init scripts (`supervise-daemon`)
+- [`nixos/module.nix`](nixos/module.nix) — Declarative NixOS module (`minimal` & `fullstack`)
+- [`proxy/Caddyfile.example`](proxy/Caddyfile.example) & [`proxy/nginx.conf.example`](proxy/nginx.conf.example) — Zero-buffering TLS reverse proxy templates
+- [`planefs.env.example`](planefs.env.example) — Annotated `/etc/planefs/planefs.env` template
+
+---
+
+> **Disclaimer:** PlaneFS is an independent open-source project and is **not affiliated with or endorsed by Telegram**. Use at your own risk and maintain independent backups of critical data. See the root [`README.md`](../../README.md#disclaimer--use-at-your-own-risk) and [`LICENSE`](../../LICENSE).

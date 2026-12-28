@@ -1,0 +1,42 @@
+[Unit]
+Description=PlaneFS Control Plane, S3, WebDAV, Media Streaming & MCP Server
+Documentation=https://github.com/planefs/planefs/tree/main/deploy/systemd
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=planefs
+Group=planefs
+WorkingDirectory=/opt/planefs
+EnvironmentFile=/etc/planefs/planefs.env
+ExecStart=/usr/local/bin/bun run /opt/planefs/apps/server/src/index.ts
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=20s
+
+# Resource & descriptor tuning (works comfortably on 512 MB+ VMs)
+LimitNOFILE=65536
+OOMScoreAdjust=-200
+# Optional hard cgroup memory cap (uncomment on tiny 512 MB VMs):
+# MemoryMax=384M
+
+# Defense-in-depth systemd sandboxing (zero extra RAM overhead)
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ReadWritePaths=/var/lib/planefs
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=planefs
+
+[Install]
+WantedBy=multi-user.target planefs-fullstack.target

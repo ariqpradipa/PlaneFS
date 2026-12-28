@@ -1,0 +1,27 @@
+#!/sbin/openrc-run
+# Alpine Linux OpenRC service for PlaneFS Native SMB 3.1.1 Sync & FUSE3 Controller
+
+name="planefs-smb-sync"
+description="PlaneFS SMB 3.1.1 Credential & FUSE3 Mount Sync Controller"
+
+command="/usr/bin/env"
+command_args="python3 /usr/local/bin/planefs-sync-smb"
+supervisor="supervise-daemon"
+respawn_delay=5
+respawn_max=0
+output_log="/var/log/planefs/smb-sync.log"
+error_log="/var/log/planefs/smb-sync.err.log"
+
+depend() {
+    need net planefs samba
+}
+
+start_pre() {
+    checkpath --directory --owner root:root --mode 0755 /srv/planefs /var/cache/planefs-smb /var/log/planefs
+    if [ -f /etc/planefs/planefs.env ]; then
+        set -a
+        # shellcheck disable=SC1091
+        . /etc/planefs/planefs.env
+        set +a
+    fi
+}

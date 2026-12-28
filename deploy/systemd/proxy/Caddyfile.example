@@ -1,0 +1,28 @@
+# PlaneFS Production Caddyfile (Automatic HTTPS + HTTP/3 + Zero-Buffering S3/WebDAV/Streaming)
+# Install to /etc/caddy/Caddyfile and replace storage.example.com with your domain.
+# RAM footprint: ~20 MB.
+
+storage.example.com {
+	# Zero-buffering reverse proxy for multi-GB S3 multipart uploads, WebDAV PUT,
+	# 4K range-seek streaming, SSE events, and Streamable HTTP MCP.
+	reverse_proxy 127.0.0.1:9000 {
+		flush_interval -1
+		header_up Host {host}
+		header_up X-Forwarded-Proto {scheme}
+		header_up X-Real-IP {remote_host}
+	}
+}
+
+# Optional: Virtual-Hosted S3 Bucket Subdomains (*.storage.example.com)
+# Requires a DNS-01 ACME plugin (e.g. caddy-dns/cloudflare) for wildcard certificates:
+#
+# *.storage.example.com {
+# 	tls {
+# 		dns cloudflare {env.CF_API_TOKEN}
+# 	}
+# 	reverse_proxy 127.0.0.1:9000 {
+# 		flush_interval -1
+# 		header_up Host {host}
+# 		header_up X-Forwarded-Proto {scheme}
+# 	}
+# }

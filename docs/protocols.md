@@ -55,6 +55,7 @@ PlaneFS exposes your encrypted **Telegram channel storage** through **six cohesi
   2. **Ephemeral Container Disk Wipes on Sleep:** Cloudflare Containers wipe local ephemeral disk state whenever an instance sleeps or scales to zero. That would immediately destroy an **iSCSI NVMe Write-Ahead Log (WAL)** (causing silent block data loss) and wipe FUSE/SMB write-back staging buffers.
   3. **Container Egress Billing:** Streaming terabytes of NAS or block traffic through Cloudflare Containers incurs metered egress charges, whereas a self-hosted Docker server or VPS/homelab sidecar connects directly over your LAN or WireGuard/Tailscale mesh.
   > **Hybrid Tip:** You can still run your control plane on **Cloudflare Free** or **Cloudflare Paid Pro** and deploy `planefs-gateway` / `planefs-smb` on a private LAN server, homelab, or VPS pointing `PLANEFS_API_URL` at your Cloudflare Worker HTTPS URL!
+  > **Lowest-RAM Bare-Metal Alternative (Zero Docker):** For standard Linux VMs (Debian, Ubuntu, Arch, Fedora/RHEL, openSUSE, Alpine OpenRC, NixOS), use [`deploy/systemd`](../deploy/systemd/README.md) to run native `systemd`/OpenRC services in **~65–220 MB RAM** without Docker daemon overhead or FUSE-in-Docker workarounds.
 
 ### Network Transport & Security Hierarchy (LAN / VPN / WARP)
 

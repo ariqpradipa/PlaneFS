@@ -133,7 +133,7 @@ Read the full deep dive in [`docs/architecture.md`](docs/architecture.md), [`doc
 | **1. Cloudflare Free Only** | **$0/mo** *(no card)* | Telegram (16 MiB Bot API) + D1 + SQLite DO + Queues + Workflows | Zero-R2 default (+ opt-in `< 8 GiB` Micro-R2). Native **S3, WebDAV, Stream, MCP** + client-side **FUSE** | [`deploy/cloudflare-free`](deploy/cloudflare-free/README.md) / [`deploy/cloudflare-free-r2`](deploy/cloudflare-free-r2/README.md) |
 | **2. Cloudflare Free + VPS Processor** | **$0 CF + VPS** | Telegram (512 MiB–2 GiB chunks) + D1 + SQLite DO | Rust `planefs-engine` via free `cloudflared` tunnel + opt-in LAN/VPN **NFSv3+TLS, SMB 3.1.1, iSCSI** | [`deploy/cloudflare-free`](deploy/cloudflare-free/README.md) + [`deploy/vps-processor`](deploy/vps-processor/README.md) |
 | **3. Cloudflare Paid (Pro)** | **$5/mo+** | Telegram + D1 + KV + Bounded Micro-R2 + Containers | Managed scale-to-zero Rust `planefs-engine` Container. Native **S3, WebDAV, Stream, MCP** + fast **FUSE** *(optional VPS/LAN sidecar for NFS/SMB/iSCSI)* | [`deploy/cloudflare-paid`](deploy/cloudflare-paid/README.md) |
-| **4. Self-Hosted Docker (VPS)** | **Your VPS** | Telegram + SQLite (WAL) or PostgreSQL + Local Disk LRU | Zero Cloudflare dependency; all 6 protocols (**S3, WebDAV, FUSE, NFSv3+TLS, SMB 3.1.1, iSCSI**) + optional Local Bot API | [`deploy/docker`](deploy/docker/README.md) |
+| **4. Self-Hosted VPS (Docker OR Bare-Metal `systemd`/OpenRC/NixOS)** | **Your VPS** | Telegram + SQLite (WAL) or PostgreSQL + Local Disk LRU | Zero Cloudflare dependency; all 6 protocols (**S3, WebDAV, FUSE, NFSv3+TLS, SMB 3.1.1, iSCSI**); bare-metal runs in **~65 MB RAM**! | [`deploy/docker`](deploy/docker/README.md) / [`deploy/systemd`](deploy/systemd/README.md) |
 
 ### One-Click Cloudflare Deploy
 
@@ -168,6 +168,20 @@ docker compose up -d --build
 # Open Console & First-Run Setup Wizard: http://localhost:9000/_planefs/
 # Native WebDAV Endpoint:                http://localhost:9000/_planefs/dav/
 ```
+
+### Option A2: Ultra-Light Bare-Metal Linux VM (Zero Docker — ~65 MB RAM!)
+
+Works on **Debian, Ubuntu, Arch Linux, Fedora/RHEL/Rocky, openSUSE, Alpine (OpenRC), and NixOS** — saves ~150–300 MB of Docker daemon RAM:
+
+```bash
+# Minimal VM (512 MB RAM ready — S3, WebDAV, Streaming, MCP, Console UI + Caddy HTTPS):
+sudo ./deploy/systemd/install.sh --profile minimal --domain storage.example.com --proxy caddy
+
+# Fullstack VM (1 GB RAM ready — adds Rust engine, NFSv3+TLS, native SMB 3.1.1 & iSCSI):
+sudo ./deploy/systemd/install.sh --profile fullstack --domain storage.example.com --bind-ip 10.66.0.1 --proxy nginx
+```
+
+See [`deploy/systemd/README.md`](deploy/systemd/README.md) for Debian/Ubuntu/Arch/Fedora/Alpine OpenRC/NixOS instructions.
 
 ### Option B: Mount Locally via FUSE or WebDAV (Works on Cloudflare Free Too!)
 

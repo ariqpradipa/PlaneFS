@@ -1,0 +1,28 @@
+#!/sbin/openrc-run
+# Alpine Linux OpenRC service for PlaneFS Rust Engine (PFENC1 Seek, Reed-Solomon & FFmpeg)
+
+name="planefs-engine"
+description="PlaneFS Rust Native Storage Processor"
+
+command="/usr/local/bin/planefs-engine"
+command_user="planefs:planefs"
+supervisor="supervise-daemon"
+respawn_delay=3
+respawn_max=0
+output_log="/var/log/planefs/engine.log"
+error_log="/var/log/planefs/engine.err.log"
+
+depend() {
+    need net
+    before planefs
+}
+
+start_pre() {
+    checkpath --directory --owner planefs:planefs --mode 0750 /var/lib/planefs /var/log/planefs
+    if [ -f /etc/planefs/planefs.env ]; then
+        set -a
+        # shellcheck disable=SC1091
+        . /etc/planefs/planefs.env
+        set +a
+    fi
+}

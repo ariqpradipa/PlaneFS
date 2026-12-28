@@ -1,0 +1,30 @@
+[Unit]
+Description=PlaneFS SMB 3.1.1 Credential & FUSE3 Mount Sync Controller (Native Samba)
+Documentation=https://github.com/planefs/planefs/tree/main/deploy/systemd
+After=network-online.target planefs.service smbd.service smb.service
+Wants=network-online.target planefs.service
+
+[Service]
+Type=simple
+# Requires targeted privileges for pdbedit, smbcontrol, useradd, and /dev/fuse mounts
+User=root
+Group=root
+EnvironmentFile=/etc/planefs/planefs.env
+ExecStart=/usr/bin/env python3 /usr/local/bin/planefs-sync-smb
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+
+LimitNOFILE=65536
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER CAP_SETUID CAP_SETGID CAP_KILL
+PrivateTmp=yes
+ProtectHome=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=planefs-smb-sync
+
+[Install]
+WantedBy=multi-user.target planefs-fullstack.target
