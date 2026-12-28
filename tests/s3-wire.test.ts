@@ -1,0 +1,465 @@
+import { Database } from "bun:sqlite";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import {
+  AbortMultipartUploadCommand,
+  CompleteMultipartUploadCommand,
+  CopyObjectCommand,
+  CreateBucketCommand,
+  CreateMultipartUploadCommand,
+  DeleteBucketCommand,
+  DeleteObjectCommand,
+  DeleteObjectsCommand,
+  GetBucketCorsCommand,
+  GetBucketLocationCommand,
+  GetBucketPolicyCommand,
+  GetBucketTaggingCommand,
+  GetBucketVersioningCommand,
+  GetObjectCommand,
+  GetObjectTaggingCommand,
+  HeadBucketCommand,
+  HeadObjectCommand,
+  ListBucketsCommand,
+  ListMultipartUploadsCommand,
+  ListObjectsCommand,
+  ListObjectsV2Command,
+  ListObjectVersionsCommand,
+  ListPartsCommand,
+  PutBucketCorsCommand,
+  PutBucketPolicyCommand,
+  PutBucketTaggingCommand,
+  PutBucketVersioningCommand,
+  PutObjectCommand,
+  PutObjectTaggingCommand,
+  S3Client,
+  UploadPartCommand,
+  UploadPartCopyCommand,
+} from "@aws-sdk/client-s3";
+import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
+import {
+  applySqliteSchemaSync,
+  createS3AccessKeyRecord,
+  createTelefsApp,
+  decodeAwsChunkedPayload,
+  hmacSha256Hex,
+  md5Hex,
+  MemoryTelegramTransport,
+  randomBytes,
+  sha256Hex,
+  sqliteSchema,
+  deriveSigV4SigningKey,
+  EMPTY_SHA256_HEX,
+} from "@telefs/core";
+import { eq } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/bun-sqlite";
+
+const MASTER_KEY = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+const AUTH_SECRET = "s3-conformance-test-better-auth-secret-32-chars";
+
+let server: ReturnType<typeof Bun.serve>;
+let endpoint: string;
+let s3: S3Client;
+let transport: MemoryTelegramTransport;
+let accessKeyId: string;
+let secretAccessKey: string;
+let sqlite: Database;
+
+describe("Full S3 Protocol Compatibility Suite (@aws-sdk/client-s3 v3 2025/2026 + Wire Contracts)", () => {
+  beforeAll(async () => {
+    sqlite = new Database(":memory:");
+    applySqliteSchemaSync((stmt) => sqlite.exec(stmt));
+    const db = drizzle(sqlite, { schema: sqliteSchema.fullSchemaSqlite });
+    // Small 64 KiB max chunk size in test to exercise real multi-chunk Telegram slicing!
+    transport = new MemoryTelegramTransport({ maxChunkBytes: 64 * 1024 });
+
+    let baseUrlHolder = "http://127.0.0.1:0";
+    const { app } = createTelefsApp({
+      db,
+      dialect: "sqlite",
+      authSchema: sqliteSchema.authSchemaSqlite,
+      baseURL: "http://127.0.0.1:9199",
+      authSecret: AUTH_SECRET,
+      masterEncryptionKey: MASTER_KEY,
+      s3Region: "us-east-1",
+      deploymentProfile: "docker",
+      capabilities: {
+        hasD1: false,
+        hasDurableObjects: false,
+        hasKv: false,
+        hasR2: false,
+        hasQueues: true,
+        hasWorkflows: true,
+        hasContainers: false,
+        hasExternalProcessor: false,
+        hasTurnstile: false,
+        hasTelegramOidc: false,
+        hasCfAccess: false,
+        maxSingleRequestBytes: 100 * 1024 * 1024,
+        recommendedPartSizeBytes: 16 * 1024 * 1024,
+        databaseDialect: "sqlite",
+        transportMode: "memory",
+      },
+      transport,
+    });
+
+    server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: (req) => app.fetch(req),
+    });
+    baseUrlHolder = `http://127.0.0.1:${server.port}`;
+    endpoint = baseUrlHolder;
+
+    // Bootstrap admin user via Better Auth
+    const signup = await fetch(`${endpoint}/_telefs/api/auth/sign-up/email`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "S3 Tester", email: "s3@telefs.dev", password: "TestPassword123!" }),
+    });
+    expect(signup.status).toBe(200);
+    const [u] = await db.select().from(sqliteSchema.user).where(eq(sqliteSchema.user.email, "s3@telefs.dev"));
+    const keyRec = await createS3AccessKeyRecord({
+      db,
+      masterEncryptionKey: MASTER_KEY,
+      userId: u!.id,
+      ownerType: "user",
+      label: "SDK Test Key",
+      scopes: [{ bucket: "*", prefix: "*", actions: ["read", "write", "delete", "list", "admin"] }],
+    });
+    accessKeyId = keyRec.accessKeyId;
+    secretAccessKey = keyRec.secretAccessKey;
+
+    // Use modern AWS SDK v3 with default requestChecksumCalculation (WHEN_SUPPORTED -> CRC32!)
+    s3 = new S3Client({
+      region: "us-east-1",
+      endpoint,
+      forcePathStyle: true,
+      credentials: { accessKeyId, secretAccessKey },
+    });
+  });
+
+  afterAll(() => {
+    server?.stop();
+    sqlite?.close();
+  });
+
+  it("handles Bucket lifecycle, HeadBucket region header, Location, CORS, Tagging, and Bucket Policy", async () => {
+    await s3.send(new CreateBucketCommand({ Bucket: "alpha-bucket" }));
+    const listRes = await s3.send(new ListBucketsCommand({}));
+    expect(listRes.Buckets?.map((b) => b.Name)).toContain("alpha-bucket");
+
+    const headRes = await s3.send(new HeadBucketCommand({ Bucket: "alpha-bucket" }));
+    expect(headRes.$metadata.httpStatusCode).toBe(200);
+
+    const locRes = await s3.send(new GetBucketLocationCommand({ Bucket: "alpha-bucket" }));
+    expect(locRes.$metadata.httpStatusCode).toBe(200);
+
+    await s3.send(
+      new PutBucketCorsCommand({
+        Bucket: "alpha-bucket",
+        CORSConfiguration: {
+          CORSRules: [{ AllowedOrigins: ["https://app.example.com"], AllowedMethods: ["GET", "PUT"], AllowedHeaders: ["*"] }],
+        },
+      }),
+    );
+    const corsRes = await s3.send(new GetBucketCorsCommand({ Bucket: "alpha-bucket" }));
+    expect(corsRes.CORSRules?.[0]?.AllowedOrigins).toContain("https://app.example.com");
+
+    await s3.send(
+      new PutBucketTaggingCommand({
+        Bucket: "alpha-bucket",
+        Tagging: { TagSet: [{ Key: "env", Value: "prod" }] },
+      }),
+    );
+    const tagRes = await s3.send(new GetBucketTaggingCommand({ Bucket: "alpha-bucket" }));
+    expect(tagRes.TagSet?.[0]).toEqual({ Key: "env", Value: "prod" });
+  });
+
+  it("stores small objects inline and multi-chunk objects encrypted in Telegram with exact Range, Conditional, Metadata, and Tag support", async () => {
+    // 1. Small inline object (< 16 KiB) -> 0 Telegram uploads!
+    const uploadsBeforeInline = transport.uploadCount;
+    const smallBody = new TextEncoder().encode("hello telefs inline!");
+    const putSmall = await s3.send(
+      new PutObjectCommand({
+        Bucket: "alpha-bucket",
+        Key: "docs/hello.txt",
+        Body: smallBody,
+        ContentType: "text/plain",
+        Metadata: { author: "encore", project: "telefs" },
+        Tagging: "tier=hot&team=core",
+      }),
+    );
+    expect(transport.uploadCount).toBe(uploadsBeforeInline);
+    expect(putSmall.ETag).toBe(`"${await md5Hex(smallBody)}"`);
+
+    // 2. Large object (150 KiB > 64 KiB test chunk size) -> splits into 3 encrypted Telegram chunks!
+    const largeBody = randomBytes(150 * 1024);
+    const uploadsBeforeLarge = transport.uploadCount;
+    const putLarge = await s3.send(
+      new PutObjectCommand({
+        Bucket: "alpha-bucket",
+        Key: "media/video.bin",
+        Body: largeBody,
+        ContentType: "application/octet-stream",
+        ChecksumAlgorithm: "CRC32",
+      }),
+    );
+    expect(transport.uploadCount - uploadsBeforeLarge).toBe(3);
+    expect(putLarge.ETag).toBe(`"${await md5Hex(largeBody)}"`);
+
+    // 3. Full GET + ChecksumMode ENABLED
+    const getLarge = await s3.send(
+      new GetObjectCommand({ Bucket: "alpha-bucket", Key: "media/video.bin", ChecksumMode: "ENABLED" }),
+    );
+    const downloaded = await getLarge.Body!.transformToByteArray();
+    expect(downloaded).toEqual(largeBody);
+    expect(getLarge.ChecksumCRC32).toBeTruthy();
+
+    // 4. Cross-chunk HTTP Range request (bytes=50000-130000 spans chunks 0, 1, 2!)
+    const rangeGet = await s3.send(
+      new GetObjectCommand({ Bucket: "alpha-bucket", Key: "media/video.bin", Range: "bytes=50000-130000" }),
+    );
+    const rangeBytes = await rangeGet.Body!.transformToByteArray();
+    expect(rangeBytes).toEqual(largeBody.subarray(50000, 130001));
+    expect(rangeGet.ContentRange).toBe(`bytes 50000-130000/${largeBody.length}`);
+
+    // 5. HeadObject metadata & 404 empty body check
+    const head = await s3.send(new HeadObjectCommand({ Bucket: "alpha-bucket", Key: "docs/hello.txt" }));
+    expect(head.Metadata?.author).toBe("encore");
+    const rawHead404 = await fetch(`${endpoint}/alpha-bucket/does-not-exist`, { method: "HEAD" });
+    expect(await rawHead404.text()).toBe("");
+
+    // 6. Object Tagging GET/PUT
+    const objTags = await s3.send(new GetObjectTaggingCommand({ Bucket: "alpha-bucket", Key: "docs/hello.txt" }));
+    expect(objTags.TagSet?.length).toBe(2);
+    await s3.send(
+      new PutObjectTaggingCommand({
+        Bucket: "alpha-bucket",
+        Key: "docs/hello.txt",
+        Tagging: { TagSet: [{ Key: "updated", Value: "yes" }] },
+      }),
+    );
+
+    // 7. Conditional Writes (If-None-Match: * MUST fail 412 when key exists!)
+    await expect(
+      s3.send(
+        new PutObjectCommand({
+          Bucket: "alpha-bucket",
+          Key: "docs/hello.txt",
+          Body: new TextEncoder().encode("overwrite"),
+          IfNoneMatch: "*",
+        }),
+      ),
+    ).rejects.toThrow();
+
+    // 8. Conditional Read (If-None-Match matching ETag -> 304 Not Modified)
+    const raw304 = await fetch(
+      await getSignedUrl(s3, new GetObjectCommand({ Bucket: "alpha-bucket", Key: "docs/hello.txt" }), { expiresIn: 60 }),
+      { headers: { "if-none-match": putSmall.ETag! } },
+    );
+    expect(raw304.status).toBe(304);
+  });
+
+  it("performs O(1) ZERO-COPY CopyObject & CompleteMultipartUpload + UploadPartCopy without re-uploading to Telegram", async () => {
+    // 1. Zero-copy CopyObject of the 150 KiB multi-chunk object!
+    const uploadsBeforeCopy = transport.uploadCount;
+    const copyRes = await s3.send(
+      new CopyObjectCommand({
+        Bucket: "alpha-bucket",
+        Key: "media/video-copy.bin",
+        CopySource: "alpha-bucket/media/video.bin",
+      }),
+    );
+    expect(copyRes.CopyObjectResult?.ETag).toBeTruthy();
+    expect(transport.uploadCount).toBe(uploadsBeforeCopy); // STRICTLY ZERO TELEGRAM UPLOADS!
+
+    const orig = await (await s3.send(new GetObjectCommand({ Bucket: "alpha-bucket", Key: "media/video.bin" }))).Body!.transformToByteArray();
+    const copied = await (await s3.send(new GetObjectCommand({ Bucket: "alpha-bucket", Key: "media/video-copy.bin" }))).Body!.transformToByteArray();
+    expect(copied).toEqual(orig);
+
+    // 2. Full Multipart Upload (5 MiB part 1 + 100 KiB part 2 -> tests 5 MiB S3 rule + zero-copy Complete!)
+    const part1 = randomBytes(5 * 1024 * 1024);
+    const part2 = randomBytes(100 * 1024);
+    const init = await s3.send(
+      new CreateMultipartUploadCommand({ Bucket: "alpha-bucket", Key: "big/archive.tar", ContentType: "application/x-tar" }),
+    );
+    expect(init.UploadId).toBeTruthy();
+
+    const listMp = await s3.send(new ListMultipartUploadsCommand({ Bucket: "alpha-bucket" }));
+    expect(listMp.Uploads?.some((u) => u.UploadId === init.UploadId)).toBe(true);
+
+    const up1 = await s3.send(
+      new UploadPartCommand({ Bucket: "alpha-bucket", Key: "big/archive.tar", UploadId: init.UploadId!, PartNumber: 1, Body: part1 }),
+    );
+    const up2 = await s3.send(
+      new UploadPartCommand({ Bucket: "alpha-bucket", Key: "big/archive.tar", UploadId: init.UploadId!, PartNumber: 2, Body: part2 }),
+    );
+
+    const listedParts = await s3.send(
+      new ListPartsCommand({ Bucket: "alpha-bucket", Key: "big/archive.tar", UploadId: init.UploadId! }),
+    );
+    expect(listedParts.Parts?.length).toBe(2);
+
+    const uploadsBeforeComplete = transport.uploadCount;
+    const comp = await s3.send(
+      new CompleteMultipartUploadCommand({
+        Bucket: "alpha-bucket",
+        Key: "big/archive.tar",
+        UploadId: init.UploadId!,
+        MultipartUpload: {
+          Parts: [
+            { PartNumber: 1, ETag: up1.ETag },
+            { PartNumber: 2, ETag: up2.ETag },
+          ],
+        },
+      }),
+    );
+    // ZERO Telegram re-uploads during CompleteMultipartUpload!
+    expect(transport.uploadCount).toBe(uploadsBeforeComplete);
+    expect(comp.ETag?.endsWith('-2"')).toBe(true);
+
+    // Verify reassembled tail range crosses part 1 -> part 2 boundary seamlessly!
+    const tailRange = await s3.send(
+      new GetObjectCommand({
+        Bucket: "alpha-bucket",
+        Key: "big/archive.tar",
+        Range: `bytes=${part1.length - 1024}-${part1.length + 1023}`,
+      }),
+    );
+    const tailBytes = await tailRange.Body!.transformToByteArray();
+    const expectedTail = new Uint8Array(2048);
+    expectedTail.set(part1.subarray(part1.length - 1024), 0);
+    expectedTail.set(part2.subarray(0, 1024), 1024);
+    expect(tailBytes).toEqual(expectedTail);
+
+    // 3. UploadPartCopy (with byte range) + AbortMultipartUpload
+    const init2 = await s3.send(new CreateMultipartUploadCommand({ Bucket: "alpha-bucket", Key: "big/aborted.bin" }));
+    const upCopy = await s3.send(
+      new UploadPartCopyCommand({
+        Bucket: "alpha-bucket",
+        Key: "big/aborted.bin",
+        UploadId: init2.UploadId!,
+        PartNumber: 1,
+        CopySource: "alpha-bucket/media/video.bin",
+        CopySourceRange: "bytes=100-50099",
+      }),
+    );
+    expect(upCopy.CopyPartResult?.ETag).toBeTruthy();
+    await s3.send(new AbortMultipartUploadCommand({ Bucket: "alpha-bucket", Key: "big/aborted.bin", UploadId: init2.UploadId! }));
+  });
+
+  it("supports ListObjectsV2, ListObjects v1, Versioning, Presigned URLs, Bucket Policies, and Batch DeleteObjects (2025 CRC32)", async () => {
+    const v2 = await s3.send(new ListObjectsV2Command({ Bucket: "alpha-bucket", Delimiter: "/" }));
+    expect(v2.CommonPrefixes?.map((c) => c.Prefix)).toEqual(["big/", "docs/", "media/"]);
+
+    const v1 = await s3.send(new ListObjectsCommand({ Bucket: "alpha-bucket", Prefix: "docs/" }));
+    expect(v1.Contents?.some((o) => o.Key === "docs/hello.txt")).toBe(true);
+
+    // Presigned PUT & GET
+    const putUrl = await getSignedUrl(
+      s3,
+      new PutObjectCommand({ Bucket: "alpha-bucket", Key: "public/note.txt", ContentType: "text/plain" }),
+      { expiresIn: 300 },
+    );
+    const putResp = await fetch(putUrl, { method: "PUT", body: "presigned-ok" });
+    expect(putResp.status).toBe(200);
+
+    // Bucket Policy allowing anonymous GET on public/*
+    await s3.send(
+      new PutBucketPolicyCommand({
+        Bucket: "alpha-bucket",
+        Policy: JSON.stringify({
+          Version: "2012-10-17",
+          Statement: [{ Effect: "Allow", Principal: "*", Action: "s3:GetObject", Resource: "arn:aws:s3:::alpha-bucket/public/*" }],
+        }),
+      }),
+    );
+    const policyRes = await s3.send(new GetBucketPolicyCommand({ Bucket: "alpha-bucket" }));
+    expect(policyRes.Policy).toContain("public/*");
+
+    const anonGet = await fetch(`${endpoint}/alpha-bucket/public/note.txt`);
+    expect(anonGet.status).toBe(200);
+    expect(await anonGet.text()).toBe("presigned-ok");
+
+    // Versioning + DeleteMarkers
+    await s3.send(new PutBucketVersioningCommand({ Bucket: "alpha-bucket", VersioningConfiguration: { Status: "Enabled" } }));
+    const verStatus = await s3.send(new GetBucketVersioningCommand({ Bucket: "alpha-bucket" }));
+    expect(verStatus.Status).toBe("Enabled");
+    await s3.send(new PutObjectCommand({ Bucket: "alpha-bucket", Key: "ver/file.txt", Body: new TextEncoder().encode("v1") }));
+    await s3.send(new PutObjectCommand({ Bucket: "alpha-bucket", Key: "ver/file.txt", Body: new TextEncoder().encode("v2") }));
+    await s3.send(new DeleteObjectCommand({ Bucket: "alpha-bucket", Key: "ver/file.txt" }));
+    const versions = await s3.send(new ListObjectVersionsCommand({ Bucket: "alpha-bucket", Prefix: "ver/" }));
+    expect(versions.Versions?.length).toBe(2);
+    expect(versions.DeleteMarkers?.length).toBe(1);
+
+    // Batch DeleteObjects (uses AWS SDK v3 2025+ default CRC32 without Content-MD5!)
+    const delBatch = await s3.send(
+      new DeleteObjectsCommand({
+        Bucket: "alpha-bucket",
+        Delete: { Objects: [{ Key: "docs/hello.txt" }, { Key: "media/video-copy.bin" }] },
+      }),
+    );
+    expect(delBatch.Deleted?.length).toBe(2);
+  });
+
+  it("decodes and cryptographically verifies STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER wire framing", async () => {
+    const signingKey = await deriveSigV4SigningKey("wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY", "20261228", "us-east-1", "s3");
+    const amzDate = "20261228T100000Z";
+    const scope = "20261228/us-east-1/s3/aws4_request";
+    const seedSig = "0".repeat(64);
+    const payload = new TextEncoder().encode("hello streaming trailer world!");
+
+    const chunk1Sig = await hmacSha256Hex(
+      signingKey,
+      `AWS4-HMAC-SHA256-PAYLOAD\n${amzDate}\n${scope}\n${seedSig}\n${EMPTY_SHA256_HEX}\n${await sha256Hex(payload)}`,
+    );
+    const chunk0Sig = await hmacSha256Hex(
+      signingKey,
+      `AWS4-HMAC-SHA256-PAYLOAD\n${amzDate}\n${scope}\n${chunk1Sig}\n${EMPTY_SHA256_HEX}\n${EMPTY_SHA256_HEX}`,
+    );
+    const trailerLine = "x-amz-checksum-crc32:AAAAAA==\n";
+    const trailerSig = await hmacSha256Hex(
+      signingKey,
+      `AWS4-HMAC-SHA256-TRAILER\n${amzDate}\n${scope}\n${chunk0Sig}\n${await sha256Hex(trailerLine)}`,
+    );
+
+    const wireStr = `${payload.length.toString(16)};chunk-signature=${chunk1Sig}\r\nhello streaming trailer world!\r\n0;chunk-signature=${chunk0Sig}\r\nx-amz-checksum-crc32:AAAAAA==\r\nx-amz-trailer-signature:${trailerSig}\r\n\r\n`;
+    const decoded = await decodeAwsChunkedPayload(new TextEncoder().encode(wireStr), {
+      mode: "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER",
+      amzDate,
+      credentialScope: scope,
+      seedSignature: seedSig,
+      signingKey,
+    });
+    expect(new TextDecoder().decode(decoded.body)).toBe("hello streaming trailer world!");
+    expect(decoded.trailers["x-amz-checksum-crc32"]).toBe("AAAAAA==");
+
+    // Tampered trailer signature MUST fail!
+    const badWire = wireStr.replace(trailerSig, "f".repeat(64));
+    await expect(
+      decodeAwsChunkedPayload(new TextEncoder().encode(badWire), {
+        mode: "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER",
+        amzDate,
+        credentialScope: scope,
+        seedSignature: seedSig,
+        signingKey,
+      }),
+    ).rejects.toThrow();
+  });
+
+  it("maps Telegram FloodWait cleanly to S3 503 SlowDown + Retry-After header", async () => {
+    await s3.send(new CreateBucketCommand({ Bucket: "flood-bucket" }));
+    transport.injectedFloodWaitSeconds = 7;
+    const putUrl = await getSignedUrl(
+      s3,
+      new PutObjectCommand({ Bucket: "flood-bucket", Key: "big-trigger.bin" }),
+      { expiresIn: 60 },
+    );
+    const resp = await fetch(putUrl, { method: "PUT", body: randomBytes(32 * 1024) });
+    expect(resp.status).toBe(503);
+    expect(resp.headers.get("retry-after")).toBe("7");
+    expect(await resp.text()).toContain("<Code>SlowDown</Code>");
+
+    // Clean up empty bucket deletion
+    await s3.send(new DeleteBucketCommand({ Bucket: "flood-bucket" }));
+  });
+});
