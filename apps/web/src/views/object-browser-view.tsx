@@ -112,7 +112,9 @@ import {
   type ObjectListEntryDTO,
   type ObjectVerifyResultDTO,
 } from "@/lib/api";
+import type { SystemStatusDTO } from "@planefs/contracts";
 import {
+  cacheTierLabels,
   copyToClipboard,
   type FileCategory,
   formatBytes,
@@ -145,11 +147,13 @@ function FileTypeIcon({ category, className = "size-4" }: { category: FileCatego
 
 interface ObjectBrowserViewProps {
   bucket: string;
+  status: SystemStatusDTO;
 }
 
-export function ObjectBrowserView({ bucket }: ObjectBrowserViewProps) {
+export function ObjectBrowserView({ bucket, status }: ObjectBrowserViewProps) {
   const { navigate } = useRouter();
   const queryClient = useQueryClient();
+  const cacheLabels = cacheTierLabels(status.deploymentProfile, status.capabilities.databaseDialect);
   const enqueueFiles = useUploadStore((s) => s.enqueueFiles);
 
   const [prefix, setPrefix] = React.useState("");
@@ -735,7 +739,7 @@ export function ObjectBrowserView({ bucket }: ObjectBrowserViewProps) {
                         {obj.isHotInR2 && (
                           <Badge variant="secondary" className="gap-0.5 text-[10px] text-violet-500">
                             <ZapIcon className="size-2.5" />
-                            R2 Hot
+                            {cacheLabels.hotBadge}
                           </Badge>
                         )}
                         {obj.encrypted && (
@@ -888,7 +892,7 @@ export function ObjectBrowserView({ bucket }: ObjectBrowserViewProps) {
                       </Badge>
                       {obj.isHotInR2 && (
                         <Badge variant="secondary" className="text-[10px] text-violet-500">
-                          R2
+                          {cacheLabels.compactBadge}
                         </Badge>
                       )}
                     </div>
@@ -1056,13 +1060,13 @@ export function ObjectBrowserView({ bucket }: ObjectBrowserViewProps) {
                       </Alert>
                     )}
 
-                    {/* R2 vs Telegram Tier Bar */}
+                    {/* Cache vs Telegram Tier Bar */}
                     {!detail.isInline && detail.chunks.length > 0 && (
                       <div className="space-y-1.5 rounded-xl border p-3 text-xs tabular-nums">
                         <div className="flex items-center justify-between">
-                          <span className="font-medium">Micro-R2 Hot Cache Coverage</span>
+                          <span className="font-medium">{cacheLabels.coverageTitle}</span>
                           <span className="text-muted-foreground">
-                            {r2ChunkCount}/{detail.chunks.length} chunks hot in R2 ({r2ChunkPct}%)
+                            {r2ChunkCount}/{detail.chunks.length} {cacheLabels.coverageSuffix} ({r2ChunkPct}%)
                           </span>
                         </div>
                         <Progress value={r2ChunkPct} className="gap-0" />
@@ -1105,7 +1109,7 @@ export function ObjectBrowserView({ bucket }: ObjectBrowserViewProps) {
                                       variant={chunk.isHotInR2 ? "default" : "outline"}
                                       className="w-fit text-[10px]"
                                     >
-                                      {chunk.isHotInR2 ? "R2 Hot + TG" : "Telegram"}
+                                      {chunk.isHotInR2 ? cacheLabels.hotChunkBadge : "Telegram"}
                                     </Badge>
                                     <span className="font-mono text-[10px] text-muted-foreground">
                                       {chunk.cipherSpec}

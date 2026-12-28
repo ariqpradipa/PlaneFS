@@ -166,9 +166,9 @@ function ConsoleRouter() {
   if (path === "/") {
     content = <OverviewView status={status} />;
   } else if (path === "/buckets") {
-    content = <BucketsView />;
+    content = <BucketsView status={status} />;
   } else if (bucketParam) {
-    content = <ObjectBrowserView key={bucketParam} bucket={bucketParam} />;
+    content = <ObjectBrowserView key={bucketParam} bucket={bucketParam} status={status} />;
   } else if (path === "/telegram") {
     content = <TelegramView isAdmin={isAdmin} />;
   } else if (path === "/gateways") {

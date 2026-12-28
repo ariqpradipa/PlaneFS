@@ -188,6 +188,7 @@ in
 
       environment = {
         NODE_ENV = "production";
+        PLANEFS_DEPLOYMENT_PROFILE = "systemd";
         HOST = cfg.host;
         PORT = toString cfg.port;
         SQLITE_PATH = "${cfg.dataDir}/data/planefs.db";

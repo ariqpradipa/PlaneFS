@@ -29,6 +29,25 @@ const WEB_DIST_DIR =
 const TRANSPORT_MODE = (process.env.PLANEFS_TRANSPORT_MODE || "telegram").toLowerCase();
 const ENGINE_URL = process.env.PLANEFS_ENGINE_URL || "";
 
+function resolveSelfHostedDeploymentProfile(): "docker" | "systemd" {
+  const explicit = (process.env.PLANEFS_DEPLOYMENT_PROFILE || "").trim().toLowerCase();
+  if (explicit === "systemd" || explicit === "bare-metal" || explicit === "baremetal" || explicit === "openrc") {
+    return "systemd";
+  }
+  if (explicit === "docker" || explicit === "container") {
+    return "docker";
+  }
+  // Auto-detect systemd / bare-metal Linux VM vs Docker / Podman container without manual env edits
+  if (process.env.INVOCATION_ID || process.env.JOURNAL_STREAM) {
+    return "systemd";
+  }
+  if (fs.existsSync("/.dockerenv") || fs.existsSync("/run/.containerenv")) {
+    return "docker";
+  }
+  return "systemd";
+}
+const DEPLOYMENT_PROFILE = resolveSelfHostedDeploymentProfile();
+
 // Ensure data & cache directories exist with owner-only permissions
 fs.mkdirSync(path.dirname(SQLITE_PATH), { recursive: true, mode: 0o700 });
 fs.mkdirSync(LOCAL_CACHE_DIR, { recursive: true, mode: 0o700 });
@@ -191,7 +210,7 @@ const { app, engine } = createPlanefsApp({
   masterEncryptionKey: MASTER_ENCRYPTION_KEY,
   s3Region: process.env.S3_REGION || "us-east-1",
   s3BaseDomains: (process.env.S3_BASE_DOMAINS || "").split(",").map((s) => s.trim()).filter(Boolean),
-  deploymentProfile: "docker",
+  deploymentProfile: DEPLOYMENT_PROFILE,
   capabilities: {
     hasD1: false,
     hasDurableObjects: false,
@@ -240,7 +259,7 @@ const server = Bun.serve({
   fetch: (req) => app.fetch(req),
 });
 
-console.log(`[PlaneFS] Self-hosted server listening on http://${HOST}:${server.port}`);
+console.log(`[PlaneFS] Self-hosted (${DEPLOYMENT_PROFILE}) server listening on http://${HOST}:${server.port}`);
 console.log(`[PlaneFS] Console UI:  ${BETTER_AUTH_URL}/_planefs/`);
 console.log(`[PlaneFS] S3 Endpoint: ${BETTER_AUTH_URL}/`);
 console.log(`[PlaneFS] Mode:        ${TRANSPORT_MODE}${ENGINE_URL ? ` + engine(${ENGINE_URL})` : ""}`);

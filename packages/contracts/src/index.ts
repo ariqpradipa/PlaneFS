@@ -11,6 +11,7 @@ export const deploymentProfileSchema = z.enum([
   "cloudflare-free-vps",
   "cloudflare-paid",
   "docker",
+  "systemd",
 ]);
 export type DeploymentProfile = z.infer<typeof deploymentProfileSchema>;
 

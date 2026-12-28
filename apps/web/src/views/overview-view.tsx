@@ -1,3 +1,4 @@
+import { useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
 import type { SystemStatusDTO } from "@planefs/contracts";
 import {
@@ -37,6 +38,7 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Skeleton } from "@/components/ui/skeleton";
 import { api } from "@/lib/api";
 import {
+  cacheTierLabels,
   copyToClipboard,
   deploymentProfileLabel,
   formatBytes,
@@ -75,6 +77,17 @@ interface OverviewViewProps {
 
 export function OverviewView({ status }: OverviewViewProps) {
   const { navigate } = useRouter();
+  const cacheLabels = cacheTierLabels(status.deploymentProfile, status.capabilities.databaseDialect);
+  const dynamicTrafficChartConfig = useMemo<ChartConfig>(
+    () => ({
+      ...trafficChartConfig,
+      r2CacheEgressBytes: {
+        ...trafficChartConfig.r2CacheEgressBytes,
+        label: cacheLabels.egressLabel,
+      },
+    }),
+    [cacheLabels.egressLabel],
+  );
   const overviewQuery = useQuery({
     queryKey: ["overview"],
     queryFn: () => api.getOverview(),
@@ -157,9 +170,7 @@ export function OverviewView({ status }: OverviewViewProps) {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold tracking-tight">Storage Telemetry &amp; Overview</h1>
-          <p className="text-sm text-muted-foreground">
-            Live Telegram chunk backing, Micro-R2 cache amplification, and bot fleet health.
-          </p>
+          <p className="text-sm text-muted-foreground">{cacheLabels.overviewSubtitle}</p>
         </div>
         <div className="flex items-center gap-2">
           <Badge variant="outline" className="font-mono text-xs">
@@ -204,7 +215,7 @@ export function OverviewView({ status }: OverviewViewProps) {
         <Card className="hover:ring-foreground/20">
           <CardHeader className="pb-2">
             <CardDescription className="flex items-center justify-between">
-              <span>R2 Micro-Cache Footprint</span>
+              <span>{cacheLabels.footprint}</span>
               <ZapIcon className="size-4 text-violet-500" />
             </CardDescription>
             <CardTitle className="flex items-baseline gap-2 text-2xl font-semibold tracking-tight tabular-nums">
@@ -280,10 +291,10 @@ export function OverviewView({ status }: OverviewViewProps) {
         <Card className="lg:col-span-4">
           <CardHeader>
             <CardTitle className="text-base">Bandwidth &amp; Cache Tier Traffic</CardTitle>
-            <CardDescription>Ingress bytes vs Telegram origin egress &amp; Micro-R2 hot egress</CardDescription>
+            <CardDescription>{cacheLabels.trafficSubtitle}</CardDescription>
           </CardHeader>
           <CardContent>
-            <ChartContainer config={trafficChartConfig} className="h-64 w-full">
+            <ChartContainer config={dynamicTrafficChartConfig} className="h-64 w-full">
               <AreaChart data={data.trafficSeries} margin={{ left: 4, right: 8, top: 8 }}>
                 <defs>
                   <linearGradient id="fillIngress" x1="0" y1="0" x2="0" y2="1">
@@ -515,7 +526,7 @@ export function OverviewView({ status }: OverviewViewProps) {
                 </div>
                 <div className="space-y-1">
                   <div className="flex justify-between">
-                    <span className="text-muted-foreground">R2 Hot Cache Share</span>
+                    <span className="text-muted-foreground">{cacheLabels.shareLabel}</span>
                     <span className="font-medium">
                       {formatBytes(data.quota.usedR2CacheBytes)} /{" "}
                       {data.quota.maxR2CacheBytes > 0 ? formatBytes(data.quota.maxR2CacheBytes) : "N/A"}

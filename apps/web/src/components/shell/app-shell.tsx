@@ -80,7 +80,7 @@ import {
 } from "@/components/ui/sidebar";
 import { api } from "@/lib/api";
 import { authClient } from "@/lib/auth-client";
-import { deploymentProfileLabel, formatBytes } from "@/lib/format";
+import { cacheTierLabels, deploymentProfileLabel, formatBytes } from "@/lib/format";
 import { matchBucketRoute, useRouter } from "@/lib/router";
 import type { SystemStatusDTO } from "@planefs/contracts";
 
@@ -429,7 +429,11 @@ export function AppShell({ children, user, session, status }: AppShellProps) {
                 </div>
                 <div className="space-y-1">
                   <div className="flex items-center justify-between text-[11px] text-muted-foreground tabular-nums">
-                    <span>R2 Cache</span>
+                    <span>
+                      {cacheTierLabels(status.deploymentProfile, status.capabilities.databaseDialect).isSelfHosted
+                        ? "Local Cache"
+                        : "R2 Cache"}
+                    </span>
                     <span className="font-mono font-medium text-foreground">
                       {overview
                         ? overview.r2CacheCapBytes > 0

@@ -189,6 +189,10 @@ export async function copyToClipboard(text: string): Promise<boolean> {
   }
 }
 
+export function isSelfHostedProfile(profile: string): boolean {
+  return profile === "docker" || profile === "systemd";
+}
+
 export function deploymentProfileLabel(profile: string): string {
   switch (profile) {
     case "cloudflare-free":
@@ -201,7 +205,93 @@ export function deploymentProfileLabel(profile: string): string {
       return "Cloudflare Paid";
     case "docker":
       return "Self-Hosted Docker";
+    case "systemd":
+      return "Self-Hosted (systemd)";
     default:
       return profile;
   }
+}
+
+export function cacheTierLabels(profile: string, databaseDialect: "sqlite" | "pg" = "sqlite") {
+  if (isSelfHostedProfile(profile)) {
+    const dbName = databaseDialect === "pg" ? "PostgreSQL" : "SQLite";
+    return {
+      isSelfHosted: true,
+      dbName,
+      short: "Local Cache",
+      compactBadge: "Cache",
+      hotBadge: "Local Hot",
+      hotChunkBadge: "Local Cache + TG",
+      title: "Local Cache",
+      footprint: "Local Disk Cache Footprint",
+      egressLabel: "Local Cache Egress",
+      shareLabel: "Local Cache Share",
+      maxShareLabel: "Max Local Cache Share (GiB)",
+      tabLabel: "Deployment & Local Cache",
+      controlsTitle: `Local Disk Cache & ${dbName} Controls`,
+      controlsDesc: `Keep hot Telegram chunks in the local bounded LRU cache alongside ${dbName} inline storage under a hard byte cap.`,
+      enableLabel: "Enable Local Disk Hot Cache",
+      readyLabel: `Local LRU disk cache + ${dbName} ready`,
+      unavailableLabel: "Local cache disabled",
+      capHint: "Hard Local Cache Cap (0 – 9.5 GB)",
+      purgeButton: "Purge Local Cache",
+      purgeTitle: "Purge entire Local Disk Cache?",
+      purgeDesc:
+        "Clears all cached hot chunks from local disk to reclaim space. No object data is lost — chunks remain safely stored in Telegram and will re-warm on demand.",
+      overviewSubtitle: `Live Telegram chunk storage, ${dbName} + local disk cache amplification, and bot fleet health.`,
+      trafficSubtitle: "Ingress bytes vs Telegram origin egress & local disk hot-cache egress",
+      adminSubtitle: `Manage instance users, invitations, local disk cache & ${dbName} settings, Rust processors, and audit logs.`,
+      runtimeDesc: `Detected automatically from self-hosted ${profile === "systemd" ? "systemd / bare-metal" : "Docker"} runtime environment.`,
+      wizardSubtitle: `Configure access policy, Telegram storage pool, local ${dbName} / disk cache, and initial S3 bucket.`,
+      wizardStepTitle: "3. Local Disk Cache & PFENC1 Encryption",
+      wizardStepDesc: `Accelerate Telegram chunk reads with bounded local disk LRU caching, ${dbName} inline storage for small files, and per-chunk AES-256-GCM encryption.`,
+      wizardToggleTitle: "Local Disk Hot Cache Acceleration",
+      wizardDetectedDesc: `Local disk LRU cache + ${dbName} inline storage detected on this self-hosted instance.`,
+      wizardDisabledDesc: `Local disk cache disabled — PlaneFS will run in Pure Telegram + ${dbName} Inline mode.`,
+      wizardSummaryLabel: "Local Disk Cache",
+      coverageTitle: "Local Hot Cache Coverage",
+      coverageSuffix: "chunks cached locally",
+      authBlurb: "bounded local disk caching",
+    };
+  }
+  return {
+    isSelfHosted: false,
+    dbName: "D1",
+    short: "R2 Cached",
+    compactBadge: "R2",
+    hotBadge: "R2 Hot",
+    hotChunkBadge: "R2 Hot + TG",
+    title: "Micro-R2 Cache",
+    footprint: "R2 Micro-Cache Footprint",
+    egressLabel: "R2 Cache Egress",
+    shareLabel: "R2 Hot Cache Share",
+    maxShareLabel: "Max R2 Cache Share (GiB)",
+    tabLabel: "Deployment & R2 Cache",
+    controlsTitle: "R2 Micro-Cache Controls",
+    controlsDesc:
+      "Keep hot Telegram chunks in Cloudflare R2 under a hard byte cap to remain $0/mo on the 10 GB free tier.",
+    enableLabel: "Enable R2 Micro-Cache",
+    readyLabel: "R2 binding ready",
+    unavailableLabel: "No R2 binding attached",
+    capHint: "Hard Storage Cap (stays safely under 10 GB free)",
+    purgeButton: "Purge R2 Cache",
+    purgeTitle: "Purge entire R2 Micro-Cache?",
+    purgeDesc:
+      "Clears all cached hot chunks from Cloudflare R2 to reclaim space. No object data is lost — chunks remain safely stored in Telegram and will re-warm on demand.",
+    overviewSubtitle: "Live Telegram chunk storage, Micro-R2 cache amplification, and bot fleet health.",
+    trafficSubtitle: "Ingress bytes vs Telegram origin egress & Micro-R2 hot egress",
+    adminSubtitle: "Manage instance users, invitations, R2 Micro-Cache caps, external VPS Rust processors, and audit logs.",
+    runtimeDesc: "Detected automatically from Cloudflare Worker bindings or self-hosted runtime environment.",
+    wizardSubtitle: "Configure access policy, Telegram storage pool, Micro-R2 cache, and initial S3 bucket.",
+    wizardStepTitle: "3. Micro-R2 Hot Cache & PFENC1 Encryption",
+    wizardStepDesc:
+      "Amplify Cloudflare R2's free 10 GB tier into terabytes of Telegram storage with hot-chunk LRU caching and per-chunk AES-256-GCM encryption.",
+    wizardToggleTitle: "R2 Micro-Cache Acceleration",
+    wizardDetectedDesc: "Cloudflare R2 binding detected on this instance.",
+    wizardDisabledDesc: "No R2 binding detected — PlaneFS will run in Pure Telegram + D1 Inline mode.",
+    wizardSummaryLabel: "Micro-R2 Cache",
+    coverageTitle: "Micro-R2 Hot Cache Coverage",
+    coverageSuffix: "chunks hot in R2",
+    authBlurb: "bounded Micro-R2 caching",
+  };
 }

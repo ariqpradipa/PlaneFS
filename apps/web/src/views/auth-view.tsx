@@ -37,7 +37,7 @@ import { Separator } from "@/components/ui/separator";
 import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { authClient } from "@/lib/auth-client";
-import { deploymentProfileLabel } from "@/lib/format";
+import { cacheTierLabels, deploymentProfileLabel } from "@/lib/format";
 import { useRouter } from "@/lib/router";
 
 interface AuthViewProps {
@@ -51,6 +51,7 @@ interface AuthViewProps {
 export function AuthView({ mode, status, isAuthenticated, userEmail, onAuthSuccess }: AuthViewProps) {
   const { navigate, searchParams } = useRouter();
   const { resolvedTheme, setTheme } = useTheme();
+  const cacheLabels = cacheTierLabels(status.deploymentProfile, status.capabilities.databaseDialect);
   const [userTab, setUserTab] = React.useState<"login" | "register" | null>(null);
   const tab: "login" | "register" = userTab ?? (!status.initialized || mode === "register" ? "register" : "login");
   const [twoFactorStep, setTwoFactorStep] = React.useState(searchParams.get("twoFactor") === "1");
@@ -393,7 +394,7 @@ export function AuthView({ mode, status, isAuthenticated, userEmail, onAuthSucce
             </h1>
             <p className="text-sm leading-relaxed text-muted-foreground">
               Zero-trust multi-tenant object gateway with seekable AEAD chunk encryption, streaming media support,
-              scoped MCP automation, and bounded Micro-R2 caching.
+              scoped MCP automation, and {cacheLabels.authBlurb}.
             </p>
           </div>
 

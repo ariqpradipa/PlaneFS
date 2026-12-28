@@ -35,7 +35,7 @@ import { Slider } from "@/components/ui/slider";
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { api, type BotProbeResultDTO } from "@/lib/api";
-import { copyToClipboard, deploymentProfileLabel, validateBucketName } from "@/lib/format";
+import { cacheTierLabels, copyToClipboard, deploymentProfileLabel, validateBucketName } from "@/lib/format";
 import { buildS3Snippets } from "@/lib/snippets";
 
 interface SetupWizardViewProps {
@@ -81,7 +81,8 @@ export function SetupWizardView({ status, onCompleted }: SetupWizardViewProps) {
   const [replicaChatId, setReplicaChatId] = React.useState("");
   const [manifestChatId, setManifestChatId] = React.useState("");
 
-  // Step 3: Micro-R2 Cache
+  // Step 3: Hot Cache Tier
+  const cacheLabels = cacheTierLabels(status.deploymentProfile, status.capabilities.databaseDialect);
   const [r2CacheEnabled, setR2CacheEnabled] = React.useState(status.capabilities.hasR2);
   const [r2CapGb, setR2CapGb] = React.useState(8.5);
 
@@ -163,9 +164,7 @@ export function SetupWizardView({ status, onCompleted }: SetupWizardViewProps) {
             <PlanefsLogo className="size-9" />
             <div>
               <h1 className="text-lg font-semibold tracking-tight">PlaneFS Initial Configuration</h1>
-              <p className="text-xs text-muted-foreground">
-                Configure access policy, Telegram storage pool, Micro-R2 cache, and initial S3 bucket.
-              </p>
+              <p className="text-xs text-muted-foreground">{cacheLabels.wizardSubtitle}</p>
             </div>
           </div>
           <Badge variant="outline" className="font-mono text-xs">
@@ -489,22 +488,17 @@ export function SetupWizardView({ status, onCompleted }: SetupWizardViewProps) {
               <CardHeader>
                 <CardTitle className="flex items-center gap-2">
                   <ZapIcon className="size-4 text-violet-500" />
-                  3. Micro-R2 Hot Cache &amp; PFENC1 Encryption
+                  {cacheLabels.wizardStepTitle}
                 </CardTitle>
-                <CardDescription>
-                  Amplify Cloudflare R2&apos;s free 10 GB tier into terabytes of Telegram storage with hot-chunk LRU
-                  caching and per-chunk AES-256-GCM encryption.
-                </CardDescription>
+                <CardDescription>{cacheLabels.wizardStepDesc}</CardDescription>
               </CardHeader>
               <CardContent className="space-y-4">
                 <div className="space-y-3 rounded-lg border p-4">
                   <div className="flex items-center justify-between">
                     <div>
-                      <div className="text-sm font-medium">R2 Micro-Cache Acceleration</div>
+                      <div className="text-sm font-medium">{cacheLabels.wizardToggleTitle}</div>
                       <div className="text-xs text-muted-foreground">
-                        {status.capabilities.hasR2
-                          ? "Cloudflare R2 binding detected on this instance."
-                          : "No R2 binding detected — PlaneFS will run in Pure Telegram + D1 Inline mode."}
+                        {status.capabilities.hasR2 ? cacheLabels.wizardDetectedDesc : cacheLabels.wizardDisabledDesc}
                       </div>
                     </div>
                     <Switch
@@ -516,7 +510,7 @@ export function SetupWizardView({ status, onCompleted }: SetupWizardViewProps) {
                   {status.capabilities.hasR2 && r2CacheEnabled && (
                     <div className="space-y-2 pt-2">
                       <div className="flex items-center justify-between text-xs tabular-nums">
-                        <span className="text-muted-foreground">Hard Storage Cap (stays safely under 10 GB free)</span>
+                        <span className="text-muted-foreground">{cacheLabels.capHint}</span>
                         <Badge variant="secondary" className="font-mono">
                           {r2CapGb.toFixed(2)} GB
                         </Badge>
@@ -596,7 +590,7 @@ export function SetupWizardView({ status, onCompleted }: SetupWizardViewProps) {
                     </span>
                   </div>
                   <div>
-                    <span className="text-muted-foreground">Micro-R2 Cache:</span>{" "}
+                    <span className="text-muted-foreground">{cacheLabels.wizardSummaryLabel}:</span>{" "}
                     <span className="font-mono font-medium">
                       {status.capabilities.hasR2 && r2CacheEnabled ? `${r2CapGb.toFixed(2)} GB Cap` : "Disabled"}
                     </span>

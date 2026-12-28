@@ -714,6 +714,7 @@ provision_env_file() {
   umask 0077
   cat > "$ENV_FILE" <<EOF
 NODE_ENV=production
+PLANEFS_DEPLOYMENT_PROFILE=systemd
 HOST=$([[ "$PROXY" == "none" ]] && echo "0.0.0.0" || echo "127.0.0.1")
 PORT=9000
 

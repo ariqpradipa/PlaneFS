@@ -1348,6 +1348,7 @@ async function cmdMount(parsed: ParsedArgs): Promise<void> {
 function formatProfileBadge(profile: DeploymentProfile): string {
   switch (profile) {
     case "docker":
+    case "systemd":
     case "cloudflare-free-vps":
       return `${ansi.green}${profile}${ansi.reset}`;
     case "cloudflare-paid":

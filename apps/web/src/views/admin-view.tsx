@@ -84,7 +84,7 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api, type AuditLogRowDTO, type ProcessorNodeDTO, type TenantQuotaDTO } from "@/lib/api";
 import { authClient } from "@/lib/auth-client";
-import { deploymentProfileLabel, formatBytes, formatDate, formatRelativeTime } from "@/lib/format";
+import { cacheTierLabels, deploymentProfileLabel, formatBytes, formatDate, formatRelativeTime } from "@/lib/format";
 import { buildVpsProcessorCompose } from "@/lib/snippets";
 
 interface AdminUserRow {
@@ -392,11 +392,13 @@ export function AdminView({ isAdmin, currentUserId, status }: AdminViewProps) {
     }
   };
 
+  const cacheLabels = cacheTierLabels(status.deploymentProfile, status.capabilities.databaseDialect);
+
   const handlePurgeR2 = async () => {
     setPurging(true);
     try {
       const res = await api.purgeR2Cache();
-      toast.success(`Purged ${res.purgedCount} R2 entries (${formatBytes(res.freedBytes)} freed)`);
+      toast.success(`Purged ${res.purgedCount} ${cacheLabels.short} entries (${formatBytes(res.freedBytes)} freed)`);
       setPurgeOpen(false);
       await queryClient.invalidateQueries({ queryKey: ["overview"] });
     } catch (err) {
@@ -485,27 +487,34 @@ export function AdminView({ isAdmin, currentUserId, status }: AdminViewProps) {
   const nodes = nodesQuery.data?.nodes ?? [];
   const jwksUrl = nodesQuery.data?.jwksUrl || `${window.location.origin}/_planefs/api/auth/jwks`;
 
-  const capabilitiesList = [
-    { label: "D1 / SQLite", active: status.capabilities.hasD1 || status.capabilities.databaseDialect === "sqlite" },
-    { label: "Durable Objects", active: status.capabilities.hasDurableObjects },
-    { label: "KV Store", active: status.capabilities.hasKv },
-    { label: "Micro-R2", active: status.capabilities.hasR2 },
-    { label: "CF Queues", active: status.capabilities.hasQueues },
-    { label: "Workflows", active: status.capabilities.hasWorkflows },
-    { label: "Containers", active: status.capabilities.hasContainers },
-    { label: "Ext Processor", active: status.capabilities.hasExternalProcessor },
-    { label: "Turnstile", active: status.capabilities.hasTurnstile },
-    { label: "CF Access", active: status.capabilities.hasCfAccess },
-  ];
+  const capabilitiesList = cacheLabels.isSelfHosted
+    ? [
+        { label: status.capabilities.databaseDialect === "pg" ? "PostgreSQL" : "SQLite WAL", active: true },
+        { label: "Local Disk Cache", active: status.capabilities.hasR2 },
+        { label: "Background GC", active: status.capabilities.hasQueues },
+        { label: "Rust Engine", active: status.capabilities.hasExternalProcessor || status.capabilities.hasContainers },
+        { label: "Turnstile", active: status.capabilities.hasTurnstile },
+        { label: "CF Access", active: status.capabilities.hasCfAccess },
+      ]
+    : [
+        { label: "D1 / SQLite", active: status.capabilities.hasD1 || status.capabilities.databaseDialect === "sqlite" },
+        { label: "Durable Objects", active: status.capabilities.hasDurableObjects },
+        { label: "KV Store", active: status.capabilities.hasKv },
+        { label: "Micro-R2", active: status.capabilities.hasR2 },
+        { label: "CF Queues", active: status.capabilities.hasQueues },
+        { label: "Workflows", active: status.capabilities.hasWorkflows },
+        { label: "Containers", active: status.capabilities.hasContainers },
+        { label: "Ext Processor", active: status.capabilities.hasExternalProcessor },
+        { label: "Turnstile", active: status.capabilities.hasTurnstile },
+        { label: "CF Access", active: status.capabilities.hasCfAccess },
+      ];
 
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold tracking-tight">Super Admin &amp; Infrastructure</h1>
-          <p className="text-sm text-muted-foreground">
-            Manage instance users, invitations, R2 Micro-Cache caps, external VPS Rust processors, and audit logs.
-          </p>
+          <p className="text-sm text-muted-foreground">{cacheLabels.adminSubtitle}</p>
         </div>
         <Badge variant="outline" className="font-mono text-xs">
           {deploymentProfileLabel(status.deploymentProfile)}
@@ -515,7 +524,7 @@ export function AdminView({ isAdmin, currentUserId, status }: AdminViewProps) {
       <Tabs defaultValue="users">
         <TabsList className="flex-wrap">
           <TabsTrigger value="users">Users &amp; Invitations ({users.length})</TabsTrigger>
-          <TabsTrigger value="deployment">Deployment &amp; R2 Cache</TabsTrigger>
+          <TabsTrigger value="deployment">{cacheLabels.tabLabel}</TabsTrigger>
           <TabsTrigger value="nodes">Processor Nodes ({nodes.length})</TabsTrigger>
           <TabsTrigger value="audit">Audit Logs</TabsTrigger>
         </TabsList>
@@ -795,9 +804,7 @@ export function AdminView({ isAdmin, currentUserId, status }: AdminViewProps) {
                 <CpuIcon className="size-4 text-sky-500" />
                 Active Runtime Profile &amp; Capabilities
               </CardTitle>
-              <CardDescription>
-                Detected automatically from Cloudflare Worker bindings or Docker runtime environment.
-              </CardDescription>
+              <CardDescription>{cacheLabels.runtimeDesc}</CardDescription>
             </CardHeader>
             <CardContent className="space-y-3">
               <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -828,24 +835,21 @@ export function AdminView({ isAdmin, currentUserId, status }: AdminViewProps) {
           </Card>
 
           <form onSubmit={(e) => void handleSaveSettings(e)} className="grid gap-4 lg:grid-cols-2">
-            {/* Micro-R2 Controls */}
+            {/* Cache Tier Controls */}
             <Card>
               <CardHeader>
                 <CardTitle className="flex items-center gap-2 text-base">
                   <ZapIcon className="size-4 text-violet-500" />
-                  R2 Micro-Cache Controls
+                  {cacheLabels.controlsTitle}
                 </CardTitle>
-                <CardDescription>
-                  Keep hot Telegram chunks in Cloudflare R2 under a hard byte cap to remain $0/mo on the 10 GB free
-                  tier.
-                </CardDescription>
+                <CardDescription>{cacheLabels.controlsDesc}</CardDescription>
               </CardHeader>
               <CardContent className="space-y-4">
                 <div className="flex items-center justify-between rounded-lg border p-3">
                   <div>
-                    <div className="text-sm font-medium">Enable R2 Micro-Cache</div>
+                    <div className="text-sm font-medium">{cacheLabels.enableLabel}</div>
                     <div className="text-xs text-muted-foreground">
-                      {status.capabilities.hasR2 ? "R2 binding ready" : "No R2 binding attached"}
+                      {status.capabilities.hasR2 ? cacheLabels.readyLabel : cacheLabels.unavailableLabel}
                     </div>
                   </div>
                   <Switch
@@ -897,7 +901,7 @@ export function AdminView({ isAdmin, currentUserId, status }: AdminViewProps) {
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <Button type="button" variant="destructive" size="sm" onClick={() => setPurgeOpen(true)}>
                     <FlameIcon className="size-3.5" />
-                    Purge R2 Cache
+                    {cacheLabels.purgeButton}
                   </Button>
                   <Button type="submit" size="sm" disabled={savingSettings}>
                     {savingSettings && <Spinner className="size-3.5" />}
@@ -1353,7 +1357,7 @@ export function AdminView({ isAdmin, currentUserId, status }: AdminViewProps) {
                 />
               </Field>
               <Field>
-                <FieldLabel htmlFor="q-r2">Max R2 Cache Share (GiB)</FieldLabel>
+                <FieldLabel htmlFor="q-r2">{cacheLabels.maxShareLabel}</FieldLabel>
                 <Input
                   id="q-r2"
                   type="number"
@@ -1512,20 +1516,17 @@ export function AdminView({ isAdmin, currentUserId, status }: AdminViewProps) {
         </DialogContent>
       </Dialog>
 
-      {/* Purge R2 Cache AlertDialog */}
+      {/* Purge Cache AlertDialog */}
       <AlertDialog open={purgeOpen} onOpenChange={setPurgeOpen}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Purge entire R2 Micro-Cache?</AlertDialogTitle>
-            <AlertDialogDescription>
-              Clears all cached hot chunks from Cloudflare R2 to reclaim space. No object data is lost — chunks remain
-              safely stored in Telegram and will re-warm on demand.
-            </AlertDialogDescription>
+            <AlertDialogTitle>{cacheLabels.purgeTitle}</AlertDialogTitle>
+            <AlertDialogDescription>{cacheLabels.purgeDesc}</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>Cancel</AlertDialogCancel>
             <AlertDialogAction variant="destructive" disabled={purging} onClick={() => void handlePurgeR2()}>
-              {purging ? "Purging..." : "Purge R2 Cache"}
+              {purging ? "Purging..." : cacheLabels.purgeButton}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

@@ -72,13 +72,15 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import type { SystemStatusDTO } from "@planefs/contracts";
 import { api, type BucketSummaryDTO } from "@/lib/api";
-import { formatBytes, formatDate, validateBucketName } from "@/lib/format";
+import { cacheTierLabels, formatBytes, formatDate, validateBucketName } from "@/lib/format";
 import { useRouter } from "@/lib/router";
 
-export function BucketsView() {
+export function BucketsView({ status }: { status: SystemStatusDTO }) {
   const { navigate } = useRouter();
   const queryClient = useQueryClient();
+  const cacheLabels = cacheTierLabels(status.deploymentProfile, status.capabilities.databaseDialect);
 
   const [search, setSearch] = React.useState("");
   const [createOpen, setCreateOpen] = React.useState(false);
@@ -297,7 +299,7 @@ export function BucketsView() {
                 <TableHead>Scope</TableHead>
                 <TableHead className="text-right">Objects</TableHead>
                 <TableHead className="text-right">Logical Size</TableHead>
-                <TableHead className="text-right">R2 Cached</TableHead>
+                <TableHead className="text-right">{cacheLabels.short}</TableHead>
                 <TableHead>Policies</TableHead>
                 <TableHead>Created</TableHead>
                 <TableHead className="text-right">Actions</TableHead>

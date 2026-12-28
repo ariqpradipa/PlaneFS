@@ -513,6 +513,7 @@ export async function getGatewaySummary(
 
   const hasVpsOrDocker =
     effectiveProfile === "docker" ||
+    effectiveProfile === "systemd" ||
     effectiveProfile === "cloudflare-free-vps" ||
     deps.capabilities.hasExternalProcessor ||
     activeProcessors.length > 0;
