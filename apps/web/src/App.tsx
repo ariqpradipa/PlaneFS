@@ -15,6 +15,7 @@ import { AccessView } from "@/views/access-view";
 import { AdminView } from "@/views/admin-view";
 import { AuthView } from "@/views/auth-view";
 import { BucketsView } from "@/views/buckets-view";
+import { GatewaysView } from "@/views/gateways-view";
 import { ObjectBrowserView } from "@/views/object-browser-view";
 import { OrganizationsView } from "@/views/organizations-view";
 import { OverviewView } from "@/views/overview-view";
@@ -170,6 +171,8 @@ function ConsoleRouter() {
     content = <ObjectBrowserView key={bucketParam} bucket={bucketParam} />;
   } else if (path === "/telegram") {
     content = <TelegramView isAdmin={isAdmin} />;
+  } else if (path === "/gateways") {
+    content = <GatewaysView status={status} />;
   } else if (path === "/access") {
     content = <AccessView status={status} activeOrganizationId={session.activeOrganizationId} />;
   } else if (path === "/organizations") {

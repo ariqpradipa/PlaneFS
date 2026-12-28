@@ -12,6 +12,7 @@ import {
   LogOutIcon,
   MonitorIcon,
   MoonIcon,
+  NetworkIcon,
   PlusIcon,
   SearchIcon,
   SettingsIcon,
@@ -215,6 +216,7 @@ export function AppShell({ children, user, session, status }: AppShellProps) {
     const labels: Record<string, string> = {
       "/buckets": "Buckets",
       "/telegram": "Telegram Engine",
+      "/gateways": "Protocol Gateways",
       "/access": "Access & Keys",
       "/organizations": "Organizations",
       "/admin": "Super Admin",
@@ -326,6 +328,16 @@ export function AppShell({ children, user, session, status }: AppShellProps) {
                       {overview.botsInFloodWait} FW
                     </SidebarMenuBadge>
                   )}
+                </SidebarMenuItem>
+                <SidebarMenuItem>
+                  <SidebarMenuButton
+                    isActive={path === "/gateways"}
+                    tooltip="Protocol Gateways"
+                    onClick={() => navigate("/gateways")}
+                  >
+                    <NetworkIcon />
+                    <span>Protocol Gateways</span>
+                  </SidebarMenuButton>
                 </SidebarMenuItem>
                 <SidebarMenuItem>
                   <SidebarMenuButton

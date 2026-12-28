@@ -8,6 +8,7 @@ import {
   HardDriveIcon,
   KeyRoundIcon,
   MoonIcon,
+  NetworkIcon,
   SettingsIcon,
   ShieldAlertIcon,
   SunIcon,
@@ -86,6 +87,11 @@ export function CommandPalette({ open, onOpenChange, isAdmin }: CommandPalettePr
               <BotIcon />
               <span>Telegram Storage Engine</span>
               <CommandShortcut>G T</CommandShortcut>
+            </CommandItem>
+            <CommandItem onSelect={() => go("/gateways")}>
+              <NetworkIcon />
+              <span>Protocol Gateways (FUSE, NFS, SMB, iSCSI)</span>
+              <CommandShortcut>G G</CommandShortcut>
             </CommandItem>
             <CommandItem onSelect={() => go("/access")}>
               <KeyRoundIcon />

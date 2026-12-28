@@ -1,6 +1,13 @@
 import type {
   AccessTier,
   AdminUserDTO,
+  GatewayCredentialDTO,
+  GatewayCredentialKind,
+  GatewaySummaryDTO,
+  IscsiLunDTO,
+  IscsiSnapshotDTO,
+  NfsExportDTO,
+  NfsSquashMode,
   ObjectDetailDTO,
   OverviewMetricsDTO,
   RegistrationMode,
@@ -647,4 +654,159 @@ export const api = {
     request<{ ok: boolean; kekVersion: number; rotated: number; envelopeScheme?: string }>("/admin/rotate-kek", {
       method: "POST",
     }),
+
+  // Protocol Gateways (FUSE, NFSv3 + TLS, SMB 3.1.1, iSCSI Block LUNs)
+  getGatewaySummary: () => request<GatewaySummaryDTO>("/gateways/summary"),
+
+  listGatewayCredentials: (kind?: GatewayCredentialKind, includeRevoked = false) => {
+    const qs = new URLSearchParams();
+    if (kind) qs.set("kind", kind);
+    if (includeRevoked) qs.set("includeRevoked", "true");
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request<{ credentials: GatewayCredentialDTO[] }>(`/gateways/credentials${suffix}`);
+  },
+  createGatewayCredential: (payload: {
+    kind: GatewayCredentialKind;
+    label: string;
+    username?: string;
+    bucket: string;
+    prefix?: string;
+    readOnly?: boolean;
+    allowedCidrs?: string[];
+    certFingerprintSha256?: string | null;
+    ownerType?: "user" | "organization";
+    organizationId?: string | null;
+    expiresAt?: number | null;
+  }) =>
+    request<{
+      credential: GatewayCredentialDTO;
+      secret?: string;
+      targetSecret?: string;
+      initiatorSecret?: string;
+    }>("/gateways/credentials", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateGatewayCredential: (
+    id: string,
+    payload: {
+      label?: string;
+      enabled?: boolean;
+      readOnly?: boolean;
+      allowedCidrs?: string[];
+    }
+  ) =>
+    request<{ credential: GatewayCredentialDTO }>(`/gateways/credentials/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  revokeGatewayCredential: (id: string) =>
+    request<{ ok: boolean; id: string; revokedAt: string }>(`/gateways/credentials/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+
+  listNfsExports: () => request<{ exports: NfsExportDTO[] }>("/gateways/nfs/exports"),
+  createNfsExport: (payload: {
+    name: string;
+    exportPath: string;
+    bucket: string;
+    prefix?: string;
+    readOnly?: boolean;
+    allowedCidrs?: string[];
+    squashMode?: NfsSquashMode;
+    requireTls?: boolean;
+    portmapCompat?: boolean;
+    enabled?: boolean;
+    ownerType?: "user" | "organization";
+    organizationId?: string | null;
+  }) =>
+    request<{ export: NfsExportDTO }>("/gateways/nfs/exports", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateNfsExport: (
+    id: string,
+    payload: {
+      name?: string;
+      exportPath?: string;
+      prefix?: string;
+      readOnly?: boolean;
+      allowedCidrs?: string[];
+      squashMode?: NfsSquashMode;
+      requireTls?: boolean;
+      portmapCompat?: boolean;
+      enabled?: boolean;
+    }
+  ) =>
+    request<{ export: NfsExportDTO }>(`/gateways/nfs/exports/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  deleteNfsExport: (id: string) =>
+    request<{ ok: boolean; id: string }>(`/gateways/nfs/exports/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+
+  listIscsiLuns: () => request<{ luns: IscsiLunDTO[] }>("/gateways/iscsi/luns"),
+  createIscsiLun: (payload: {
+    name: string;
+    iqn?: string;
+    lunNumber?: number;
+    bucket: string;
+    prefix?: string;
+    sizeBytes: number;
+    logicalBlockSize?: 512 | 4096;
+    slabSizeBytes?: number;
+    readOnly?: boolean;
+    walRequired?: boolean;
+    allowedInitiatorIqns?: string[];
+    allowedCidrs?: string[];
+    enabled?: boolean;
+    ownerType?: "user" | "organization";
+    organizationId?: string | null;
+  }) =>
+    request<{ lun: IscsiLunDTO }>("/gateways/iscsi/luns", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateIscsiLun: (
+    id: string,
+    payload: {
+      name?: string;
+      lunNumber?: number;
+      prefix?: string;
+      sizeBytes?: number;
+      readOnly?: boolean;
+      walRequired?: boolean;
+      allowedInitiatorIqns?: string[];
+      allowedCidrs?: string[];
+      enabled?: boolean;
+    }
+  ) =>
+    request<{ lun: IscsiLunDTO }>(`/gateways/iscsi/luns/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  deleteIscsiLun: (id: string) =>
+    request<{ ok: boolean; id: string }>(`/gateways/iscsi/luns/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+
+  listIscsiSnapshots: (lunId: string) =>
+    request<{ snapshots: IscsiSnapshotDTO[] }>(`/gateways/iscsi/luns/${encodeURIComponent(lunId)}/snapshots`),
+  createIscsiSnapshot: (lunId: string, name?: string) =>
+    request<{ snapshot: IscsiSnapshotDTO; lunGeneration: number }>(
+      `/gateways/iscsi/luns/${encodeURIComponent(lunId)}/snapshots`,
+      {
+        method: "POST",
+        body: JSON.stringify(name?.trim() ? { name: name.trim() } : {}),
+      }
+    ),
+  deleteIscsiSnapshot: (lunId: string, snapId: string) =>
+    request<{ ok: boolean; id: string }>(
+      `/gateways/iscsi/luns/${encodeURIComponent(lunId)}/snapshots/${encodeURIComponent(snapId)}`,
+      {
+        method: "DELETE",
+      }
+    ),
 };
