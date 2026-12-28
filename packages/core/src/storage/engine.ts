@@ -1,0 +1,2147 @@
+// 4-Tier Storage Orchestrator: L0 Inline DB -> L1 Edge Cache -> L2 Optional Bounded Micro-R2 -> L3 Authoritative Telegram Channels
+// Implements O(1) Zero-Copy CompleteMultipartUpload, CopyObject, UploadPartCopy, 3-tier TFENC1 seekable encryption,
+// multi-bot rotation, replica failover, ref-counted delayed GC, tenant quotas, and encrypted manifest DR snapshots.
+
+import { and, asc, desc, eq, inArray, isNull, lte, sql } from "drizzle-orm";
+import {
+  base64ToBytes,
+  bytesToBase64,
+  bytesToHex,
+  computeCompositeS3Checksum,
+  computeFullObjectCrc,
+  computeS3Checksum,
+  hexToBytes,
+  md5Bytes,
+  md5Hex,
+  randomHex,
+  type S3ChecksumAlgorithm,
+  sha256Hex,
+} from "../crypto/hash.js";
+import {
+  computeTenantDedupHash,
+  decryptChunkRangeTfenc1,
+  decryptSecretString,
+  encryptChunkTfenc1,
+  generateRandomKeyBytes,
+  normalizeMasterKey,
+  TFENC1_FRAME_SIZE,
+  unwrapKeyBytes,
+  wrapKeyBytes,
+} from "../crypto/tfenc.js";
+import * as schema from "../db/schema.sqlite.js";
+import { BotApiTransport } from "../telegram/bot-api.js";
+import { RustEngineTransport } from "../telegram/engine-client.js";
+import { MemoryTelegramTransport } from "../telegram/mock-transport.js";
+import {
+  type BotPoolCoordinator,
+  type DecryptedBot,
+  InMemoryBotPoolCoordinator,
+  type StorageChannelInfo,
+  TelegramFloodWaitError,
+  type TelegramTransport,
+} from "../telegram/types.js";
+
+export interface MicroR2Adapter {
+  get(key: string): Promise<Uint8Array | null>;
+  put(key: string, value: Uint8Array, customMetadata?: Record<string, string>): Promise<void>;
+  delete(keys: string | string[]): Promise<void>;
+}
+
+export interface EdgeCacheAdapter {
+  get(key: string): Promise<Uint8Array | null>;
+  put(key: string, value: Uint8Array): Promise<void>;
+}
+
+export class S3DomainError extends Error {
+  readonly code: string;
+  readonly status: number;
+  readonly retryAfter?: number;
+  readonly extra?: Record<string, string>;
+
+  constructor(code: string, message: string, status: number, extra?: Record<string, string>, retryAfter?: number) {
+    super(message);
+    this.name = "S3DomainError";
+    this.code = code;
+    this.status = status;
+    this.extra = extra;
+    this.retryAfter = retryAfter;
+  }
+}
+
+export interface StorageEngineConfig {
+  db: any;
+  masterEncryptionKey: string;
+  defaultTransport?: TelegramTransport;
+  coordinator?: BotPoolCoordinator;
+  microR2?: MicroR2Adapter;
+  edgeCache?: EdgeCacheAdapter;
+  gcGracePeriodMs?: number;
+  getEngineJwt?: () => Promise<string | null>;
+  onMetricsEvent?: (event: {
+    kind: "put" | "get" | "delete" | "cache_hit" | "telegram_hit" | "floodwait";
+    bytes: number;
+    bucket?: string;
+  }) => void;
+}
+
+export interface PutObjectInput {
+  bucket: typeof schema.buckets.$inferSelect;
+  key: string;
+  body: Uint8Array;
+  contentType?: string;
+  contentEncoding?: string | null;
+  contentDisposition?: string | null;
+  contentLanguage?: string | null;
+  cacheControl?: string | null;
+  expiresHeader?: string | null;
+  metadata?: Record<string, string>;
+  tags?: Record<string, string>;
+  checksumAlgorithm?: S3ChecksumAlgorithm;
+  expectedChecksum?: string;
+  expectedContentMd5?: string;
+  sseAlgorithm?: string | null;
+  sseCustomerKey?: Uint8Array | null;
+  sseCustomerKeyMd5?: string | null;
+  ifNoneMatch?: string | null;
+  ifMatch?: string | null;
+  retentionMode?: string | null;
+  retainUntilDate?: number | null;
+  legalHoldStatus?: string | null;
+}
+
+export interface ChunkReadRange {
+  start: number;
+  endInclusive: number;
+}
+
+export class TelefsStorageEngine {
+  readonly db: any;
+  readonly coordinator: BotPoolCoordinator;
+  readonly defaultTransport: TelegramTransport;
+  readonly microR2?: MicroR2Adapter;
+  readonly edgeCache?: EdgeCacheAdapter;
+  private readonly masterEncryptionKey: string;
+  private readonly gcGracePeriodMs: number;
+  private readonly getEngineJwt?: () => Promise<string | null>;
+  private readonly onMetricsEvent?: StorageEngineConfig["onMetricsEvent"];
+
+  constructor(cfg: StorageEngineConfig) {
+    this.db = cfg.db;
+    this.masterEncryptionKey = cfg.masterEncryptionKey;
+    this.defaultTransport = cfg.defaultTransport ?? new BotApiTransport();
+    this.coordinator =
+      cfg.coordinator ??
+      new InMemoryBotPoolCoordinator(async (botId, untilMs) => {
+        await this.db
+          .update(schema.telegramBots)
+          .set({ floodWaitUntil: untilMs, lastHealthStatus: "floodwait" })
+          .where(eq(schema.telegramBots.id, botId));
+      });
+    this.microR2 = cfg.microR2;
+    this.edgeCache = cfg.edgeCache;
+    this.gcGracePeriodMs = cfg.gcGracePeriodMs ?? 15 * 60 * 1000;
+    this.getEngineJwt = cfg.getEngineJwt;
+    this.onMetricsEvent = cfg.onMetricsEvent;
+  }
+
+  async getMasterKey(): Promise<Uint8Array> {
+    return await normalizeMasterKey(this.masterEncryptionKey);
+  }
+
+  async getSystemSettings() {
+    const rows = await this.db.select().from(schema.systemSettings).where(eq(schema.systemSettings.id, 1)).limit(1);
+    if (rows.length > 0) return rows[0]!;
+    const now = Date.now();
+    const defaults = {
+      id: 1,
+      setupCompleted: false,
+      bootstrapClaimed: false,
+      registrationMode: "invite_only",
+      allowByoOrgPools: true,
+      enforceBucketPrefix: false,
+      r2CacheEnabled: Boolean(this.microR2),
+      r2CacheCapBytes: 2 * 1024 * 1024 * 1024,
+      r2EvictionPolicy: "lru",
+      defaultInlineThresholdBytes: 16384,
+      defaultEncryptionEnabled: true,
+      s3PublicEndpoint: null,
+      virtualHostedStyleEnabled: false,
+      kekVersion: 1,
+      updatedAt: now,
+    };
+    await this.db.insert(schema.systemSettings).values(defaults).onConflictDoNothing();
+    return defaults;
+  }
+
+  async resolveTenantKek(bucket: typeof schema.buckets.$inferSelect): Promise<{ tenantId: string; tkek: Uint8Array }> {
+    const masterKey = await this.getMasterKey();
+    if (bucket.ownerType === "organization" && bucket.ownerOrgId) {
+      const [org] = await this.db
+        .select()
+        .from(schema.organization)
+        .where(eq(schema.organization.id, bucket.ownerOrgId))
+        .limit(1);
+      if (org?.wrappedTkek) {
+        return { tenantId: `org:${org.id}`, tkek: await unwrapKeyBytes(masterKey, org.wrappedTkek) };
+      }
+      const tkek = generateRandomKeyBytes();
+      if (org) {
+        await this.db
+          .update(schema.organization)
+          .set({ wrappedTkek: await wrapKeyBytes(masterKey, tkek, 1) })
+          .where(eq(schema.organization.id, org.id));
+      }
+      return { tenantId: `org:${bucket.ownerOrgId}`, tkek };
+    }
+
+    const [u] = await this.db.select().from(schema.user).where(eq(schema.user.id, bucket.ownerUserId)).limit(1);
+    if (u?.wrappedTkek) {
+      return { tenantId: `user:${u.id}`, tkek: await unwrapKeyBytes(masterKey, u.wrappedTkek) };
+    }
+    const tkek = generateRandomKeyBytes();
+    if (u) {
+      await this.db
+        .update(schema.user)
+        .set({ wrappedTkek: await wrapKeyBytes(masterKey, tkek, 1) })
+        .where(eq(schema.user.id, u.id));
+    }
+    return { tenantId: `user:${bucket.ownerUserId}`, tkek };
+  }
+
+  async resolvePoolContext(bucket: typeof schema.buckets.$inferSelect): Promise<{
+    pool: typeof schema.storagePools.$inferSelect;
+    bots: DecryptedBot[];
+    channels: StorageChannelInfo[];
+    transport: TelegramTransport;
+  }> {
+    let pool: typeof schema.storagePools.$inferSelect | undefined;
+    if (bucket.storagePoolId) {
+      const rows = await this.db
+        .select()
+        .from(schema.storagePools)
+        .where(eq(schema.storagePools.id, bucket.storagePoolId))
+        .limit(1);
+      pool = rows[0];
+    }
+    if (!pool && bucket.ownerOrgId) {
+      const [org] = await this.db
+        .select()
+        .from(schema.organization)
+        .where(eq(schema.organization.id, bucket.ownerOrgId))
+        .limit(1);
+      if (org?.defaultStoragePoolId) {
+        const rows = await this.db
+          .select()
+          .from(schema.storagePools)
+          .where(eq(schema.storagePools.id, org.defaultStoragePoolId))
+          .limit(1);
+        pool = rows[0];
+      }
+    }
+    if (!pool) {
+      const rows = await this.db
+        .select()
+        .from(schema.storagePools)
+        .where(eq(schema.storagePools.isDefault, true))
+        .limit(1);
+      pool = rows[0];
+    }
+    if (!pool) {
+      const rows = await this.db.select().from(schema.storagePools).limit(1);
+      pool = rows[0];
+    }
+
+    // If memory transport is active and no pool/bot/channel exists yet, auto-seed a demo pool cleanly
+    if (!pool && this.defaultTransport instanceof MemoryTelegramTransport) {
+      const now = Date.now();
+      const masterKey = await this.getMasterKey();
+      const poolId = "pool_system_default";
+      await this.db
+        .insert(schema.storagePools)
+        .values({
+          id: poolId,
+          name: "System Storage Pool (Memory Demo)",
+          scope: "system",
+          isDefault: true,
+          transportMode: "memory",
+          chunkSizeBytes: this.defaultTransport.maxChunkBytes,
+          createdAt: now,
+        })
+        .onConflictDoNothing();
+      await this.db
+        .insert(schema.telegramBots)
+        .values({
+          id: "bot_demo_primary",
+          poolId,
+          label: "Demo Bot #1",
+          username: "telefs_demo_bot",
+          telegramBotId: "100001",
+          encToken: await wrapKeyBytes(masterKey, new TextEncoder().encode("100001:DEMO_BOT_TOKEN_TELEFS"), 1),
+          tokenHint: "100001:...LEFS",
+          enabled: true,
+          weight: 10,
+          maxConcurrency: 8,
+          createdAt: now,
+        })
+        .onConflictDoNothing();
+      await this.db
+        .insert(schema.telegramChannels)
+        .values({
+          id: "ch_demo_primary",
+          poolId,
+          chatId: "-1001000000001",
+          title: "TeleFS Primary Storage Channel",
+          role: "primary",
+          createdAt: now,
+        })
+        .onConflictDoNothing();
+      const [seeded] = await this.db
+        .select()
+        .from(schema.storagePools)
+        .where(eq(schema.storagePools.id, poolId))
+        .limit(1);
+      pool = seeded!;
+    }
+
+    if (!pool) {
+      throw new S3DomainError(
+        "ServiceUnavailable",
+        "No Telegram storage pool configured. Complete TeleFS Setup Wizard first.",
+        503,
+      );
+    }
+
+    const masterKey = await this.getMasterKey();
+    const botRows = await this.db
+      .select()
+      .from(schema.telegramBots)
+      .where(and(eq(schema.telegramBots.poolId, pool.id), eq(schema.telegramBots.enabled, true)));
+
+    const bots: DecryptedBot[] = [];
+    for (const row of botRows) {
+      const token = await decryptSecretString(masterKey, row.encToken);
+      bots.push({
+        id: row.id,
+        poolId: row.poolId,
+        label: row.label,
+        username: row.username,
+        token,
+        weight: row.weight,
+        maxConcurrency: row.maxConcurrency,
+        floodWaitUntil: row.floodWaitUntil,
+      });
+    }
+
+    const channelRows = await this.db
+      .select()
+      .from(schema.telegramChannels)
+      .where(eq(schema.telegramChannels.poolId, pool.id));
+
+    const channels: StorageChannelInfo[] = channelRows.map((c: any) => ({
+      id: c.id,
+      poolId: c.poolId,
+      chatId: c.chatId,
+      title: c.title,
+      role: c.role as "primary" | "replica" | "manifest",
+    }));
+
+    // Check if an enabled healthy external/container Rust Processor Node is configured
+    let transport: TelegramTransport = this.defaultTransport;
+    if (pool.transportMode !== "memory" && !(this.defaultTransport instanceof MemoryTelegramTransport)) {
+      const nodes = await this.db
+        .select()
+        .from(schema.processorNodes)
+        .where(eq(schema.processorNodes.enabled, true))
+        .orderBy(asc(schema.processorNodes.priority));
+      const activeNode = nodes.find((n: any) => n.lastStatus !== "error") ?? nodes[0];
+      if (activeNode) {
+        if (activeNode.kind === "local-bot-api") {
+          transport = new BotApiTransport({ apiBaseUrl: activeNode.baseUrl, isLocalBotApi: true });
+        } else {
+          const cfId = activeNode.encCfAccessId ? await decryptSecretString(masterKey, activeNode.encCfAccessId) : null;
+          const cfSec = activeNode.encCfAccessSecret
+            ? await decryptSecretString(masterKey, activeNode.encCfAccessSecret)
+            : null;
+          transport = new RustEngineTransport({
+            baseUrl: activeNode.baseUrl,
+            getAuthToken: this.getEngineJwt,
+            cfAccessClientId: cfId,
+            cfAccessClientSecret: cfSec,
+            maxChunkBytes: activeNode.maxChunkBytes,
+          });
+        }
+      }
+    }
+
+    return { pool, bots, channels, transport };
+  }
+
+  async reserveQuota(ownerType: "user" | "organization", ownerId: string, deltaBytes: number): Promise<void> {
+    if (deltaBytes <= 0) return;
+    const now = Date.now();
+    const [existing] = await this.db
+      .select()
+      .from(schema.tenantQuotas)
+      .where(and(eq(schema.tenantQuotas.ownerType, ownerType), eq(schema.tenantQuotas.ownerId, ownerId)))
+      .limit(1);
+
+    if (!existing) {
+      await this.db
+        .insert(schema.tenantQuotas)
+        .values({
+          id: `quota_${ownerType[0]}_${ownerId}`,
+          ownerType,
+          ownerId,
+          usedTelegramBytes: deltaBytes,
+          updatedAt: now,
+        })
+        .onConflictDoNothing();
+      return;
+    }
+
+    if (existing.usedTelegramBytes + deltaBytes > existing.maxTelegramBytes) {
+      throw new S3DomainError(
+        "QuotaExceeded",
+        `Storage quota exceeded (${existing.usedTelegramBytes + deltaBytes} > ${existing.maxTelegramBytes} bytes)`,
+        507,
+      );
+    }
+
+    await this.db
+      .update(schema.tenantQuotas)
+      .set({
+        usedTelegramBytes: sql`${schema.tenantQuotas.usedTelegramBytes} + ${deltaBytes}`,
+        updatedAt: now,
+      })
+      .where(eq(schema.tenantQuotas.id, existing.id));
+  }
+
+  async releaseQuota(ownerType: "user" | "organization", ownerId: string, deltaBytes: number): Promise<void> {
+    if (deltaBytes <= 0) return;
+    await this.db
+      .update(schema.tenantQuotas)
+      .set({
+        usedTelegramBytes: sql`MAX(0, ${schema.tenantQuotas.usedTelegramBytes} - ${deltaBytes})`,
+        updatedAt: Date.now(),
+      })
+      .where(and(eq(schema.tenantQuotas.ownerType, ownerType), eq(schema.tenantQuotas.ownerId, ownerId)));
+  }
+
+  private async uploadSingleChunkToTelegram(params: {
+    bucket: typeof schema.buckets.$inferSelect;
+    objectId: string;
+    chunkIndex: number;
+    plaintext: Uint8Array;
+    dekBytes: Uint8Array;
+    tenantId: string;
+    tenantKek: Uint8Array;
+  }): Promise<{ chunkHash: string; plaintextSize: number; storedSize: number; cipherSpec: string }> {
+    const encrypt = params.bucket.encryptionEnabled;
+    const dedup = params.bucket.dedupEnabled;
+
+    // Content-addressed chunk hash (convergent tenant-scoped HMAC when dedup enabled, else random-salted unique)
+    const chunkHash = dedup
+      ? await computeTenantDedupHash(params.tenantKek, params.plaintext)
+      : await sha256Hex(`${params.objectId}:${params.chunkIndex}:${randomHex(16)}:${params.plaintext.length}`);
+
+    // If dedup enabled and chunk already exists (or pending_gc), resurrect/increment ref_count without re-uploading!
+    if (dedup) {
+      const [existing] = await this.db
+        .select()
+        .from(schema.chunks)
+        .where(eq(schema.chunks.chunkHash, chunkHash))
+        .limit(1);
+      if (existing && existing.status !== "deleted") {
+        await this.db
+          .update(schema.chunks)
+          .set({
+            refCount: sql`${schema.chunks.refCount} + 1`,
+            status: "active",
+            gcAfterTs: null,
+          })
+          .where(eq(schema.chunks.chunkHash, chunkHash));
+        return {
+          chunkHash,
+          plaintextSize: existing.plaintextSize,
+          storedSize: existing.storedSize,
+          cipherSpec: existing.cipherSpec,
+        };
+      }
+    }
+
+    let payloadToStore: Uint8Array;
+    let cipherSpec = "PLAINTEXT";
+    if (encrypt) {
+      const enc = await encryptChunkTfenc1(
+        params.dekBytes,
+        params.plaintext,
+        {
+          tenantId: params.tenantId,
+          bucketId: params.bucket.id,
+          objectId: params.objectId,
+          chunkIndex: params.chunkIndex,
+        },
+        TFENC1_FRAME_SIZE,
+      );
+      payloadToStore = enc.ciphertext;
+      cipherSpec = "TFENC1-AES256GCM";
+    } else {
+      payloadToStore = params.plaintext;
+    }
+
+    const { bots, channels, transport } = await this.resolvePoolContext(params.bucket);
+    const primaryChannels = channels.filter((c) => c.role === "primary");
+    const replicaChannels = channels.filter((c) => c.role === "replica");
+    if (primaryChannels.length === 0) {
+      throw new S3DomainError("ServiceUnavailable", "No primary Telegram channel configured in storage pool", 503);
+    }
+
+    // Consistent channel selection across primary channels
+    const targetPrimary = primaryChannels[params.chunkIndex % primaryChannels.length]!;
+    const targetChannels: StorageChannelInfo[] = [targetPrimary];
+    if (params.bucket.replicationFactor > 1 && replicaChannels.length > 0) {
+      const needed = Math.min(params.bucket.replicationFactor - 1, replicaChannels.length);
+      for (let r = 0; r < needed; r++) {
+        targetChannels.push(replicaChannels[(params.chunkIndex + r) % replicaChannels.length]!);
+      }
+    }
+
+    const now = Date.now();
+    await this.db.insert(schema.chunks).values({
+      chunkHash,
+      plaintextSize: params.plaintext.length,
+      storedSize: payloadToStore.length,
+      cipherSpec,
+      frameSize: TFENC1_FRAME_SIZE,
+      refCount: 1,
+      status: "active",
+      createdAt: now,
+    });
+
+    for (const channel of targetChannels) {
+      let uploaded = false;
+      let lastErr: unknown;
+      for (let attempt = 0; attempt < Math.min(3, Math.max(1, bots.length)); attempt++) {
+        const lease = await this.coordinator.acquireBot(bots);
+        try {
+          const receipt = await transport.uploadChunk({
+            bot: lease.bot,
+            channel,
+            data: payloadToStore,
+            obfuscatedFilename: `${randomHex(16)}.bin`,
+          });
+          await this.db.insert(schema.chunkReplicas).values({
+            id: `rep_${randomHex(10)}`,
+            chunkHash,
+            channelId: channel.id,
+            messageId: receipt.messageId,
+            uploaderBotId: receipt.botId,
+            botFileId: receipt.botFileId,
+            fileUniqueId: receipt.fileUniqueId,
+            dcId: receipt.dcId ?? null,
+            cachedFilePath: receipt.cachedFilePath ?? null,
+            filePathExpiresAt: receipt.filePathExpiresAt ?? null,
+            createdAt: now,
+          });
+          await this.db
+            .update(schema.telegramChannels)
+            .set({
+              chunkCount: sql`${schema.telegramChannels.chunkCount} + 1`,
+              storedBytes: sql`${schema.telegramChannels.storedBytes} + ${payloadToStore.length}`,
+            })
+            .where(eq(schema.telegramChannels.id, channel.id));
+          await this.db
+            .update(schema.telegramBots)
+            .set({
+              totalBytesTransferred: sql`${schema.telegramBots.totalBytesTransferred} + ${payloadToStore.length}`,
+              lastHealthStatus: "healthy",
+            })
+            .where(eq(schema.telegramBots.id, lease.bot.id));
+          lease.release(payloadToStore.length);
+          uploaded = true;
+          break;
+        } catch (err) {
+          lease.release(0);
+          lastErr = err;
+          if (err instanceof TelegramFloodWaitError) {
+            await lease.reportFloodWait(err.retryAfterSeconds);
+            this.onMetricsEvent?.({ kind: "floodwait", bytes: 0, bucket: params.bucket.name });
+            continue;
+          }
+          throw err;
+        }
+      }
+      if (!uploaded) {
+        if (lastErr instanceof TelegramFloodWaitError) {
+          throw new S3DomainError("SlowDown", lastErr.message, 503, undefined, lastErr.retryAfterSeconds);
+        }
+        throw lastErr ?? new Error("Chunk upload failed");
+      }
+    }
+
+    this.onMetricsEvent?.({ kind: "put", bytes: payloadToStore.length, bucket: params.bucket.name });
+    return {
+      chunkHash,
+      plaintextSize: params.plaintext.length,
+      storedSize: payloadToStore.length,
+      cipherSpec,
+    };
+  }
+
+  private async readStoredChunkBytes(params: {
+    bucket: typeof schema.buckets.$inferSelect;
+    chunk: typeof schema.chunks.$inferSelect;
+    dekBytes: Uint8Array;
+    tenantId: string;
+    objectId: string;
+    chunkIndex: number;
+    sliceStart: number;
+    sliceEndInclusive: number;
+  }): Promise<{ bytes: Uint8Array; source: "edge" | "r2" | "telegram" }> {
+    const cacheKey = `chunks/${params.chunk.chunkHash}`;
+    let ciphertext: Uint8Array | null = null;
+    let source: "edge" | "r2" | "telegram" = "telegram";
+
+    // L1 Edge Cache (zero-cost Cloudflare Cache API / local LRU)
+    if (this.edgeCache) {
+      ciphertext = await this.edgeCache.get(cacheKey);
+      if (ciphertext) source = "edge";
+    }
+
+    // L2 Optional Bounded Micro-R2 (strictly opt-in & capped)
+    if (!ciphertext && this.microR2) {
+      const settings = await this.getSystemSettings();
+      if (settings.r2CacheEnabled) {
+        ciphertext = await this.microR2.get(cacheKey);
+        if (ciphertext) {
+          source = "r2";
+          this.onMetricsEvent?.({ kind: "cache_hit", bytes: ciphertext.length, bucket: params.bucket.name });
+          await this.db
+            .update(schema.r2CacheEntries)
+            .set({
+              hitCount: sql`${schema.r2CacheEntries.hitCount} + 1`,
+              lastAccessedAt: Date.now(),
+            })
+            .where(eq(schema.r2CacheEntries.cacheKey, cacheKey));
+        }
+      }
+    }
+
+    // L3 Authoritative Telegram Storage (with replica failover!)
+    if (!ciphertext) {
+      const replicas = await this.db
+        .select()
+        .from(schema.chunkReplicas)
+        .where(eq(schema.chunkReplicas.chunkHash, params.chunk.chunkHash));
+      if (replicas.length === 0) {
+        throw new S3DomainError("InternalError", `No Telegram replica found for chunk ${params.chunk.chunkHash}`, 500);
+      }
+
+      const { bots, channels, transport } = await this.resolvePoolContext(params.bucket);
+      const chanMap = new Map(channels.map((c) => [c.id, c]));
+      let lastErr: unknown;
+
+      for (const rep of replicas) {
+        const channel = chanMap.get(rep.channelId);
+        if (!channel) continue;
+        const preferredBotId = transport.supportsCrossBotRead ? undefined : rep.uploaderBotId;
+        const lease = await this.coordinator.acquireBot(bots, preferredBotId);
+        try {
+          ciphertext = await transport.downloadChunk({
+            bot: lease.bot,
+            channel,
+            messageId: rep.messageId,
+            botFileId: rep.botFileId,
+            cachedFilePath: rep.cachedFilePath,
+            filePathExpiresAt: rep.filePathExpiresAt,
+            onFilePathRefreshed: async (fp, exp) => {
+              await this.db
+                .update(schema.chunkReplicas)
+                .set({ cachedFilePath: fp, filePathExpiresAt: exp })
+                .where(eq(schema.chunkReplicas.id, rep.id));
+            },
+          });
+          await this.db
+            .update(schema.telegramBots)
+            .set({
+              totalBytesTransferred: sql`${schema.telegramBots.totalBytesTransferred} + ${ciphertext.length}`,
+            })
+            .where(eq(schema.telegramBots.id, lease.bot.id));
+          lease.release(ciphertext.length);
+          source = "telegram";
+          this.onMetricsEvent?.({ kind: "telegram_hit", bytes: ciphertext.length, bucket: params.bucket.name });
+          break;
+        } catch (err) {
+          lease.release(0);
+          lastErr = err;
+          if (err instanceof TelegramFloodWaitError) {
+            await lease.reportFloodWait(err.retryAfterSeconds);
+            this.onMetricsEvent?.({ kind: "floodwait", bytes: 0, bucket: params.bucket.name });
+          }
+        }
+      }
+
+      if (!ciphertext) {
+        if (lastErr instanceof TelegramFloodWaitError) {
+          throw new S3DomainError("SlowDown", lastErr.message, 503, undefined, lastErr.retryAfterSeconds);
+        }
+        throw lastErr ?? new S3DomainError("InternalError", "Failed to download chunk from Telegram", 500);
+      }
+
+      // Populate L1 Edge Cache (zero R2 cost!)
+      if (this.edgeCache) {
+        await this.edgeCache.put(cacheKey, ciphertext);
+      }
+
+      // Opportunistically populate L2 Micro-R2 ONLY if enabled AND chunk fits within strict R2 cap!
+      await this.maybeCacheChunkInMicroR2(cacheKey, params.chunk.chunkHash, params.bucket.id, ciphertext, false);
+    }
+
+    // Decrypt exact requested byte slice using TFENC1 (or slice plaintext directly)
+    let plaintext: Uint8Array;
+    if (params.chunk.cipherSpec === "TFENC1-AES256GCM") {
+      plaintext = await decryptChunkRangeTfenc1(
+        params.dekBytes,
+        ciphertext,
+        {
+          tenantId: params.tenantId,
+          bucketId: params.bucket.id,
+          objectId: params.objectId,
+          chunkIndex: params.chunkIndex,
+        },
+        params.sliceStart,
+        params.sliceEndInclusive,
+      );
+    } else {
+      plaintext = ciphertext.subarray(params.sliceStart, params.sliceEndInclusive + 1);
+    }
+
+    return { bytes: plaintext, source };
+  }
+
+  async maybeCacheChunkInMicroR2(
+    cacheKey: string,
+    chunkHash: string,
+    bucketId: string,
+    data: Uint8Array,
+    pinned: boolean,
+  ): Promise<boolean> {
+    if (!this.microR2) return false;
+    const settings = await this.getSystemSettings();
+    if (!settings.r2CacheEnabled || settings.r2CacheCapBytes <= 0) return false;
+    // Never let a single hot chunk exceed 25% of the configured R2 micro-cache cap
+    if (!pinned && data.length > Math.min(32 * 1024 * 1024, Math.floor(settings.r2CacheCapBytes * 0.25))) {
+      return false;
+    }
+
+    const statsRows = await this.db
+      .select({ total: sql<number>`COALESCE(SUM(${schema.r2CacheEntries.sizeBytes}), 0)` })
+      .from(schema.r2CacheEntries);
+    let currentBytes = Number(statsRows[0]?.total ?? 0);
+
+    // LRU Evict unpinned entries until we fit strictly beneath r2CacheCapBytes!
+    if (currentBytes + data.length > settings.r2CacheCapBytes) {
+      const evictCandidates = await this.db
+        .select()
+        .from(schema.r2CacheEntries)
+        .where(eq(schema.r2CacheEntries.pinned, false))
+        .orderBy(asc(schema.r2CacheEntries.lastAccessedAt))
+        .limit(50);
+
+      const toDelete: string[] = [];
+      for (const entry of evictCandidates) {
+        if (currentBytes + data.length <= settings.r2CacheCapBytes) break;
+        toDelete.push(entry.cacheKey);
+        currentBytes -= entry.sizeBytes;
+      }
+      if (toDelete.length > 0) {
+        await this.microR2.delete(toDelete);
+        await this.db.delete(schema.r2CacheEntries).where(inArray(schema.r2CacheEntries.cacheKey, toDelete));
+      }
+    }
+
+    if (currentBytes + data.length > settings.r2CacheCapBytes) {
+      return false;
+    }
+
+    const now = Date.now();
+    await this.microR2.put(cacheKey, data, { chunkHash, bucketId });
+    await this.db
+      .insert(schema.r2CacheEntries)
+      .values({
+        cacheKey,
+        chunkHash,
+        bucketId,
+        kind: "hot_chunk",
+        sizeBytes: data.length,
+        pinned,
+        hitCount: 1,
+        lastAccessedAt: now,
+        expiresAt: pinned ? null : now + 24 * 60 * 60 * 1000,
+        createdAt: now,
+      })
+      .onConflictDoUpdate({
+        target: schema.r2CacheEntries.cacheKey,
+        set: { lastAccessedAt: now, pinned },
+      });
+    return true;
+  }
+
+  private async decrementChunkRefs(chunkHashes: string[]): Promise<void> {
+    if (chunkHashes.length === 0) return;
+    const counts = new Map<string, number>();
+    for (const h of chunkHashes) counts.set(h, (counts.get(h) ?? 0) + 1);
+    const gcAfter = Date.now() + this.gcGracePeriodMs;
+
+    for (const [hash, dec] of counts.entries()) {
+      const [row] = await this.db.select().from(schema.chunks).where(eq(schema.chunks.chunkHash, hash)).limit(1);
+      if (!row) continue;
+      const nextRef = Math.max(0, row.refCount - dec);
+      await this.db
+        .update(schema.chunks)
+        .set({
+          refCount: nextRef,
+          status: nextRef === 0 ? "pending_gc" : "active",
+          gcAfterTs: nextRef === 0 ? gcAfter : null,
+        })
+        .where(eq(schema.chunks.chunkHash, hash));
+    }
+  }
+
+  async putObject(input: PutObjectInput) {
+    // Validate Content-MD5 if supplied
+    const md5Raw = await md5Bytes(input.body);
+    const etag = bytesToHex(md5Raw);
+    if (input.expectedContentMd5) {
+      const actualMd5B64 = bytesToBase64(md5Raw);
+      if (actualMd5B64 !== input.expectedContentMd5.trim()) {
+        throw new S3DomainError("BadDigest", "The Content-MD5 you specified did not match what we received.", 400);
+      }
+    }
+
+    // Compute & validate flexible checksum if requested
+    const checksums: Record<string, string> = {};
+    if (input.checksumAlgorithm) {
+      const actual = await computeS3Checksum(input.checksumAlgorithm, input.body);
+      if (input.expectedChecksum && actual !== input.expectedChecksum.trim()) {
+        throw new S3DomainError(
+          "BadDigest",
+          `The ${input.checksumAlgorithm} checksum you specified did not match what we received.`,
+          400,
+        );
+      }
+      checksums[input.checksumAlgorithm] = actual;
+    }
+
+    // S3 2024 Conditional Writes (If-None-Match: * / If-Match)
+    const [existingLatest] = await this.db
+      .select()
+      .from(schema.objectVersions)
+      .where(
+        and(
+          eq(schema.objectVersions.bucketId, input.bucket.id),
+          eq(schema.objectVersions.key, input.key),
+          eq(schema.objectVersions.isLatest, true),
+        ),
+      )
+      .limit(1);
+
+    const keyExists = Boolean(existingLatest && !existingLatest.isDeleteMarker);
+    if (input.ifNoneMatch === "*" && keyExists) {
+      throw new S3DomainError("PreconditionFailed", "At least one of the pre-conditions you specified did not hold", 412);
+    }
+    if (input.ifMatch) {
+      const target = input.ifMatch.replace(/^W\//, "").replace(/^"|"$/g, "");
+      if (!keyExists || (target !== "*" && existingLatest!.etag.replace(/^"|"$/g, "") !== target)) {
+        throw new S3DomainError("PreconditionFailed", "At least one of the pre-conditions you specified did not hold", 412);
+      }
+    }
+
+    // Reserve tenant quota
+    const ownerType = input.bucket.ownerType as "user" | "organization";
+    const ownerId = ownerType === "organization" && input.bucket.ownerOrgId ? input.bucket.ownerOrgId : input.bucket.ownerUserId;
+    await this.reserveQuota(ownerType, ownerId, input.body.length);
+
+    const versionId = input.bucket.versioningStatus === "enabled" ? `v_${randomHex(12)}` : `null_${randomHex(10)}`;
+    const now = Date.now();
+    const { tenantId, tkek } = await this.resolveTenantKek(input.bucket);
+
+    // Determine DEK (SSE-C customer key vs random per-object DEK wrapped by Tenant TKEK)
+    let dekBytes: Uint8Array;
+    let wrappedDek: string | null = null;
+    let sseAlgorithm = input.sseAlgorithm ?? (input.bucket.encryptionEnabled ? "AES256" : null);
+    if (input.sseCustomerKey) {
+      dekBytes = input.sseCustomerKey;
+      sseAlgorithm = "AES256";
+      wrappedDek = null; // NEVER store SSE-C customer keys in DB!
+    } else {
+      dekBytes = generateRandomKeyBytes();
+      wrappedDek = await wrapKeyBytes(tkek, dekBytes, 1);
+    }
+
+    const isInline = input.body.length <= input.bucket.inlineThresholdBytes && !input.sseCustomerKey;
+    let inlineBlob: Uint8Array | null = null;
+
+    const uploadedChunkLinks: Array<{
+      partNumber: number;
+      chunkIndex: number;
+      chunkHash: string;
+      chunkSliceOffset: number;
+      chunkSliceLength: number;
+      logicalOffset: number;
+      logicalLength: number;
+      chunkDek: string | null;
+      chunkSalt: string | null;
+    }> = [];
+
+    if (isInline) {
+      if (input.bucket.encryptionEnabled && input.body.length > 0) {
+        const enc = await encryptChunkTfenc1(dekBytes, input.body, {
+          tenantId,
+          bucketId: input.bucket.id,
+          objectId: versionId,
+          chunkIndex: 0,
+        });
+        inlineBlob = enc.ciphertext;
+      } else {
+        inlineBlob = input.body;
+      }
+    } else if (input.body.length > 0) {
+      const { transport } = await this.resolvePoolContext(input.bucket);
+      const maxChunk = Math.max(64 * 1024, transport.maxChunkBytes);
+      let offset = 0;
+      let chunkIndex = 0;
+      while (offset < input.body.length) {
+        const end = Math.min(offset + maxChunk, input.body.length);
+        const slice = input.body.subarray(offset, end);
+        const uploaded = await this.uploadSingleChunkToTelegram({
+          bucket: input.bucket,
+          objectId: versionId,
+          chunkIndex,
+          plaintext: slice,
+          dekBytes,
+          tenantId,
+          tenantKek: tkek,
+        });
+        uploadedChunkLinks.push({
+          partNumber: 1,
+          chunkIndex,
+          chunkHash: uploaded.chunkHash,
+          chunkSliceOffset: 0,
+          chunkSliceLength: slice.length,
+          logicalOffset: offset,
+          logicalLength: slice.length,
+          chunkDek: wrappedDek,
+          chunkSalt: versionId,
+        });
+        offset = end;
+        chunkIndex++;
+      }
+    }
+
+    // Atomic flip: supersede previous latest version (or delete unversioned old row + schedule GC)
+    if (existingLatest) {
+      if (input.bucket.versioningStatus === "enabled") {
+        await this.db
+          .update(schema.objectVersions)
+          .set({ isLatest: false, state: "superseded" })
+          .where(eq(schema.objectVersions.versionId, existingLatest.versionId));
+      } else {
+        const oldChunks = await this.db
+          .select({ chunkHash: schema.objectChunks.chunkHash })
+          .from(schema.objectChunks)
+          .where(eq(schema.objectChunks.versionId, existingLatest.versionId));
+        await this.db.delete(schema.objectVersions).where(eq(schema.objectVersions.versionId, existingLatest.versionId));
+        await this.decrementChunkRefs(oldChunks.map((c: any) => c.chunkHash));
+        await this.releaseQuota(ownerType, ownerId, existingLatest.size);
+      }
+    }
+
+    await this.db.insert(schema.objectVersions).values({
+      versionId,
+      bucketId: input.bucket.id,
+      key: input.key,
+      isLatest: true,
+      isDeleteMarker: false,
+      size: input.body.length,
+      etag,
+      contentType: input.contentType || "application/octet-stream",
+      contentEncoding: input.contentEncoding ?? null,
+      contentDisposition: input.contentDisposition ?? null,
+      contentLanguage: input.contentLanguage ?? null,
+      cacheControl: input.cacheControl ?? null,
+      expiresHeader: input.expiresHeader ?? null,
+      metadataJson: JSON.stringify(input.metadata ?? {}),
+      tagsJson: JSON.stringify(input.tags ?? {}),
+      checksumsJson: JSON.stringify(checksums),
+      checksumType: Object.keys(checksums).length > 0 ? "FULL_OBJECT" : null,
+      storageClass: "STANDARD",
+      sseAlgorithm,
+      sseCustomerKeyMd5: input.sseCustomerKeyMd5 ?? null,
+      wrappedDek,
+      isInline,
+      inlineBlob,
+      partCount: null,
+      retentionMode: input.retentionMode ?? null,
+      retainUntilDate: input.retainUntilDate ?? null,
+      legalHoldStatus: input.legalHoldStatus ?? null,
+      state: "committed",
+      createdAt: now,
+    });
+
+    if (uploadedChunkLinks.length > 0) {
+      await this.db.insert(schema.objectChunks).values(
+        uploadedChunkLinks.map((c) => ({
+          versionId,
+          ...c,
+        })),
+      );
+    }
+
+    return {
+      versionId: input.bucket.versioningStatus === "enabled" ? versionId : undefined,
+      internalVersionId: versionId,
+      etag,
+      size: input.body.length,
+      checksums,
+      sseAlgorithm,
+      isInline,
+      createdAt: now,
+    };
+  }
+
+  async getObjectVersion(bucketId: string, key: string, versionId?: string | null) {
+    if (versionId && versionId !== "null") {
+      const [row] = await this.db
+        .select()
+        .from(schema.objectVersions)
+        .where(and(eq(schema.objectVersions.bucketId, bucketId), eq(schema.objectVersions.key, key), eq(schema.objectVersions.versionId, versionId)))
+        .limit(1);
+      return row ?? null;
+    }
+    const [row] = await this.db
+      .select()
+      .from(schema.objectVersions)
+      .where(and(eq(schema.objectVersions.bucketId, bucketId), eq(schema.objectVersions.key, key), eq(schema.objectVersions.isLatest, true)))
+      .limit(1);
+    return row ?? null;
+  }
+
+  async readObjectData(params: {
+    bucket: typeof schema.buckets.$inferSelect;
+    version: typeof schema.objectVersions.$inferSelect;
+    range?: ChunkReadRange | null;
+    partNumber?: number | null;
+    sseCustomerKey?: Uint8Array | null;
+    sseCustomerKeyMd5?: string | null;
+  }): Promise<{ body: Uint8Array; contentRange?: { start: number; end: number; total: number } }> {
+    const v = params.version;
+    if (v.sseCustomerKeyMd5) {
+      if (!params.sseCustomerKey || params.sseCustomerKeyMd5 !== v.sseCustomerKeyMd5) {
+        throw new S3DomainError("InvalidArgument", "The object was stored using a form of Server Side Encryption (SSE-C). Provide matching customer key.", 400);
+      }
+    }
+
+    if (v.size === 0) {
+      return { body: new Uint8Array(0) };
+    }
+
+    const { tenantId, tkek } = await this.resolveTenantKek(params.bucket);
+    const defaultDek = params.sseCustomerKey
+      ? params.sseCustomerKey
+      : v.wrappedDek
+        ? await unwrapKeyBytes(tkek, v.wrappedDek)
+        : new Uint8Array(32);
+
+    // Resolve byte bounds for ?partNumber=N or Range
+    let targetStart = 0;
+    let targetEnd = v.size - 1;
+    let isPartial = false;
+
+    if (params.partNumber) {
+      if (v.isInline) {
+        if (params.partNumber !== 1) throw new S3DomainError("InvalidPartNumber", "The requested partnumber is not satisfiable", 416);
+        isPartial = true;
+      } else {
+        const partChunks = await this.db
+          .select()
+          .from(schema.objectChunks)
+          .where(and(eq(schema.objectChunks.versionId, v.versionId), eq(schema.objectChunks.partNumber, params.partNumber)))
+          .orderBy(asc(schema.objectChunks.chunkIndex));
+        if (partChunks.length === 0) {
+          throw new S3DomainError("InvalidPartNumber", "The requested partnumber is not satisfiable", 416);
+        }
+        targetStart = partChunks[0]!.logicalOffset;
+        const last = partChunks[partChunks.length - 1]!;
+        targetEnd = last.logicalOffset + last.logicalLength - 1;
+        isPartial = true;
+      }
+    }
+
+    if (params.range) {
+      targetStart = params.range.start;
+      targetEnd = Math.min(params.range.endInclusive, v.size - 1);
+      isPartial = true;
+    }
+
+    // L0 Inline fast path
+    if (v.isInline) {
+      const rawBuf = v.inlineBlob
+        ? v.inlineBlob instanceof Uint8Array
+          ? v.inlineBlob
+          : new Uint8Array(v.inlineBlob as ArrayBuffer)
+        : new Uint8Array(0);
+      let plain: Uint8Array;
+      if (params.bucket.encryptionEnabled && rawBuf.length > 0) {
+        plain = await decryptChunkRangeTfenc1(
+          defaultDek,
+          rawBuf,
+          { tenantId, bucketId: params.bucket.id, objectId: v.versionId, chunkIndex: 0 },
+          targetStart,
+          targetEnd,
+        );
+      } else {
+        plain = rawBuf.subarray(targetStart, targetEnd + 1);
+      }
+      return {
+        body: plain,
+        ...(isPartial ? { contentRange: { start: targetStart, end: targetEnd, total: v.size } } : {}),
+      };
+    }
+
+    // Fetch overlapping chunks ONLY!
+    const allChunks = await this.db
+      .select({
+        link: schema.objectChunks,
+        chunk: schema.chunks,
+      })
+      .from(schema.objectChunks)
+      .innerJoin(schema.chunks, eq(schema.objectChunks.chunkHash, schema.chunks.chunkHash))
+      .where(eq(schema.objectChunks.versionId, v.versionId))
+      .orderBy(asc(schema.objectChunks.logicalOffset));
+
+    const out = new Uint8Array(targetEnd - targetStart + 1);
+    let writePos = 0;
+
+    for (const row of allChunks) {
+      const link = row.link;
+      const chunkStart = link.logicalOffset;
+      const chunkEnd = link.logicalOffset + link.logicalLength - 1;
+      if (chunkEnd < targetStart || chunkStart > targetEnd) continue;
+
+      const overlapStart = Math.max(targetStart, chunkStart);
+      const overlapEnd = Math.min(targetEnd, chunkEnd);
+      const sliceStart = link.chunkSliceOffset + (overlapStart - chunkStart);
+      const sliceEndInclusive = link.chunkSliceOffset + (overlapEnd - chunkStart);
+
+      const chunkDek = params.sseCustomerKey
+        ? params.sseCustomerKey
+        : link.chunkDek
+          ? await unwrapKeyBytes(tkek, link.chunkDek)
+          : defaultDek;
+
+      const { bytes } = await this.readStoredChunkBytes({
+        bucket: params.bucket,
+        chunk: row.chunk,
+        dekBytes: chunkDek,
+        tenantId,
+        objectId: link.chunkSalt ?? v.versionId,
+        chunkIndex: link.chunkIndex,
+        sliceStart,
+        sliceEndInclusive,
+      });
+
+      out.set(bytes, writePos);
+      writePos += bytes.length;
+    }
+
+    this.onMetricsEvent?.({ kind: "get", bytes: out.length, bucket: params.bucket.name });
+    return {
+      body: out,
+      ...(isPartial ? { contentRange: { start: targetStart, end: targetEnd, total: v.size } } : {}),
+    };
+  }
+
+  async deleteObject(params: {
+    bucket: typeof schema.buckets.$inferSelect;
+    key: string;
+    versionId?: string | null;
+    bypassGovernanceRetention?: boolean;
+  }) {
+    const ownerType = params.bucket.ownerType as "user" | "organization";
+    const ownerId =
+      ownerType === "organization" && params.bucket.ownerOrgId ? params.bucket.ownerOrgId : params.bucket.ownerUserId;
+
+    // Specific versionId delete
+    if (params.versionId && params.versionId !== "null") {
+      const target = await this.getObjectVersion(params.bucket.id, params.key, params.versionId);
+      if (!target) return { deleted: false, deleteMarker: false };
+      this.assertObjectLockDeletable(target, params.bypassGovernanceRetention);
+      const oldChunks = await this.db
+        .select({ chunkHash: schema.objectChunks.chunkHash })
+        .from(schema.objectChunks)
+        .where(eq(schema.objectChunks.versionId, target.versionId));
+      await this.db.delete(schema.objectVersions).where(eq(schema.objectVersions.versionId, target.versionId));
+      await this.decrementChunkRefs(oldChunks.map((c: any) => c.chunkHash));
+      await this.releaseQuota(ownerType, ownerId, target.size);
+
+      // Promote next most recent version to isLatest if needed
+      if (target.isLatest) {
+        const [nextLatest] = await this.db
+          .select()
+          .from(schema.objectVersions)
+          .where(and(eq(schema.objectVersions.bucketId, params.bucket.id), eq(schema.objectVersions.key, params.key)))
+          .orderBy(desc(schema.objectVersions.createdAt))
+          .limit(1);
+        if (nextLatest) {
+          await this.db
+            .update(schema.objectVersions)
+            .set({ isLatest: true })
+            .where(eq(schema.objectVersions.versionId, nextLatest.versionId));
+        }
+      }
+      return { deleted: true, deleteMarker: Boolean(target.isDeleteMarker), versionId: target.versionId };
+    }
+
+    const latest = await this.getObjectVersion(params.bucket.id, params.key);
+
+    if (params.bucket.versioningStatus === "enabled") {
+      if (latest) {
+        await this.db
+          .update(schema.objectVersions)
+          .set({ isLatest: false })
+          .where(eq(schema.objectVersions.versionId, latest.versionId));
+      }
+      const dmId = `dm_${randomHex(12)}`;
+      await this.db.insert(schema.objectVersions).values({
+        versionId: dmId,
+        bucketId: params.bucket.id,
+        key: params.key,
+        isLatest: true,
+        isDeleteMarker: true,
+        size: 0,
+        etag: "",
+        contentType: "application/octet-stream",
+        state: "committed",
+        createdAt: Date.now(),
+      });
+      return { deleted: true, deleteMarker: true, versionId: dmId };
+    }
+
+    if (!latest) {
+      // S3 DeleteObject is strictly idempotent: 204 even when key doesn't exist
+      return { deleted: false, deleteMarker: false };
+    }
+    this.assertObjectLockDeletable(latest, params.bypassGovernanceRetention);
+    const oldChunks = await this.db
+      .select({ chunkHash: schema.objectChunks.chunkHash })
+      .from(schema.objectChunks)
+      .where(eq(schema.objectChunks.versionId, latest.versionId));
+    await this.db.delete(schema.objectVersions).where(eq(schema.objectVersions.versionId, latest.versionId));
+    await this.decrementChunkRefs(oldChunks.map((c: any) => c.chunkHash));
+    await this.releaseQuota(ownerType, ownerId, latest.size);
+    this.onMetricsEvent?.({ kind: "delete", bytes: latest.size, bucket: params.bucket.name });
+    return { deleted: true, deleteMarker: false };
+  }
+
+  private assertObjectLockDeletable(version: typeof schema.objectVersions.$inferSelect, bypassGovernance?: boolean) {
+    if (version.legalHoldStatus === "ON") {
+      throw new S3DomainError("AccessDenied", "Object is protected by Object Lock Legal Hold", 403);
+    }
+    if (version.retentionMode && version.retainUntilDate && version.retainUntilDate > Date.now()) {
+      if (version.retentionMode === "COMPLIANCE" || !bypassGovernance) {
+        throw new S3DomainError("AccessDenied", "Object is protected by Object Lock Retention", 403);
+      }
+    }
+  }
+
+  // O(1) ZERO-COPY CopyObject — clones chunk slice pointers in DB without re-uploading a single byte to Telegram!
+  async copyObject(params: {
+    sourceBucket: typeof schema.buckets.$inferSelect;
+    sourceVersion: typeof schema.objectVersions.$inferSelect;
+    destBucket: typeof schema.buckets.$inferSelect;
+    destKey: string;
+    metadataDirective: "COPY" | "REPLACE";
+    newMetadata?: Record<string, string>;
+    newContentType?: string;
+    newContentDisposition?: string | null;
+    newContentEncoding?: string | null;
+    newCacheControl?: string | null;
+    taggingDirective?: "COPY" | "REPLACE";
+    newTags?: Record<string, string>;
+  }) {
+    const src = params.sourceVersion;
+    const sameTenant =
+      params.sourceBucket.ownerType === params.destBucket.ownerType &&
+      (params.sourceBucket.ownerType === "organization"
+        ? params.sourceBucket.ownerOrgId === params.destBucket.ownerOrgId
+        : params.sourceBucket.ownerUserId === params.destBucket.ownerUserId);
+
+    // Cross-tenant copy re-encrypts under destination tenant's TKEK for strict cryptographic isolation;
+    // Same-tenant copy is 100% O(1) zero-copy!
+    if (!sameTenant || src.isInline) {
+      const { body } = await this.readObjectData({ bucket: params.sourceBucket, version: src });
+      const meta =
+        params.metadataDirective === "REPLACE" ? (params.newMetadata ?? {}) : JSON.parse(src.metadataJson || "{}");
+      const tags = params.taggingDirective === "REPLACE" ? (params.newTags ?? {}) : JSON.parse(src.tagsJson || "{}");
+      return await this.putObject({
+        bucket: params.destBucket,
+        key: params.destKey,
+        body,
+        contentType: params.metadataDirective === "REPLACE" ? (params.newContentType || "application/octet-stream") : src.contentType,
+        contentDisposition: params.metadataDirective === "REPLACE" ? params.newContentDisposition : src.contentDisposition,
+        contentEncoding: params.metadataDirective === "REPLACE" ? params.newContentEncoding : src.contentEncoding,
+        cacheControl: params.metadataDirective === "REPLACE" ? params.newCacheControl : src.cacheControl,
+        metadata: meta,
+        tags,
+      });
+    }
+
+    // Same-tenant zero-copy chunk reference clone!
+    const srcChunks = await this.db
+      .select()
+      .from(schema.objectChunks)
+      .where(eq(schema.objectChunks.versionId, src.versionId))
+      .orderBy(asc(schema.objectChunks.logicalOffset));
+
+    const destVersionId = params.destBucket.versioningStatus === "enabled" ? `v_${randomHex(12)}` : `null_${randomHex(10)}`;
+    const now = Date.now();
+    const ownerType = params.destBucket.ownerType as "user" | "organization";
+    const ownerId =
+      ownerType === "organization" && params.destBucket.ownerOrgId ? params.destBucket.ownerOrgId : params.destBucket.ownerUserId;
+    await this.reserveQuota(ownerType, ownerId, src.size);
+
+    // Increment chunk ref_counts BEFORE touching destination key
+    for (const c of srcChunks) {
+      await this.db
+        .update(schema.chunks)
+        .set({ refCount: sql`${schema.chunks.refCount} + 1`, status: "active", gcAfterTs: null })
+        .where(eq(schema.chunks.chunkHash, c.chunkHash));
+    }
+
+    const existingDest = await this.getObjectVersion(params.destBucket.id, params.destKey);
+    if (existingDest) {
+      if (params.destBucket.versioningStatus === "enabled") {
+        await this.db
+          .update(schema.objectVersions)
+          .set({ isLatest: false, state: "superseded" })
+          .where(eq(schema.objectVersions.versionId, existingDest.versionId));
+      } else {
+        const oldChunks = await this.db
+          .select({ chunkHash: schema.objectChunks.chunkHash })
+          .from(schema.objectChunks)
+          .where(eq(schema.objectChunks.versionId, existingDest.versionId));
+        await this.db.delete(schema.objectVersions).where(eq(schema.objectVersions.versionId, existingDest.versionId));
+        await this.decrementChunkRefs(oldChunks.map((c: any) => c.chunkHash));
+        await this.releaseQuota(ownerType, ownerId, existingDest.size);
+      }
+    }
+
+    const meta =
+      params.metadataDirective === "REPLACE" ? (params.newMetadata ?? {}) : JSON.parse(src.metadataJson || "{}");
+    const tags = params.taggingDirective === "REPLACE" ? (params.newTags ?? {}) : JSON.parse(src.tagsJson || "{}");
+
+    await this.db.insert(schema.objectVersions).values({
+      versionId: destVersionId,
+      bucketId: params.destBucket.id,
+      key: params.destKey,
+      isLatest: true,
+      isDeleteMarker: false,
+      size: src.size,
+      etag: src.etag,
+      contentType: params.metadataDirective === "REPLACE" ? (params.newContentType || "application/octet-stream") : src.contentType,
+      contentEncoding: params.metadataDirective === "REPLACE" ? (params.newContentEncoding ?? null) : src.contentEncoding,
+      contentDisposition: params.metadataDirective === "REPLACE" ? (params.newContentDisposition ?? null) : src.contentDisposition,
+      contentLanguage: src.contentLanguage,
+      cacheControl: params.metadataDirective === "REPLACE" ? (params.newCacheControl ?? null) : src.cacheControl,
+      expiresHeader: src.expiresHeader,
+      metadataJson: JSON.stringify(meta),
+      tagsJson: JSON.stringify(tags),
+      checksumsJson: src.checksumsJson,
+      checksumType: src.checksumType,
+      storageClass: src.storageClass,
+      sseAlgorithm: src.sseAlgorithm,
+      wrappedDek: src.wrappedDek,
+      isInline: false,
+      partCount: src.partCount,
+      state: "committed",
+      createdAt: now,
+    });
+
+    if (srcChunks.length > 0) {
+      await this.db.insert(schema.objectChunks).values(
+        srcChunks.map((c: any) => ({
+          versionId: destVersionId,
+          partNumber: c.partNumber,
+          chunkIndex: c.chunkIndex,
+          chunkHash: c.chunkHash,
+          chunkSliceOffset: c.chunkSliceOffset,
+          chunkSliceLength: c.chunkSliceLength,
+          logicalOffset: c.logicalOffset,
+          logicalLength: c.logicalLength,
+          chunkDek: c.chunkDek ?? src.wrappedDek,
+          chunkSalt: c.chunkSalt ?? src.versionId,
+        })),
+      );
+    }
+
+    return {
+      versionId: params.destBucket.versioningStatus === "enabled" ? destVersionId : undefined,
+      internalVersionId: destVersionId,
+      etag: src.etag,
+      size: src.size,
+      createdAt: now,
+    };
+  }
+
+  // ============================================================================
+  // Zero-Copy S3 Multipart Upload Engine
+  // ============================================================================
+
+  async createMultipartUpload(params: {
+    bucket: typeof schema.buckets.$inferSelect;
+    key: string;
+    initiatorUserId?: string;
+    contentType?: string;
+    contentEncoding?: string | null;
+    contentDisposition?: string | null;
+    contentLanguage?: string | null;
+    cacheControl?: string | null;
+    expiresHeader?: string | null;
+    metadata?: Record<string, string>;
+    tags?: Record<string, string>;
+    checksumAlgorithm?: string | null;
+    checksumType?: string | null;
+    sseAlgorithm?: string | null;
+    sseCustomerKeyMd5?: string | null;
+  }) {
+    const uploadId = `mp_${randomHex(16)}`;
+    const { tkek } = await this.resolveTenantKek(params.bucket);
+    const dekBytes = generateRandomKeyBytes();
+    const wrappedDek = params.sseCustomerKeyMd5 ? null : await wrapKeyBytes(tkek, dekBytes, 1);
+
+    await this.db.insert(schema.multipartUploads).values({
+      uploadId,
+      bucketId: params.bucket.id,
+      key: params.key,
+      initiatorUserId: params.initiatorUserId ?? null,
+      contentType: params.contentType || "application/octet-stream",
+      contentEncoding: params.contentEncoding ?? null,
+      contentDisposition: params.contentDisposition ?? null,
+      contentLanguage: params.contentLanguage ?? null,
+      cacheControl: params.cacheControl ?? null,
+      expiresHeader: params.expiresHeader ?? null,
+      metadataJson: JSON.stringify(params.metadata ?? {}),
+      tagsJson: JSON.stringify(params.tags ?? {}),
+      checksumAlgorithm: params.checksumAlgorithm ?? null,
+      checksumType: params.checksumType ?? null,
+      sseAlgorithm: params.sseAlgorithm ?? (params.bucket.encryptionEnabled ? "AES256" : null),
+      sseCustomerKeyMd5: params.sseCustomerKeyMd5 ?? null,
+      wrappedDek,
+      status: "active",
+      createdAt: Date.now(),
+    });
+
+    return { uploadId };
+  }
+
+  async uploadPart(params: {
+    bucket: typeof schema.buckets.$inferSelect;
+    uploadId: string;
+    partNumber: number;
+    body: Uint8Array;
+    checksumAlgorithm?: S3ChecksumAlgorithm;
+    expectedChecksum?: string;
+    expectedContentMd5?: string;
+    sseCustomerKey?: Uint8Array | null;
+  }) {
+    if (params.partNumber < 1 || params.partNumber > 10000) {
+      throw new S3DomainError("InvalidArgument", "Part number must be between 1 and 10000", 400);
+    }
+    const [upload] = await this.db
+      .select()
+      .from(schema.multipartUploads)
+      .where(and(eq(schema.multipartUploads.uploadId, params.uploadId), eq(schema.multipartUploads.bucketId, params.bucket.id), eq(schema.multipartUploads.status, "active")))
+      .limit(1);
+    if (!upload) {
+      throw new S3DomainError("NoSuchUpload", "The specified multipart upload does not exist.", 404);
+    }
+
+    const md5Raw = await md5Bytes(params.body);
+    const etag = bytesToHex(md5Raw);
+    if (params.expectedContentMd5 && bytesToBase64(md5Raw) !== params.expectedContentMd5.trim()) {
+      throw new S3DomainError("BadDigest", "The Content-MD5 you specified did not match what we received.", 400);
+    }
+
+    const checksums: Record<string, string> = {};
+    const algo = (params.checksumAlgorithm ?? upload.checksumAlgorithm) as S3ChecksumAlgorithm | null;
+    if (algo) {
+      const actual = await computeS3Checksum(algo, params.body);
+      if (params.expectedChecksum && actual !== params.expectedChecksum.trim()) {
+        throw new S3DomainError("BadDigest", `The ${algo} checksum did not match.`, 400);
+      }
+      checksums[algo] = actual;
+    }
+
+    // If overwriting an existing partNumber, decrement its old chunks
+    const oldPartChunks = await this.db
+      .select({ chunkHash: schema.multipartPartChunks.chunkHash })
+      .from(schema.multipartPartChunks)
+      .where(and(eq(schema.multipartPartChunks.uploadId, params.uploadId), eq(schema.multipartPartChunks.partNumber, params.partNumber)));
+    if (oldPartChunks.length > 0) {
+      await this.db
+        .delete(schema.multipartPartChunks)
+        .where(and(eq(schema.multipartPartChunks.uploadId, params.uploadId), eq(schema.multipartPartChunks.partNumber, params.partNumber)));
+      await this.decrementChunkRefs(oldPartChunks.map((c: any) => c.chunkHash));
+    }
+
+    const { tenantId, tkek } = await this.resolveTenantKek(params.bucket);
+    const dekBytes = params.sseCustomerKey
+      ? params.sseCustomerKey
+      : upload.wrappedDek
+        ? await unwrapKeyBytes(tkek, upload.wrappedDek)
+        : generateRandomKeyBytes();
+
+    const { transport } = await this.resolvePoolContext(params.bucket);
+    const maxChunk = Math.max(64 * 1024, transport.maxChunkBytes);
+    const partSalt = `${params.uploadId}:p${params.partNumber}`;
+
+    let offset = 0;
+    let chunkIndex = 0;
+    const insertedChunks: Array<typeof schema.multipartPartChunks.$inferInsert> = [];
+
+    if (params.body.length > 0) {
+      while (offset < params.body.length) {
+        const end = Math.min(offset + maxChunk, params.body.length);
+        const slice = params.body.subarray(offset, end);
+        const uploaded = await this.uploadSingleChunkToTelegram({
+          bucket: params.bucket,
+          objectId: partSalt,
+          chunkIndex,
+          plaintext: slice,
+          dekBytes,
+          tenantId,
+          tenantKek: tkek,
+        });
+        insertedChunks.push({
+          uploadId: params.uploadId,
+          partNumber: params.partNumber,
+          chunkIndex,
+          chunkHash: uploaded.chunkHash,
+          chunkSliceOffset: 0,
+          chunkSliceLength: slice.length,
+          partOffset: offset,
+          chunkDek: upload.wrappedDek,
+          chunkSalt: partSalt,
+        });
+        offset = end;
+        chunkIndex++;
+      }
+    }
+
+    const now = Date.now();
+    await this.db
+      .insert(schema.multipartParts)
+      .values({
+        uploadId: params.uploadId,
+        partNumber: params.partNumber,
+        size: params.body.length,
+        etag,
+        checksumsJson: JSON.stringify(checksums),
+        createdAt: now,
+      })
+      .onConflictDoUpdate({
+        target: [schema.multipartParts.uploadId, schema.multipartParts.partNumber],
+        set: { size: params.body.length, etag, checksumsJson: JSON.stringify(checksums), createdAt: now },
+      });
+
+    if (insertedChunks.length > 0) {
+      await this.db.insert(schema.multipartPartChunks).values(insertedChunks);
+    }
+
+    return { etag, checksums, size: params.body.length };
+  }
+
+  // O(1) ZERO-COPY UploadPartCopy (even with x-amz-copy-source-range!)
+  async uploadPartCopy(params: {
+    sourceBucket: typeof schema.buckets.$inferSelect;
+    sourceVersion: typeof schema.objectVersions.$inferSelect;
+    destBucket: typeof schema.buckets.$inferSelect;
+    uploadId: string;
+    partNumber: number;
+    range?: ChunkReadRange | null;
+  }) {
+    const [upload] = await this.db
+      .select()
+      .from(schema.multipartUploads)
+      .where(and(eq(schema.multipartUploads.uploadId, params.uploadId), eq(schema.multipartUploads.bucketId, params.destBucket.id), eq(schema.multipartUploads.status, "active")))
+      .limit(1);
+    if (!upload) {
+      throw new S3DomainError("NoSuchUpload", "The specified multipart upload does not exist.", 404);
+    }
+
+    const { body } = await this.readObjectData({
+      bucket: params.sourceBucket,
+      version: params.sourceVersion,
+      range: params.range ?? null,
+    });
+    const md5HexVal = await md5Hex(body);
+
+    const sameTenant =
+      params.sourceBucket.ownerType === params.destBucket.ownerType &&
+      (params.sourceBucket.ownerType === "organization"
+        ? params.sourceBucket.ownerOrgId === params.destBucket.ownerOrgId
+        : params.sourceBucket.ownerUserId === params.destBucket.ownerUserId);
+
+    // Zero-copy slice path for non-inline same-tenant objects!
+    if (sameTenant && !params.sourceVersion.isInline && body.length > 0) {
+      const start = params.range ? params.range.start : 0;
+      const end = params.range ? Math.min(params.range.endInclusive, params.sourceVersion.size - 1) : params.sourceVersion.size - 1;
+      const srcChunks = await this.db
+        .select()
+        .from(schema.objectChunks)
+        .where(eq(schema.objectChunks.versionId, params.sourceVersion.versionId))
+        .orderBy(asc(schema.objectChunks.logicalOffset));
+
+      const sliceRows: Array<typeof schema.multipartPartChunks.$inferInsert> = [];
+      let partOffset = 0;
+      let chunkIdx = 0;
+      for (const c of srcChunks) {
+        const cStart = c.logicalOffset;
+        const cEnd = c.logicalOffset + c.logicalLength - 1;
+        if (cEnd < start || cStart > end) continue;
+        const overlapStart = Math.max(start, cStart);
+        const overlapEnd = Math.min(end, cEnd);
+        const len = overlapEnd - overlapStart + 1;
+        await this.db
+          .update(schema.chunks)
+          .set({ refCount: sql`${schema.chunks.refCount} + 1`, status: "active", gcAfterTs: null })
+          .where(eq(schema.chunks.chunkHash, c.chunkHash));
+        sliceRows.push({
+          uploadId: params.uploadId,
+          partNumber: params.partNumber,
+          chunkIndex: chunkIdx++,
+          chunkHash: c.chunkHash,
+          chunkSliceOffset: c.chunkSliceOffset + (overlapStart - cStart),
+          chunkSliceLength: len,
+          partOffset,
+          chunkDek: c.chunkDek ?? params.sourceVersion.wrappedDek,
+          chunkSalt: c.chunkSalt ?? params.sourceVersion.versionId,
+        });
+        partOffset += len;
+      }
+
+      const now = Date.now();
+      await this.db
+        .insert(schema.multipartParts)
+        .values({
+          uploadId: params.uploadId,
+          partNumber: params.partNumber,
+          size: body.length,
+          etag: md5HexVal,
+          checksumsJson: "{}",
+          createdAt: now,
+        })
+        .onConflictDoUpdate({
+          target: [schema.multipartParts.uploadId, schema.multipartParts.partNumber],
+          set: { size: body.length, etag: md5HexVal, createdAt: now },
+        });
+      await this.db
+        .delete(schema.multipartPartChunks)
+        .where(and(eq(schema.multipartPartChunks.uploadId, params.uploadId), eq(schema.multipartPartChunks.partNumber, params.partNumber)));
+      if (sliceRows.length > 0) await this.db.insert(schema.multipartPartChunks).values(sliceRows);
+      return { etag: md5HexVal, lastModified: now };
+    }
+
+    const res = await this.uploadPart({
+      bucket: params.destBucket,
+      uploadId: params.uploadId,
+      partNumber: params.partNumber,
+      body,
+    });
+    return { etag: res.etag, lastModified: Date.now() };
+  }
+
+  // O(1) ZERO-COPY CompleteMultipartUpload — ZERO bytes re-uploaded to Telegram!
+  async completeMultipartUpload(params: {
+    bucket: typeof schema.buckets.$inferSelect;
+    uploadId: string;
+    parts: Array<{ partNumber: number; etag: string }>;
+    enforceMinPartSize?: boolean;
+  }) {
+    const [upload] = await this.db
+      .select()
+      .from(schema.multipartUploads)
+      .where(and(eq(schema.multipartUploads.uploadId, params.uploadId), eq(schema.multipartUploads.bucketId, params.bucket.id), eq(schema.multipartUploads.status, "active")))
+      .limit(1);
+    if (!upload) {
+      throw new S3DomainError("NoSuchUpload", "The specified multipart upload does not exist.", 404);
+    }
+    if (params.parts.length === 0) {
+      throw new S3DomainError("MalformedXML", "You must specify at least one part", 400);
+    }
+
+    // Validate strictly ascending PartNumber order
+    for (let i = 1; i < params.parts.length; i++) {
+      if (params.parts[i]!.partNumber <= params.parts[i - 1]!.partNumber) {
+        throw new S3DomainError("InvalidPartOrder", "The list of parts was not in ascending order.", 400);
+      }
+    }
+
+    const storedParts = await this.db
+      .select()
+      .from(schema.multipartParts)
+      .where(eq(schema.multipartParts.uploadId, params.uploadId));
+    const storedPartMap = new Map<number, typeof schema.multipartParts.$inferSelect>(
+      storedParts.map((p: any) => [p.partNumber, p]),
+    );
+
+    const MIN_PART_SIZE = 5 * 1024 * 1024; // S3 5 MiB rule (all parts except the final part)
+    const enforceMin = params.enforceMinPartSize ?? true;
+    const rawMd5Concat = new Uint8Array(params.parts.length * 16);
+    let totalSize = 0;
+
+    const selectedParts: Array<typeof schema.multipartParts.$inferSelect> = [];
+    for (let i = 0; i < params.parts.length; i++) {
+      const reqPart = params.parts[i]!;
+      const stored = storedPartMap.get(reqPart.partNumber);
+      if (!stored) {
+        throw new S3DomainError("InvalidPart", `Part ${reqPart.partNumber} not found`, 400);
+      }
+      const reqEtagClean = reqPart.etag.replace(/^W\//, "").replace(/^"|"$/g, "").toLowerCase();
+      if (stored.etag.toLowerCase() !== reqEtagClean) {
+        throw new S3DomainError("InvalidPart", `ETag mismatch for part ${reqPart.partNumber}`, 400);
+      }
+      if (enforceMin && i < params.parts.length - 1 && stored.size < MIN_PART_SIZE) {
+        throw new S3DomainError("EntityTooSmall", "Your proposed upload is smaller than the minimum allowed object size.", 400);
+      }
+      rawMd5Concat.set(hexToBytes(stored.etag), i * 16);
+      totalSize += stored.size;
+      selectedParts.push(stored);
+    }
+
+    // Exact S3 multipart ETag: md5(concat(raw_16byte_part_md5s)) + "-" + partCount
+    const finalEtag = `${await md5Hex(rawMd5Concat)}-${params.parts.length}`;
+
+    // Compute composite or FULL_OBJECT checksums if parts carry them
+    const finalChecksums: Record<string, string> = {};
+    let checksumType: string | null = upload.checksumType ?? null;
+    if (upload.checksumAlgorithm) {
+      const algo = upload.checksumAlgorithm as S3ChecksumAlgorithm;
+      const partChecksums = selectedParts
+        .map((p) => ({ size: p.size, val: (JSON.parse(p.checksumsJson || "{}") as Record<string, string>)[algo] }))
+        .filter((x): x is { size: number; val: string } => Boolean(x.val));
+      if (partChecksums.length === selectedParts.length) {
+        if (checksumType === "FULL_OBJECT" && (algo === "CRC32" || algo === "CRC32C")) {
+          finalChecksums[algo] = computeFullObjectCrc(
+            algo,
+            partChecksums.map((x) => ({ checksumBase64: x.val, size: x.size })),
+          );
+        } else {
+          checksumType = "COMPOSITE";
+          finalChecksums[algo] = await computeCompositeS3Checksum(
+            algo,
+            partChecksums.map((x) => x.val),
+          );
+        }
+      }
+    }
+
+    // Reserve tenant quota
+    const ownerType = params.bucket.ownerType as "user" | "organization";
+    const ownerId =
+      ownerType === "organization" && params.bucket.ownerOrgId ? params.bucket.ownerOrgId : params.bucket.ownerUserId;
+    await this.reserveQuota(ownerType, ownerId, totalSize);
+
+    // Fetch all multipart_part_chunks and map them into object_chunks in O(1) metadata ops!
+    const allMpChunks = await this.db
+      .select()
+      .from(schema.multipartPartChunks)
+      .where(eq(schema.multipartPartChunks.uploadId, params.uploadId))
+      .orderBy(asc(schema.multipartPartChunks.partNumber), asc(schema.multipartPartChunks.chunkIndex));
+
+    const selectedPartSet = new Set(params.parts.map((p) => p.partNumber));
+    const unusedChunks: string[] = [];
+    const byPart = new Map<number, Array<typeof schema.multipartPartChunks.$inferSelect>>();
+    for (const c of allMpChunks) {
+      if (!selectedPartSet.has(c.partNumber)) {
+        unusedChunks.push(c.chunkHash);
+      } else {
+        const list = byPart.get(c.partNumber) ?? [];
+        list.push(c);
+        byPart.set(c.partNumber, list);
+      }
+    }
+
+    const versionId = params.bucket.versioningStatus === "enabled" ? `v_${randomHex(12)}` : `null_${randomHex(10)}`;
+    const now = Date.now();
+    const objectChunkRows: Array<typeof schema.objectChunks.$inferInsert> = [];
+    let logicalOffset = 0;
+
+    for (let idx = 0; idx < selectedParts.length; idx++) {
+      const part = selectedParts[idx]!;
+      const partChunks = byPart.get(part.partNumber) ?? [];
+      for (const c of partChunks) {
+        objectChunkRows.push({
+          versionId,
+          partNumber: idx + 1,
+          chunkIndex: c.chunkIndex,
+          chunkHash: c.chunkHash,
+          chunkSliceOffset: c.chunkSliceOffset,
+          chunkSliceLength: c.chunkSliceLength,
+          logicalOffset: logicalOffset + c.partOffset,
+          logicalLength: c.chunkSliceLength,
+          chunkDek: c.chunkDek ?? upload.wrappedDek,
+          chunkSalt: c.chunkSalt ?? `${params.uploadId}:p${part.partNumber}`,
+        });
+      }
+      logicalOffset += part.size;
+    }
+
+    // Supersede previous version at key
+    const existingLatest = await this.getObjectVersion(params.bucket.id, upload.key);
+    if (existingLatest) {
+      if (params.bucket.versioningStatus === "enabled") {
+        await this.db
+          .update(schema.objectVersions)
+          .set({ isLatest: false, state: "superseded" })
+          .where(eq(schema.objectVersions.versionId, existingLatest.versionId));
+      } else {
+        const oldChunks = await this.db
+          .select({ chunkHash: schema.objectChunks.chunkHash })
+          .from(schema.objectChunks)
+          .where(eq(schema.objectChunks.versionId, existingLatest.versionId));
+        await this.db.delete(schema.objectVersions).where(eq(schema.objectVersions.versionId, existingLatest.versionId));
+        await this.decrementChunkRefs(oldChunks.map((c: any) => c.chunkHash));
+        await this.releaseQuota(ownerType, ownerId, existingLatest.size);
+      }
+    }
+
+    await this.db.insert(schema.objectVersions).values({
+      versionId,
+      bucketId: params.bucket.id,
+      key: upload.key,
+      isLatest: true,
+      isDeleteMarker: false,
+      size: totalSize,
+      etag: finalEtag,
+      contentType: upload.contentType,
+      contentEncoding: upload.contentEncoding,
+      contentDisposition: upload.contentDisposition,
+      contentLanguage: upload.contentLanguage,
+      cacheControl: upload.cacheControl,
+      expiresHeader: upload.expiresHeader,
+      metadataJson: upload.metadataJson,
+      tagsJson: upload.tagsJson,
+      checksumsJson: JSON.stringify(finalChecksums),
+      checksumType,
+      storageClass: "STANDARD",
+      sseAlgorithm: upload.sseAlgorithm,
+      sseCustomerKeyMd5: upload.sseCustomerKeyMd5,
+      wrappedDek: upload.wrappedDek,
+      isInline: false,
+      partCount: selectedParts.length,
+      state: "committed",
+      createdAt: now,
+    });
+
+    if (objectChunkRows.length > 0) {
+      await this.db.insert(schema.objectChunks).values(objectChunkRows);
+    }
+
+    await this.db
+      .update(schema.multipartUploads)
+      .set({ status: "completed" })
+      .where(eq(schema.multipartUploads.uploadId, params.uploadId));
+    await this.db.delete(schema.multipartPartChunks).where(eq(schema.multipartPartChunks.uploadId, params.uploadId));
+    await this.db.delete(schema.multipartParts).where(eq(schema.multipartParts.uploadId, params.uploadId));
+
+    if (unusedChunks.length > 0) {
+      await this.decrementChunkRefs(unusedChunks);
+    }
+
+    return {
+      versionId: params.bucket.versioningStatus === "enabled" ? versionId : undefined,
+      etag: finalEtag,
+      checksums: finalChecksums,
+      checksumType,
+      size: totalSize,
+    };
+  }
+
+  async abortMultipartUpload(bucketId: string, uploadId: string): Promise<void> {
+    const [upload] = await this.db
+      .select()
+      .from(schema.multipartUploads)
+      .where(and(eq(schema.multipartUploads.uploadId, uploadId), eq(schema.multipartUploads.bucketId, bucketId), eq(schema.multipartUploads.status, "active")))
+      .limit(1);
+    if (!upload) {
+      throw new S3DomainError("NoSuchUpload", "The specified multipart upload does not exist.", 404);
+    }
+    const mpChunks = await this.db
+      .select({ chunkHash: schema.multipartPartChunks.chunkHash })
+      .from(schema.multipartPartChunks)
+      .where(eq(schema.multipartPartChunks.uploadId, uploadId));
+    await this.db
+      .update(schema.multipartUploads)
+      .set({ status: "aborted" })
+      .where(eq(schema.multipartUploads.uploadId, uploadId));
+    await this.db.delete(schema.multipartPartChunks).where(eq(schema.multipartPartChunks.uploadId, uploadId));
+    await this.db.delete(schema.multipartParts).where(eq(schema.multipartParts.uploadId, uploadId));
+    await this.decrementChunkRefs(mpChunks.map((c: any) => c.chunkHash));
+  }
+
+  // ============================================================================
+  // Background GC, Lifecycle Sweeps, Micro-R2 Control & Integrity Verification
+  // ============================================================================
+
+  async runGcSweep(forceImmediate = false): Promise<{ scanned: number; deletedChunks: number; deletedMessages: number }> {
+    const now = Date.now();
+    const candidates = forceImmediate
+      ? await this.db.select().from(schema.chunks).where(eq(schema.chunks.status, "pending_gc")).limit(100)
+      : await this.db
+          .select()
+          .from(schema.chunks)
+          .where(and(eq(schema.chunks.status, "pending_gc"), lte(schema.chunks.gcAfterTs, now)))
+          .limit(100);
+
+    let deletedChunks = 0;
+    let deletedMessages = 0;
+
+    // Fetch all pools/bots/channels once
+    const masterKey = await this.getMasterKey();
+    const botRows = await this.db.select().from(schema.telegramBots);
+    const botMap = new Map<string, DecryptedBot>();
+    for (const b of botRows) {
+      botMap.set(b.id, {
+        id: b.id,
+        poolId: b.poolId,
+        label: b.label,
+        username: b.username,
+        token: await decryptSecretString(masterKey, b.encToken),
+        weight: b.weight,
+        maxConcurrency: b.maxConcurrency,
+        floodWaitUntil: b.floodWaitUntil,
+      });
+    }
+    const channelRows = await this.db.select().from(schema.telegramChannels);
+    const chanMap = new Map<string, StorageChannelInfo>(
+      channelRows.map((c: any) => [c.id, { id: c.id, poolId: c.poolId, chatId: c.chatId, title: c.title, role: c.role }]),
+    );
+
+    for (const ch of candidates) {
+      if (ch.refCount > 0) continue;
+      const replicas = await this.db
+        .select()
+        .from(schema.chunkReplicas)
+        .where(eq(schema.chunkReplicas.chunkHash, ch.chunkHash));
+
+      for (const rep of replicas) {
+        const bot = botMap.get(rep.uploaderBotId);
+        const channel = chanMap.get(rep.channelId);
+        if (bot && channel) {
+          try {
+            const ok = await this.defaultTransport.deleteMessage({ bot, channel, messageId: rep.messageId });
+            if (ok) deletedMessages++;
+          } catch {
+            // Leave best-effort; retry next sweep or ignore already-deleted messages
+          }
+        }
+      }
+
+      if (this.microR2) {
+        try {
+          await this.microR2.delete(`chunks/${ch.chunkHash}`);
+        } catch {
+          // ignore
+        }
+        await this.db.delete(schema.r2CacheEntries).where(eq(schema.r2CacheEntries.cacheKey, `chunks/${ch.chunkHash}`));
+      }
+
+      await this.db.delete(schema.chunks).where(eq(schema.chunks.chunkHash, ch.chunkHash));
+      deletedChunks++;
+    }
+
+    return { scanned: candidates.length, deletedChunks, deletedMessages };
+  }
+
+  async purgeR2Cache(bucketId?: string | null): Promise<{ purgedCount: number; freedBytes: number }> {
+    const entries = bucketId
+      ? await this.db.select().from(schema.r2CacheEntries).where(eq(schema.r2CacheEntries.bucketId, bucketId))
+      : await this.db.select().from(schema.r2CacheEntries);
+    if (entries.length === 0) return { purgedCount: 0, freedBytes: 0 };
+
+    const keys = entries.map((e: any) => e.cacheKey);
+    const freedBytes = entries.reduce((sum: number, e: any) => sum + Number(e.sizeBytes), 0);
+    if (this.microR2) {
+      await this.microR2.delete(keys);
+    }
+    await this.db.delete(schema.r2CacheEntries).where(inArray(schema.r2CacheEntries.cacheKey, keys));
+    return { purgedCount: keys.length, freedBytes };
+  }
+
+  async verifyObjectIntegrity(bucket: typeof schema.buckets.$inferSelect, key: string) {
+    const v = await this.getObjectVersion(bucket.id, key);
+    if (!v || v.isDeleteMarker) {
+      throw new S3DomainError("NoSuchKey", "Object not found", 404);
+    }
+    const { body } = await this.readObjectData({ bucket, version: v });
+    const actualMd5 = await md5Hex(body);
+    const expectedSingleEtag = v.etag.includes("-") ? null : v.etag;
+    return {
+      ok: expectedSingleEtag ? actualMd5 === expectedSingleEtag : body.length === v.size,
+      sizeVerified: body.length === v.size,
+      bytesChecked: body.length,
+      etagMatch: expectedSingleEtag ? actualMd5 === expectedSingleEtag : true,
+      sha256: await sha256Hex(body),
+    };
+  }
+
+  async exportPortableMetadata() {
+    return {
+      format: "telefs-metadata-v1",
+      exportedAt: new Date().toISOString(),
+      buckets: await this.db.select().from(schema.buckets),
+      chunks: await this.db.select().from(schema.chunks),
+      chunkReplicas: await this.db.select().from(schema.chunkReplicas),
+      objectVersions: (await this.db.select().from(schema.objectVersions)).map((v: any) => ({
+        ...v,
+        inlineBlob: v.inlineBlob ? bytesToBase64(new Uint8Array(v.inlineBlob)) : null,
+      })),
+      objectChunks: await this.db.select().from(schema.objectChunks),
+      storagePools: await this.db.select().from(schema.storagePools),
+      telegramChannels: await this.db.select().from(schema.telegramChannels),
+    };
+  }
+
+  async importPortableMetadata(snapshot: any): Promise<{ importedBuckets: number; importedObjects: number; importedChunks: number }> {
+    if (snapshot?.format !== "telefs-metadata-v1") {
+      throw new Error("Unsupported metadata snapshot format");
+    }
+    let importedBuckets = 0;
+    let importedObjects = 0;
+    let importedChunks = 0;
+
+    for (const pool of snapshot.storagePools ?? []) {
+      await this.db.insert(schema.storagePools).values(pool).onConflictDoNothing();
+    }
+    for (const ch of snapshot.telegramChannels ?? []) {
+      await this.db.insert(schema.telegramChannels).values(ch).onConflictDoNothing();
+    }
+    for (const b of snapshot.buckets ?? []) {
+      await this.db.insert(schema.buckets).values(b).onConflictDoNothing();
+      importedBuckets++;
+    }
+    for (const c of snapshot.chunks ?? []) {
+      await this.db.insert(schema.chunks).values(c).onConflictDoNothing();
+      importedChunks++;
+    }
+    for (const r of snapshot.chunkReplicas ?? []) {
+      await this.db.insert(schema.chunkReplicas).values(r).onConflictDoNothing();
+    }
+    for (const v of snapshot.objectVersions ?? []) {
+      const row = {
+        ...v,
+        inlineBlob: v.inlineBlob ? base64ToBytes(v.inlineBlob) : null,
+      };
+      await this.db.insert(schema.objectVersions).values(row).onConflictDoNothing();
+      importedObjects++;
+    }
+    for (const oc of snapshot.objectChunks ?? []) {
+      await this.db.insert(schema.objectChunks).values(oc).onConflictDoNothing();
+    }
+    return { importedBuckets, importedObjects, importedChunks };
+  }
+
+  async createAndPinTelegramManifestSnapshot() {
+    const manifestChannels = await this.db
+      .select()
+      .from(schema.telegramChannels)
+      .where(eq(schema.telegramChannels.role, "manifest"))
+      .limit(1);
+    const fallbackChannels =
+      manifestChannels.length > 0
+        ? manifestChannels
+        : await this.db.select().from(schema.telegramChannels).limit(1);
+    if (fallbackChannels.length === 0) {
+      throw new Error("No Telegram channel configured to store manifest snapshot");
+    }
+    const channelRow = fallbackChannels[0]!;
+    const botRows = await this.db
+      .select()
+      .from(schema.telegramBots)
+      .where(and(eq(schema.telegramBots.poolId, channelRow.poolId), eq(schema.telegramBots.enabled, true)));
+    if (botRows.length === 0) {
+      throw new Error("No enabled Telegram bot found for manifest channel pool");
+    }
+
+    const masterKey = await this.getMasterKey();
+    const bots: DecryptedBot[] = [];
+    for (const b of botRows) {
+      bots.push({
+        id: b.id,
+        poolId: b.poolId,
+        label: b.label,
+        username: b.username,
+        token: await decryptSecretString(masterKey, b.encToken),
+        weight: b.weight,
+        maxConcurrency: b.maxConcurrency,
+        floodWaitUntil: b.floodWaitUntil,
+      });
+    }
+
+    const exported = await this.exportPortableMetadata();
+    const plainBytes = new TextEncoder().encode(JSON.stringify(exported));
+    const enc = await encryptChunkTfenc1(masterKey, plainBytes, {
+      tenantId: "system",
+      bucketId: "manifest",
+      objectId: `snap_${Date.now()}`,
+      chunkIndex: 0,
+    });
+    const checksumSha256 = await sha256Hex(enc.ciphertext);
+
+    const lease = await this.coordinator.acquireBot(bots);
+    try {
+      const channelInfo: StorageChannelInfo = {
+        id: channelRow.id,
+        poolId: channelRow.poolId,
+        chatId: channelRow.chatId,
+        title: channelRow.title,
+        role: channelRow.role as any,
+      };
+      const receipt = await this.defaultTransport.uploadChunk({
+        bot: lease.bot,
+        channel: channelInfo,
+        data: enc.ciphertext,
+        obfuscatedFilename: `telefs_manifest_${Date.now()}.tfe1`,
+      });
+      let pinned = false;
+      if (this.defaultTransport.pinMessage) {
+        pinned = await this.defaultTransport.pinMessage({
+          bot: lease.bot,
+          channel: channelInfo,
+          messageId: receipt.messageId,
+        });
+      }
+      const id = `snap_${randomHex(8)}`;
+      const now = Date.now();
+      await this.db.insert(schema.manifestSnapshots).values({
+        id,
+        channelId: channelRow.id,
+        messageId: receipt.messageId,
+        botId: receipt.botId,
+        botFileId: receipt.botFileId,
+        sizeBytes: enc.ciphertext.length,
+        objectCount: exported.objectVersions.length,
+        checksumSha256,
+        pinned,
+        createdAt: now,
+      });
+      lease.release(enc.ciphertext.length);
+      return { id, messageId: receipt.messageId, sizeBytes: enc.ciphertext.length, objectCount: exported.objectVersions.length, pinned, checksumSha256, createdAt: now };
+    } catch (err) {
+      lease.release(0);
+      throw err;
+    }
+  }
+}
