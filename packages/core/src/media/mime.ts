@@ -1,12 +1,41 @@
-// High-Speed Media Streaming Utilities:
-// - Comprehensive MIME registry for Video, Audio, HLS/DASH manifests, & Subtitles
-// - Prefix-scoped HMAC-SHA-256 streaming tokens (VLC / MPV / Infuse / Kodi / Safari / Browser)
+// Universal High-Speed Media Streaming Utilities (Video, Audio, Images, PDFs, 3D Models, HLS/DASH, Subtitles)
+// - Comprehensive RFC MIME registry covering 75+ media extensions
+// - Prefix-scoped HMAC-SHA-256 streaming tokens (Browsers, Apps, CDN/Img tags, VLC, MPV, Infuse, Kodi)
 // - Automatic HLS (.m3u8) relative URI & tag attribute rewriting for private encrypted buckets
 
 import { base64ToBytes, bytesToBase64, hmacSha256Bytes, timingSafeEqualBytes } from "../crypto/hash.js";
 import { deriveHkdfSha512 } from "../crypto/pqc.js";
 
+export type MediaKind = "image" | "video" | "audio" | "pdf" | "subtitle" | "model" | "font" | "document" | "other";
+
 const MEDIA_MIME_BY_EXT: Record<string, string> = {
+  // Images (web-native, modern HDR/next-gen, vector, & camera RAW)
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  jpe: "image/jpeg",
+  jfif: "image/jpeg",
+  png: "image/png",
+  apng: "image/apng",
+  webp: "image/webp",
+  avif: "image/avif",
+  gif: "image/gif",
+  svg: "image/svg+xml",
+  svgz: "image/svg+xml",
+  ico: "image/x-icon",
+  bmp: "image/bmp",
+  tif: "image/tiff",
+  tiff: "image/tiff",
+  heic: "image/heic",
+  heif: "image/heif",
+  jxl: "image/jxl",
+  psd: "image/vnd.adobe.photoshop",
+  dng: "image/x-adobe-dng",
+  cr2: "image/x-canon-cr2",
+  cr3: "image/x-canon-cr3",
+  nef: "image/x-nikon-nef",
+  arw: "image/x-sony-arw",
+  raf: "image/x-fuji-raf",
+  orf: "image/x-olympus-orf",
   // Video containers & codecs
   mp4: "video/mp4",
   m4v: "video/mp4",
@@ -18,6 +47,9 @@ const MEDIA_MIME_BY_EXT: Record<string, string> = {
   flv: "video/x-flv",
   ogv: "video/ogg",
   "3gp": "video/3gpp",
+  "3g2": "video/3gpp2",
+  mpg: "video/mpeg",
+  mpeg: "video/mpeg",
   ts: "video/mp2t",
   m2ts: "video/mp2t",
   mts: "video/mp2t",
@@ -41,11 +73,33 @@ const MEDIA_MIME_BY_EXT: Record<string, string> = {
   wma: "audio/x-ms-wma",
   alac: "audio/mp4",
   ac3: "audio/ac3",
+  mid: "audio/midi",
+  midi: "audio/midi",
+  amr: "audio/amr",
   // Subtitles & captions
   vtt: "text/vtt; charset=utf-8",
   srt: "application/x-subrip; charset=utf-8",
   ass: "text/x-ssa; charset=utf-8",
   ssa: "text/x-ssa; charset=utf-8",
+  // Documents & ebooks
+  pdf: "application/pdf",
+  epub: "application/epub+zip",
+  txt: "text/plain; charset=utf-8",
+  md: "text/markdown; charset=utf-8",
+  json: "application/json; charset=utf-8",
+  csv: "text/csv; charset=utf-8",
+  xml: "application/xml; charset=utf-8",
+  // 3D / AR models
+  glb: "model/gltf-binary",
+  gltf: "model/gltf+json",
+  usdz: "model/vnd.usdz+zip",
+  obj: "model/obj",
+  stl: "model/stl",
+  // Web fonts
+  woff2: "font/woff2",
+  woff: "font/woff",
+  ttf: "font/ttf",
+  otf: "font/otf",
 };
 
 const GENERIC_BINARY_TYPES = new Set([
@@ -82,14 +136,37 @@ export function resolveStreamingContentType(key: string, storedContentType?: str
   return inferred ?? "application/octet-stream";
 }
 
-export function isStreamableMediaKey(key: string, contentType?: string | null): boolean {
+export function detectMediaKind(key: string, contentType?: string | null): MediaKind {
+  const ct = resolveStreamingContentType(key, contentType).toLowerCase();
+  if (ct.startsWith("image/")) return "image";
+  if (ct.startsWith("video/") || ct.includes("mpegurl") || ct.includes("dash+xml")) return "video";
+  if (ct.startsWith("audio/")) return "audio";
+  if (ct === "application/pdf") return "pdf";
+  if (ct.startsWith("text/vtt") || ct.includes("subrip") || ct.includes("x-ssa")) return "subtitle";
+  if (ct.startsWith("model/")) return "model";
+  if (ct.startsWith("font/")) return "font";
+  if (ct.startsWith("text/") || ct.includes("epub") || ct.includes("json") || ct.includes("xml")) return "document";
+  return "other";
+}
+
+export function isWebRenderableImage(key: string, contentType?: string | null): boolean {
   const ct = resolveStreamingContentType(key, contentType).toLowerCase();
   return (
-    ct.startsWith("video/") ||
-    ct.startsWith("audio/") ||
-    ct.includes("mpegurl") ||
-    ct.includes("dash+xml")
+    ct === "image/jpeg" ||
+    ct === "image/png" ||
+    ct === "image/apng" ||
+    ct === "image/webp" ||
+    ct === "image/avif" ||
+    ct === "image/gif" ||
+    ct === "image/svg+xml" ||
+    ct === "image/bmp" ||
+    ct === "image/x-icon"
   );
+}
+
+export function isStreamableMediaKey(key: string, contentType?: string | null): boolean {
+  const kind = detectMediaKind(key, contentType);
+  return kind === "video" || kind === "audio" || kind === "image" || kind === "pdf" || kind === "model";
 }
 
 export function isHlsPlaylistKey(key: string, contentType?: string | null): boolean {

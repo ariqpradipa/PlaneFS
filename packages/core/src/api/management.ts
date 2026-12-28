@@ -36,7 +36,7 @@ import {
   validateOutboundUrlForSsrf,
   verifyAuditLogChain,
 } from "../security/hardening.js";
-import { isHlsPlaylistKey, resolveStreamingContentType, signStreamToken } from "../media/mime.js";
+import { detectMediaKind, isHlsPlaylistKey, resolveStreamingContentType, signStreamToken } from "../media/mime.js";
 import { S3DomainError, type TelefsStorageEngine } from "../storage/engine.js";
 import { RustEngineTransport } from "../telegram/engine-client.js";
 import type { DecryptedBot, StorageChannelInfo } from "../telegram/types.js";
@@ -987,6 +987,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
     if (!version || version.isDeleteMarker) return c.json({ error: "Object not found" }, 404);
 
     const contentType = resolveStreamingContentType(body.key, version.contentType);
+    const mediaKind = detectMediaKind(body.key, contentType);
     const isHls = isHlsPlaylistKey(body.key, contentType);
     const isDash = body.key.toLowerCase().endsWith(".mpd");
     // Auto-scope HLS/DASH manifests to their parent directory prefix so relative segments & subtitles work seamlessly!
@@ -1011,11 +1012,17 @@ export function createManagementApi(deps: ManagementApiDeps) {
       .map((s) => encodeURIComponent(s))
       .join("/");
     const streamUrl = `${reqOrigin}/_telefs/stream/${encodeURIComponent(bucket.name)}/${encodedKey}?token=${encodeURIComponent(token)}`;
+    const thumbnailUrl = `${streamUrl}&thumb=1`;
+    const downloadUrl = `${streamUrl}&download=1`;
     const expiresAt = new Date(Date.now() + expiresSeconds * 1000).toISOString();
 
     return c.json({
       streamUrl,
+      thumbnailUrl,
+      downloadUrl,
+      mediaKind,
       contentType,
+      etag: version.etag,
       size: version.size,
       isHls,
       isDash,

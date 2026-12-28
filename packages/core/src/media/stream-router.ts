@@ -21,11 +21,14 @@ import {
 import { formatHttpDate, quoteEtag } from "../s3/xml.js";
 import { S3DomainError, type TelefsStorageEngine } from "../storage/engine.js";
 import {
+  detectMediaKind,
   isHlsPlaylistKey,
+  isWebRenderableImage,
   resolveStreamingContentType,
   rewriteHlsPlaylistWithToken,
   verifyStreamToken,
 } from "./mime.js";
+import { RustEngineTransport } from "../telegram/engine-client.js";
 
 export interface MediaStreamRouterDeps {
   db: any;
@@ -208,14 +211,91 @@ export function createMediaStreamRouter(deps: MediaStreamRouterDeps) {
     }
 
     const contentType = resolveStreamingContentType(key, version.contentType);
+    const mediaKind = detectMediaKind(key, contentType);
+    const filename = key.split("/").pop() || "file";
+    const wantDownload = url.searchParams.get("download") === "1" || url.searchParams.get("download") === "true";
+    const wantThumb = url.searchParams.get("thumb") === "1" || url.searchParams.get("thumb") === "true";
+
     const h = new Headers();
     applyStreamCorsHeaders(h, req);
     h.set("accept-ranges", "bytes");
     h.set("content-type", contentType);
     h.set("etag", quoteEtag(version.etag));
     h.set("last-modified", formatHttpDate(version.createdAt));
-    h.set("content-disposition", "inline");
-    h.set("cache-control", version.cacheControl || "private, max-age=3600");
+    h.set("x-telefs-media-kind", mediaKind);
+    h.set(
+      "content-disposition",
+      wantDownload
+        ? `attachment; filename="${filename.replace(/["\\\r\n]/g, "_")}"`
+        : `inline; filename="${filename.replace(/["\\\r\n]/g, "_")}"`,
+    );
+    const defaultCacheControl =
+      mediaKind === "image" || mediaKind === "font" || mediaKind === "model"
+        ? "private, max-age=86400"
+        : "private, max-age=3600";
+    h.set("cache-control", version.cacheControl || defaultCacheControl);
+
+    // Optional Thumbnail Mode (`?thumb=1&w=320&h=240&fmt=png|svg`) for Galleries, Photo Grids & Apps!
+    if (wantThumb && !wantDownload) {
+      const thumbW = Math.max(32, Math.min(1280, Number(url.searchParams.get("w") ?? "320") || 320));
+      const thumbH = Math.max(32, Math.min(1280, Number(url.searchParams.get("h") ?? "240") || 240));
+      const thumbFmt = url.searchParams.get("fmt") === "svg" ? "svg" : "png";
+
+      // If object is already a browser-renderable image (<= 20 MiB), serve it directly with long cache!
+      if (isWebRenderableImage(key, contentType) && version.size <= 20 * 1024 * 1024) {
+        if (method === "HEAD") {
+          h.set("content-length", String(version.size));
+          return new Response(null, { status: 200, headers: h });
+        }
+        const read = await deps.engine.readObjectStream({ bucket, version, prefetchChunks: 2 });
+        h.set("content-length", String(read.contentLength));
+        h.set("cache-control", "private, max-age=86400");
+        return new Response(read.stream, { status: 200, headers: h });
+      }
+
+      // Otherwise delegate to Rust `telefs-engine` if available (ffmpeg frame/image extraction or PNG/SVG fallback)
+      try {
+        const poolCtx = await deps.engine.resolvePoolContext(bucket);
+        if (poolCtx.transport instanceof RustEngineTransport) {
+          let mediaPrefix: Uint8Array | undefined;
+          if ((mediaKind === "video" || mediaKind === "image") && version.size > 0) {
+            const sampleEnd = Math.min(version.size - 1, 4 * 1024 * 1024 - 1);
+            const head = await deps.engine.readObjectData({
+              bucket,
+              version,
+              range: { start: 0, endInclusive: sampleEnd },
+            });
+            mediaPrefix = head.body;
+          }
+          const thumb = await poolCtx.transport.generateThumbnail({
+            filename,
+            contentType,
+            width: thumbW,
+            height: thumbH,
+            format: thumbFmt,
+            data: mediaPrefix,
+          });
+          h.set("content-type", thumb.contentType);
+          h.set("content-length", String(thumb.bytes.length));
+          h.set("cache-control", "private, max-age=86400");
+          return new Response(method === "HEAD" ? null : (thumb.bytes.slice().buffer as ArrayBuffer), {
+            status: 200,
+            headers: h,
+          });
+        }
+      } catch {
+        // fall through to lightweight zero-cost SVG placeholder
+      }
+
+      const safeLabel = filename.slice(0, 28).replace(/[<>&"']/g, "");
+      const safeKind = mediaKind.toUpperCase();
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${thumbW}" height="${thumbH}" viewBox="0 0 ${thumbW} ${thumbH}"><rect width="100%" height="100%" fill="#0f172a"/><rect x="12" y="12" width="${thumbW - 24}" height="${thumbH - 24}" rx="12" fill="#1e293b" stroke="#334155"/><text x="50%" y="46%" text-anchor="middle" fill="#38bdf8" font-family="ui-monospace,monospace" font-size="14" font-weight="600">${safeKind}</text><text x="50%" y="60%" text-anchor="middle" fill="#cbd5e1" font-family="system-ui,sans-serif" font-size="12">${safeLabel}</text></svg>`;
+      const svgBytes = new TextEncoder().encode(svg);
+      h.set("content-type", "image/svg+xml; charset=utf-8");
+      h.set("content-length", String(svgBytes.length));
+      h.set("cache-control", "private, max-age=3600");
+      return new Response(method === "HEAD" ? null : svgBytes, { status: 200, headers: h });
+    }
 
     // HLS (.m3u8) Playlist Rewriting when using ?token= so relative segments/subtitles work in VLC/MPV/Safari/HLS.js!
     if (tokenParam && isHlsPlaylistKey(key, contentType) && version.size <= MAX_HLS_REWRITE_BYTES) {

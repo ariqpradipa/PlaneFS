@@ -387,7 +387,11 @@ export const api = {
   }) =>
     request<{
       streamUrl: string;
+      thumbnailUrl: string;
+      downloadUrl: string;
+      mediaKind: string;
       contentType: string;
+      etag: string;
       size: number;
       isHls: boolean;
       isDash: boolean;

@@ -65,7 +65,37 @@ export function getFileCategory(key: string, contentType?: string): FileCategory
   const ct = (contentType || "").toLowerCase();
   const ext = key.split(".").pop()?.toLowerCase() ?? "";
 
-  if (ct.startsWith("image/") || ["png", "jpg", "jpeg", "gif", "webp", "svg", "avif", "ico"].includes(ext)) {
+  if (
+    ct.startsWith("image/") ||
+    [
+      "png",
+      "apng",
+      "jpg",
+      "jpeg",
+      "jpe",
+      "jfif",
+      "gif",
+      "webp",
+      "svg",
+      "svgz",
+      "avif",
+      "ico",
+      "bmp",
+      "tif",
+      "tiff",
+      "heic",
+      "heif",
+      "jxl",
+      "psd",
+      "dng",
+      "cr2",
+      "cr3",
+      "nef",
+      "arw",
+      "raf",
+      "orf",
+    ].includes(ext)
+  ) {
     return "image";
   }
   if (

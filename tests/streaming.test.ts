@@ -5,6 +5,7 @@ import {
   applySqliteSchemaSync,
   createTelefsApp,
   decryptTfenc1PartialFrames,
+  detectMediaKind,
   encryptChunkTfenc1,
   generateRandomKeyBytes,
   MemoryTelegramTransport,
@@ -219,6 +220,18 @@ describe("Media Streaming, Timestamp Seeking, HLS Rewriting, & Partial TFENC1 Fr
     expect(resolveStreamingContentType("music/song.opus", "application/octet-stream")).toBe("audio/opus");
     expect(resolveStreamingContentType("music/song.mp3", "application/octet-stream")).toBe("audio/mpeg");
     expect(resolveStreamingContentType("subs/en.vtt", "application/octet-stream")).toBe("text/vtt; charset=utf-8");
+    // Images, PDFs, 3D models, & Web fonts
+    expect(resolveStreamingContentType("photos/hero.webp", "application/octet-stream")).toBe("image/webp");
+    expect(resolveStreamingContentType("photos/hdr.avif", "application/octet-stream")).toBe("image/avif");
+    expect(resolveStreamingContentType("photos/logo.svg", "application/octet-stream")).toBe("image/svg+xml");
+    expect(resolveStreamingContentType("photos/iphone.heic", "application/octet-stream")).toBe("image/heic");
+    expect(resolveStreamingContentType("photos/raw.dng", "application/octet-stream")).toBe("image/x-adobe-dng");
+    expect(resolveStreamingContentType("docs/manual.pdf", "application/octet-stream")).toBe("application/pdf");
+    expect(resolveStreamingContentType("assets/avatar.glb", "application/octet-stream")).toBe("model/gltf-binary");
+    expect(resolveStreamingContentType("fonts/geist.woff2", "application/octet-stream")).toBe("font/woff2");
+    expect(detectMediaKind("photos/hero.webp")).toBe("image");
+    expect(detectMediaKind("docs/manual.pdf")).toBe("pdf");
+    expect(detectMediaKind("assets/avatar.glb")).toBe("model");
   });
 
   it("decrypts arbitrary partial TFENC1 frames using ONLY 32B header + target ciphertext frames", async () => {
@@ -423,5 +436,99 @@ describe("Media Streaming, Timestamp Seeking, HLS Rewriting, & Partial TFENC1 Fr
     expect(directRes.headers.get("content-type")).toBe("audio/flac");
     expect(directRes.headers.get("content-range")).toBe(`bytes 0-4095/${flacBytes.length}`);
     expect(new Uint8Array(await directRes.arrayBuffer())).toEqual(flacBytes.subarray(0, 4096));
+  });
+
+  it("serves images, thumbnails (?thumb=1), PDFs, 3D models, 304 ETag caching, and ?download=1 attachments across any media", async () => {
+    const [bucketRow] = await db.select().from(sqliteSchema.buckets);
+    // Minimal valid 1x1 PNG bytes uploaded intentionally as generic octet-stream!
+    const pngBytes = Uint8Array.from([
+      137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 31, 21,
+      196, 137, 0, 0, 0, 10, 73, 68, 65, 84, 120, 156, 99, 0, 1, 0, 0, 5, 0, 1, 13, 10, 45, 180, 0, 0, 0, 0, 73, 69,
+      78, 68, 174, 66, 96, 130,
+    ]);
+    const pdfBytes = new TextEncoder().encode("%PDF-1.7\n1 0 obj<<>>endobj\n%%EOF\n");
+    const glbBytes = new TextEncoder().encode("glTF-BINARY-3D-ASSET");
+
+    const uploadViaApi = async (key: string, data: Uint8Array) => {
+      const presignRes = await fetch(`${baseURL}/_telefs/api/v1/objects/presign`, {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie: adminCookie },
+        body: JSON.stringify({ bucket: bucketRow.name, key, method: "PUT" }),
+      });
+      const { url } = (await presignRes.json()) as { url: string };
+      const put = await fetch(url, { method: "PUT", headers: { "content-type": "application/octet-stream" }, body: data });
+      expect(put.status).toBe(200);
+    };
+
+    await uploadViaApi("gallery/cover.png", pngBytes);
+    await uploadViaApi("docs/handbook.pdf", pdfBytes);
+    await uploadViaApi("models/spaceship.glb", glbBytes);
+
+    // 1. Mint image stream URL -> returns mediaKind, thumbnailUrl, downloadUrl, contentType=image/png!
+    const mintImg = await fetch(`${baseURL}/_telefs/api/v1/objects/stream-url`, {
+      method: "POST",
+      headers: { "content-type": "application/json", cookie: adminCookie },
+      body: JSON.stringify({ bucket: "cinema-vault", key: "gallery/cover.png" }),
+    });
+    expect(mintImg.status).toBe(200);
+    const imgMeta = (await mintImg.json()) as {
+      streamUrl: string;
+      thumbnailUrl: string;
+      downloadUrl: string;
+      mediaKind: string;
+      contentType: string;
+    };
+    expect(imgMeta.mediaKind).toBe("image");
+    expect(imgMeta.contentType).toBe("image/png");
+    expect(imgMeta.thumbnailUrl).toContain("thumb=1");
+    expect(imgMeta.downloadUrl).toContain("download=1");
+
+    // 2. Fetch image + verify 24h Cache-Control, X-Telefs-Media-Kind, ETag, and 304 Not Modified!
+    const imgRes = await fetch(imgMeta.streamUrl);
+    expect(imgRes.status).toBe(200);
+    expect(imgRes.headers.get("content-type")).toBe("image/png");
+    expect(imgRes.headers.get("x-telefs-media-kind")).toBe("image");
+    expect(imgRes.headers.get("cache-control")).toContain("max-age=86400");
+    expect(new Uint8Array(await imgRes.arrayBuffer())).toEqual(pngBytes);
+
+    const img304 = await fetch(imgMeta.streamUrl, {
+      headers: { "If-None-Match": imgRes.headers.get("etag")! },
+    });
+    expect(img304.status).toBe(304);
+
+    // 3. Thumbnail URL returns exact renderable PNG for web images, and SVG placeholder for non-image media
+    const thumbPng = await fetch(imgMeta.thumbnailUrl);
+    expect(thumbPng.status).toBe(200);
+    expect(thumbPng.headers.get("content-type")).toBe("image/png");
+    expect(new Uint8Array(await thumbPng.arrayBuffer())).toEqual(pngBytes);
+
+    const thumbPdf = await fetch(`${baseURL}/_telefs/stream/cinema-vault/docs/handbook.pdf?thumb=1`, {
+      headers: { cookie: adminCookie },
+    });
+    expect(thumbPdf.status).toBe(200);
+    expect(thumbPdf.headers.get("content-type")).toContain("image/svg+xml");
+    expect(await thumbPdf.text()).toContain("PDF");
+
+    // 4. ?download=1 forces Content-Disposition: attachment
+    const dlRes = await fetch(imgMeta.downloadUrl);
+    expect(dlRes.status).toBe(200);
+    expect(dlRes.headers.get("content-disposition")).toContain('attachment; filename="cover.png"');
+
+    // 5. PDF & 3D GLB model stream with exact inferred MIME types and PDF-compatible CSP
+    const pdfRes = await fetch(`${baseURL}/_telefs/stream/cinema-vault/docs/handbook.pdf`, {
+      headers: { cookie: adminCookie },
+    });
+    expect(pdfRes.status).toBe(200);
+    expect(pdfRes.headers.get("content-type")).toBe("application/pdf");
+    expect(pdfRes.headers.get("content-security-policy")).toContain("object-src 'self'");
+    expect(new Uint8Array(await pdfRes.arrayBuffer())).toEqual(pdfBytes);
+
+    const glbRes = await fetch(`${baseURL}/_telefs/stream/cinema-vault/models/spaceship.glb`, {
+      headers: { cookie: adminCookie },
+    });
+    expect(glbRes.status).toBe(200);
+    expect(glbRes.headers.get("content-type")).toBe("model/gltf-binary");
+    expect(glbRes.headers.get("x-telefs-media-kind")).toBe("model");
+    expect(new Uint8Array(await glbRes.arrayBuffer())).toEqual(glbBytes);
   });
 });

@@ -328,11 +328,14 @@ export function applyHttpSecurityHeaders(res: Response, req: Request): void {
   }
 
   if (path.startsWith("/_telefs/stream/")) {
-    // Dedicated Media Streaming Gateway: allow cross-origin media players (VLC/MPV/HLS.js/<video crossorigin>)
+    // Dedicated Media Streaming Gateway: allow cross-origin media players (VLC/MPV/HLS.js/<video>/<img>/PDF iframe)
     // while strictly blocking active script execution (anti-XSS) and MIME sniffing.
     if (!h.has("cross-origin-resource-policy")) h.set("cross-origin-resource-policy", "cross-origin");
     if (!h.has("content-security-policy")) {
-      h.set("content-security-policy", "default-src 'none'; media-src 'self'; img-src 'self' data:; style-src 'unsafe-inline'");
+      h.set(
+        "content-security-policy",
+        "default-src 'none'; media-src 'self'; img-src 'self' data:; object-src 'self'; style-src 'unsafe-inline'",
+      );
     }
   } else if (path.startsWith("/_telefs")) {
     if (!h.has("x-frame-options")) h.set("x-frame-options", "DENY");

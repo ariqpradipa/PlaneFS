@@ -170,6 +170,59 @@ export class RustEngineTransport implements TelegramTransport {
     return resp.body as ReadableStream<Uint8Array>;
   }
 
+  async generateThumbnail(params: {
+    filename: string;
+    contentType: string;
+    width?: number;
+    height?: number;
+    format?: "png" | "svg";
+    data?: Uint8Array;
+  }): Promise<{ bytes: Uint8Array; contentType: string }> {
+    const width = params.width ?? 320;
+    const height = params.height ?? 180;
+    const format = params.format ?? "png";
+
+    let resp: Response;
+    if (params.data && params.data.length > 0) {
+      const qs = new URLSearchParams({
+        filename: params.filename,
+        content_type: params.contentType,
+        width: String(width),
+        height: String(height),
+        format,
+      });
+      const headers = await this.buildHeaders({
+        "content-type": "application/octet-stream",
+        "x-telefs-content-type": params.contentType,
+      });
+      resp = await this.fetcher(`${this.baseUrl}/v1/thumbnails?${qs.toString()}`, {
+        method: "POST",
+        headers,
+        body: params.data.slice().buffer as ArrayBuffer,
+      });
+    } else {
+      const headers = await this.buildHeaders({ "content-type": "application/json" });
+      resp = await this.fetcher(`${this.baseUrl}/v1/thumbnails`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          filename: params.filename,
+          content_type: params.contentType,
+          width,
+          height,
+          format,
+        }),
+      });
+    }
+    if (!resp.ok) {
+      throw new Error(`telefs-engine thumbnail failed (${resp.status}): ${await resp.text()}`);
+    }
+    return {
+      bytes: new Uint8Array(await resp.arrayBuffer()),
+      contentType: resp.headers.get("content-type") ?? (format === "svg" ? "image/svg+xml" : "image/png"),
+    };
+  }
+
   async deleteMessage(params: {
     bot: DecryptedBot;
     channel: StorageChannelInfo;

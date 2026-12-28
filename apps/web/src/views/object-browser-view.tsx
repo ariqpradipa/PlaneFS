@@ -3,6 +3,8 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeftIcon,
   CheckCircle2Icon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
   DownloadIcon,
   EyeIcon,
   FileArchiveIcon,
@@ -78,6 +80,7 @@ import {
 } from "@/components/ui/empty";
 import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { FileDropzone } from "@/components/ui/file-dropzone";
+import { TelefsImageViewer } from "@/components/image-viewer";
 import { TelefsMediaPlayer } from "@/components/media-player";
 import { Input } from "@/components/ui/input";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
@@ -309,8 +312,8 @@ export function ObjectBrowserView({ bucket }: ObjectBrowserViewProps) {
     setPreviewLoading(true);
     try {
       const cat = getFileCategory(obj.key, obj.contentType);
-      if (cat === "video" || cat === "audio") {
-        // Use the dedicated high-speed Media Streaming Gateway (adaptive 206 seeking, prefetch, HLS rewriting, VLC/MPV URL!)
+      if (cat === "video" || cat === "audio" || cat === "image" || cat === "pdf") {
+        // Use the dedicated universal Media Streaming Gateway (adaptive 206 seeking, prefetch, HLS rewriting, 304 ETag caching, exact MIME!)
         const streamRes = await api.createStreamUrl({
           bucket,
           key: obj.key,
@@ -796,9 +799,27 @@ export function ObjectBrowserView({ bucket }: ObjectBrowserViewProps) {
           ))}
           {objects.map((obj) => {
             const cat = getFileCategory(obj.key, obj.contentType);
+            const encodedKey = obj.key
+              .split("/")
+              .map((s) => encodeURIComponent(s))
+              .join("/");
+            const thumbSrc = `/_telefs/stream/${encodeURIComponent(bucket)}/${encodedKey}?thumb=1&w=320&h=180`;
             return (
-              <Card key={obj.key} size="sm" className="group transition-colors hover:bg-muted/30">
+              <Card key={obj.key} size="sm" className="group overflow-hidden transition-colors hover:bg-muted/30">
                 <CardContent className="space-y-3">
+                  {cat === "image" && (
+                    <div
+                      className="flex aspect-video w-full cursor-pointer items-center justify-center overflow-hidden rounded-lg border bg-muted/30"
+                      onClick={() => void handleOpenPreview(obj)}
+                    >
+                      <img
+                        src={thumbSrc}
+                        alt={obj.name}
+                        loading="lazy"
+                        className="size-full object-cover transition-transform duration-200 group-hover:scale-[1.03]"
+                      />
+                    </div>
+                  )}
                   <div className="flex items-start justify-between gap-2">
                     <div
                       className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5"
@@ -1302,18 +1323,19 @@ export function ObjectBrowserView({ bucket }: ObjectBrowserViewProps) {
                 const cat = getFileCategory(previewTarget.key, previewTarget.contentType);
                 if (cat === "image") {
                   return (
-                    <div className="flex max-h-[65vh] items-center justify-center overflow-auto rounded-lg border bg-muted/30 p-2">
-                      <img
-                        src={previewUrl}
-                        alt={previewTarget.name}
-                        className="max-h-[60vh] rounded object-contain"
-                      />
-                    </div>
+                    <TelefsImageViewer
+                      key={previewTarget.key}
+                      src={previewUrl}
+                      filename={previewTarget.name}
+                      contentType={previewStreamMeta?.contentType ?? previewTarget.contentType}
+                      sizeBytes={previewTarget.size}
+                    />
                   );
                 }
                 if (cat === "video") {
                   return (
                     <TelefsMediaPlayer
+                      key={previewTarget.key}
                       kind="video"
                       src={previewUrl}
                       filename={previewTarget.name}
@@ -1328,6 +1350,7 @@ export function ObjectBrowserView({ bucket }: ObjectBrowserViewProps) {
                 if (cat === "audio") {
                   return (
                     <TelefsMediaPlayer
+                      key={previewTarget.key}
                       kind="audio"
                       src={previewUrl}
                       filename={previewTarget.name}
@@ -1370,19 +1393,46 @@ export function ObjectBrowserView({ bucket }: ObjectBrowserViewProps) {
                 );
               })()}
           </div>
-          <DialogFooter>
-            {previewTarget && (
-              <>
-                <Button variant="outline" size="sm" onClick={() => handleOpenShare(previewTarget)}>
-                  <Share2Icon className="size-3.5" />
-                  Share URL
-                </Button>
-                <Button size="sm" onClick={() => void handleDownload(previewTarget)}>
-                  <DownloadIcon className="size-3.5" />
-                  Download
-                </Button>
-              </>
-            )}
+          <DialogFooter className="flex-wrap items-center justify-between gap-2 sm:justify-between">
+            {previewTarget && (() => {
+              const curIdx = objects.findIndex((o) => o.key === previewTarget.key);
+              const prevObj = curIdx > 0 ? objects[curIdx - 1] : null;
+              const nextObj = curIdx >= 0 && curIdx < objects.length - 1 ? objects[curIdx + 1] : null;
+              return (
+                <>
+                  <div className="flex items-center gap-1">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={!prevObj}
+                      onClick={() => prevObj && void handleOpenPreview(prevObj)}
+                    >
+                      <ChevronLeftIcon className="size-3.5" />
+                      Prev
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={!nextObj}
+                      onClick={() => nextObj && void handleOpenPreview(nextObj)}
+                    >
+                      Next
+                      <ChevronRightIcon className="size-3.5" />
+                    </Button>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Button variant="outline" size="sm" onClick={() => handleOpenShare(previewTarget)}>
+                      <Share2Icon className="size-3.5" />
+                      Share URL
+                    </Button>
+                    <Button size="sm" onClick={() => void handleDownload(previewTarget)}>
+                      <DownloadIcon className="size-3.5" />
+                      Download
+                    </Button>
+                  </div>
+                </>
+              );
+            })()}
           </DialogFooter>
         </DialogContent>
       </Dialog>
