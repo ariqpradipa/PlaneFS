@@ -4,6 +4,15 @@ All notable changes to **PlaneFS** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-29
+
+### Fixed
+- **Telegram Bot Probe / Engine `401 Unauthorized` Fix:** Wired automatic cached Better Auth EdDSA JWKS JWT minting (`auth.api.signJWT`) into `RustEngineTransport` and `PlanefsStorageEngine` so Docker Compose, Bare-Metal Fullstack, Containers, and External VPS Processor nodes authenticate cleanly against `planefs-engine` `/v1/*` routes. Also sanitized redundant leading `bot` token prefixes and surfaced exact JSON error details.
+- **Honest Real-Time Overview Telemetry:** Replaced the synthetic staircase multiplier in `GET /_planefs/api/v1/overview` with real 24-hour time-bucketed telemetry (live engine/S3 rolling ring buffer + real persisted `object_versions` and storage-only `audit_logs`), computed real cache hit ratios, and added clean empty states when idle.
+
+### Changed
+- **Automatic `Self-Hosted (systemd)` Detection & Self-Hosted Cache Labels:** Added the `systemd` deployment profile with automatic runtime detection (`PLANEFS_DEPLOYMENT_PROFILE`, `INVOCATION_ID`/`JOURNAL_STREAM`, and `/.dockerenv`/`/run/.containerenv`), and updated all Console UI views (Sidebar, Overview, Admin, Setup Wizard, Buckets, Object Browser, Auth) to display `Local Cache` / `SQLite` (or `PostgreSQL`) instead of Cloudflare `R2` labels on self-hosted Docker and systemd deployments.
+
 ## [0.3.0] - 2026-12-29
 
 ### Added
