@@ -153,6 +153,17 @@ export function createTelefsApp(opts: TelefsAppOptions) {
     await next();
   });
 
+  // 0. Health check endpoint (registered before /_telefs/* SPA catch-all for Docker & Cloudflare monitors!)
+  app.get("/_telefs/healthz", (c) =>
+    c.json({
+      ok: true,
+      service: "telefs",
+      profile: opts.deploymentProfile,
+      transportMode: opts.capabilities.transportMode,
+      ts: Date.now(),
+    }),
+  );
+
   // 1. Better Auth routes (/_telefs/api/auth/*)
   app.on(["GET", "POST", "OPTIONS"], "/_telefs/api/auth/*", (c) => {
     return auth.handler(c.req.raw);

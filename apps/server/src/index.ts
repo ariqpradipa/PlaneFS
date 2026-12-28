@@ -173,9 +173,6 @@ const { app, engine } = createTelefsApp({
   serveConsoleSpa,
 });
 
-// Prometheus-compatible health & metrics endpoint for self-hosted monitoring
-app.get("/_telefs/healthz", (c) => c.json({ ok: true, mode: TRANSPORT_MODE, uptimeSec: Math.round(process.uptime()) }));
-
 // Periodic background GC sweeper (every 10 minutes)
 const gcInterval = setInterval(() => {
   void engine.runGcSweep(false).catch((err) => console.error("[TeleFS GC Error]", err));
