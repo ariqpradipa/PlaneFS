@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::Mutex;
 
-use crate::vfs::backend::VfsBackend;
+use crate::vfs::backend::{ByteRangePatch, VfsBackend};
 use crate::vfs::cache::{is_ephemeral_temp_name, uncovered_ranges, SparseWriteBackCache};
 use crate::vfs::inode::{InodeAttr, InodeTable, SetAttrReq, Timestamp, ROOT_INO};
 use crate::vfs::prefetch::MediaAdaptivePrefetcher;
@@ -549,7 +549,7 @@ impl PlaneFsVfs {
         if self.config.read_only {
             return Err(VfsError::ReadOnly);
         }
-        let (path, needs_base, is_dirty, ephemeral_only) = {
+        let (path, needs_base, is_dirty, ephemeral_only, logical_size, dirty_ranges, stage_path, remote_size) = {
             let state = self.state.lock().await;
             let attr = state
                 .inodes
@@ -567,6 +567,10 @@ impl PlaneFsVfs {
                 state.cache.needs_base_for_flush(ino),
                 staged.is_dirty(),
                 staged.ephemeral_only,
+                staged.logical_size,
+                staged.dirty_ranges.clone(),
+                state.cache.stage_file_path(ino),
+                attr.size,
             )
         };
 
@@ -583,30 +587,83 @@ impl PlaneFsVfs {
             return self.getattr(ino).await;
         }
 
-        let base_bytes = if needs_base {
-            match self.backend.stat(&path).await {
-                Ok(st) if st.size > 0 => {
-                    match self.backend.read_range(&path, 0, st.size).await {
-                        Ok(b) => Some(b),
-                        Err(VfsError::NotFound(_)) => None,
-                        Err(e) => return Err(e),
+        let stat = if needs_base {
+            // Zero-Download Chunk-Spliced Partial Update / Append / Truncate!
+            // Uploads ONLY dirty byte ranges (split into <= 4 MiB batches) and lets PlaneFS
+            // splice untouched Telegram chunks O(1) without downloading the existing object.
+            const MAX_PATCH_BATCH_BYTES: usize = 4 * 1024 * 1024;
+            let mut batches: Vec<Vec<ByteRangePatch>> = Vec::new();
+            let mut cur_batch: Vec<ByteRangePatch> = Vec::new();
+            let mut cur_bytes: usize = 0;
+
+            for range in &dirty_ranges {
+                let mut pos = range.start;
+                while pos < range.end {
+                    let room = MAX_PATCH_BATCH_BYTES.saturating_sub(cur_bytes);
+                    if room == 0 {
+                        batches.push(std::mem::take(&mut cur_batch));
+                        cur_bytes = 0;
+                        continue;
                     }
+                    let take = ((range.end - pos) as usize).min(room);
+                    let slice = {
+                        let state = self.state.lock().await;
+                        state.cache.read_staged_slice(ino, pos, take)?
+                    };
+                    cur_batch.push(ByteRangePatch {
+                        offset: pos,
+                        data: slice,
+                    });
+                    cur_bytes += take;
+                    pos += take as u64;
                 }
-                Ok(_) | Err(VfsError::NotFound(_)) => None,
-                Err(e) => return Err(e),
             }
+            if !cur_batch.is_empty() {
+                batches.push(cur_batch);
+            }
+
+            if batches.is_empty() {
+                // Pure truncate or sparse resize with no dirty payload bytes
+                self.backend
+                    .patch_object(&path, logical_size, Vec::new(), None)
+                    .await?
+            } else {
+                let total_batches = batches.len();
+                let mut known_size = remote_size;
+                let mut last_stat: Option<ObjectStat> = None;
+                for (idx, batch) in batches.into_iter().enumerate() {
+                    let batch_max_end = batch
+                        .iter()
+                        .map(|p| p.offset.saturating_add(p.data.len() as u64))
+                        .max()
+                        .unwrap_or(0);
+                    let batch_new_size = if idx + 1 == total_batches {
+                        logical_size
+                    } else {
+                        known_size.max(batch_max_end).min(logical_size)
+                    };
+                    let st = self
+                        .backend
+                        .patch_object(&path, batch_new_size, batch, None)
+                        .await?;
+                    known_size = st.size;
+                    last_stat = Some(st);
+                }
+                last_stat.unwrap()
+            }
+        } else if logical_size > 4 * 1024 * 1024 {
+            // Constant-RAM streaming S3 Multipart Upload straight from local staging file on disk!
+            self.backend
+                .put_object_from_file(&path, &stage_path, logical_size, None)
+                .await?
         } else {
-            None
+            // Small brand-new or full-overwrite file (<= 4 MiB) -> fast single PUT
+            let payload = {
+                let state = self.state.lock().await;
+                state.cache.materialize_bytes(ino, None)?
+            };
+            self.backend.put_object(&path, payload, None).await?
         };
-
-        let payload = {
-            let state = self.state.lock().await;
-            state
-                .cache
-                .materialize_bytes(ino, base_bytes.as_deref())?
-        };
-
-        let stat = self.backend.put_object(&path, payload, None).await?;
 
         let mut state = self.state.lock().await;
         state.cache.mark_committed(ino)?;
@@ -812,8 +869,18 @@ impl PlaneFsVfs {
                 Some(s) => (s.is_dirty(), s.created_locally),
                 None => (false, false),
             };
-            state.cache.stage_rename(moved.ino, &new_path, true)?;
-            state.prefetcher.invalidate(moved.ino);
+            if moved.kind == EntryKind::Directory {
+                let updated_children = state.cache.stage_rename_prefix(&old_path, &new_path, true)?;
+                for child_ino in updated_children {
+                    state.prefetcher.invalidate(child_ino);
+                }
+                state.dir_synced_at.remove(&old_parent);
+                state.dir_synced_at.remove(&new_parent);
+                state.dir_synced_at.remove(&moved.ino);
+            } else {
+                state.cache.stage_rename(moved.ino, &new_path, true)?;
+                state.prefetcher.invalidate(moved.ino);
+            }
             (moved, dirty, local_only)
         };
 
@@ -833,8 +900,15 @@ impl PlaneFsVfs {
                 let _ = self.backend.delete_object(&old_path).await;
             }
         } else if moved_attr.kind == EntryKind::Directory {
-            let _ = self.backend.mkdir(&new_path).await;
-            let _ = self.backend.delete_object(&old_path).await;
+            // Instant O(1) server-side metadata-only non-empty folder/prefix rename!
+            match self.backend.rename_prefix(&old_path, &new_path).await {
+                Ok(_) => {}
+                Err(VfsError::NotFound(_)) => {
+                    // Empty virtual directory with no remote objects yet -> create destination marker
+                    let _ = self.backend.mkdir(&new_path).await;
+                }
+                Err(e) => return Err(e),
+            }
         }
 
         Ok(moved_attr)

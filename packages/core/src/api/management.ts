@@ -68,8 +68,10 @@ import {
   listScopedTokens,
   listWorkspaceMembers,
   listWorkspaces,
+  patchObjectRangesZeroCopy,
   readObjectInline,
   removeWorkspaceMember,
+  renamePrefixZeroCopy,
   revokeScopedToken,
   setAdminUserBanned,
   setAdminUserRole,
@@ -248,6 +250,8 @@ export function createManagementApi(deps: ManagementApiDeps) {
         "/buckets/{name}/object-detail": { get: { summary: "Inspect object metadata & Telegram chunk map" } },
         "/buckets/{name}/object-content": { get: { summary: "Read inline object content" }, put: { summary: "Upload inline object content" } },
         "/buckets/{name}/object-copy": { post: { summary: "Zero-copy copy object" } },
+        "/buckets/{name}/prefix-rename": { post: { summary: "Instant O(1) metadata-only folder/prefix rename & move" } },
+        "/buckets/{name}/object-patch": { post: { summary: "Zero-download chunk-spliced partial byte-range update, append & truncate" } },
         "/buckets/{name}/object-verify": { post: { summary: "Verify object cryptographic integrity" } },
         "/objects/presign": { post: { summary: "Create SigV4 presigned GET/PUT URL" } },
         "/objects/stream-url": { post: { summary: "Create signed media stream, thumbnail & download URLs" } },
@@ -1205,6 +1209,48 @@ export function createManagementApi(deps: ManagementApiDeps) {
       destKey: body.destKey,
     });
     return c.json(res, 201);
+  });
+
+  api.post("/buckets/:name/prefix-rename", async (c) => {
+    const principal = await requireAuth(c.req.raw, true);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    const body = (await c.req.json().catch(() => ({}))) as {
+      sourcePrefix?: string;
+      destPrefix?: string;
+      overwrite?: boolean;
+    };
+    if (!body.sourcePrefix || !body.destPrefix) {
+      return c.json({ error: "'sourcePrefix' and 'destPrefix' are required" }, 400);
+    }
+    const res = await renamePrefixZeroCopy(cpDeps, principal, {
+      bucket: c.req.param("name"),
+      sourcePrefix: body.sourcePrefix,
+      destPrefix: body.destPrefix,
+      overwrite: body.overwrite,
+    });
+    return c.json(res, 200);
+  });
+
+  api.post("/buckets/:name/object-patch", async (c) => {
+    const principal = await requireAuth(c.req.raw, true);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    const body = (await c.req.json().catch(() => ({}))) as {
+      key?: string;
+      newSize?: number;
+      patches?: Array<{ offset: number; dataBase64: string }>;
+      contentType?: string;
+    };
+    if (!body.key || typeof body.newSize !== "number") {
+      return c.json({ error: "'key' and numeric 'newSize' are required" }, 400);
+    }
+    const res = await patchObjectRangesZeroCopy(cpDeps, principal, {
+      bucket: c.req.param("name"),
+      key: body.key,
+      newSize: body.newSize,
+      patches: Array.isArray(body.patches) ? body.patches : [],
+      contentType: body.contentType,
+    });
+    return c.json(res, 200);
   });
 
   api.post("/buckets/:name/object-verify", async (c) => {

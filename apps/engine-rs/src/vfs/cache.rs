@@ -72,13 +72,14 @@ pub struct StagedObject {
     pub logical_size: u64,
     pub dirty_ranges: Vec<Range<u64>>,
     pub created_locally: bool,
+    pub size_changed: bool,
     pub ephemeral_only: bool,
     pub last_modified: Instant,
 }
 
 impl StagedObject {
     pub fn is_dirty(&self) -> bool {
-        !self.dirty_ranges.is_empty() || self.created_locally
+        !self.dirty_ranges.is_empty() || self.created_locally || self.size_changed
     }
 
     pub fn dirty_bytes(&self) -> u64 {
@@ -255,6 +256,7 @@ impl SparseWriteBackCache {
                     logical_size: 0,
                     dirty_ranges: Vec::new(),
                     created_locally: true,
+                    size_changed: false,
                     ephemeral_only: is_ephemeral_temp_name(path_str),
                     last_modified: Instant::now(),
                 });
@@ -284,6 +286,7 @@ impl SparseWriteBackCache {
                     logical_size: end,
                     dirty_ranges: Vec::new(),
                     created_locally: false,
+                    size_changed: false,
                     ephemeral_only: is_ephemeral_temp_name(path_str),
                     last_modified: Instant::now(),
                 });
@@ -320,6 +323,7 @@ impl SparseWriteBackCache {
                     logical_size: new_size,
                     dirty_ranges: Vec::new(),
                     created_locally: false,
+                    size_changed: true,
                     ephemeral_only: is_ephemeral_temp_name(path_str),
                     last_modified: Instant::now(),
                 });
@@ -341,7 +345,11 @@ impl SparseWriteBackCache {
                     // Sparse pre-allocation: mark extended region dirty without materializing zeros on disk
                     insert_and_coalesce_range(&mut entry.dirty_ranges, old_size..new_size);
                 }
-                entry.created_locally = true;
+                entry.size_changed = true;
+                if new_size == 0 {
+                    // Truncating completely to 0 bytes eliminates any need to read/patch remote base bytes
+                    entry.created_locally = true;
+                }
                 entry.last_modified = Instant::now();
             }
             WalOp::Rename => {
@@ -445,6 +453,7 @@ impl SparseWriteBackCache {
             logical_size: base_size,
             dirty_ranges: Vec::new(),
             created_locally: false,
+            size_changed: false,
             ephemeral_only: is_ephemeral_temp_name(path),
             last_modified: Instant::now(),
         });
@@ -479,6 +488,7 @@ impl SparseWriteBackCache {
             logical_size: base_size,
             dirty_ranges: Vec::new(),
             created_locally: false,
+            size_changed: false,
             ephemeral_only: is_ephemeral_temp_name(path),
             last_modified: Instant::now(),
         });
@@ -508,6 +518,66 @@ impl SparseWriteBackCache {
             )?;
         }
         Ok(())
+    }
+
+    /// Rewrites staged paths for any uncommitted dirty files residing under a renamed directory prefix.
+    pub fn stage_rename_prefix(
+        &mut self,
+        old_prefix: &str,
+        new_prefix: &str,
+        sync: bool,
+    ) -> VfsResult<Vec<u64>> {
+        let old_p = format!("{}/", old_prefix.trim_matches('/'));
+        let new_p = format!("{}/", new_prefix.trim_matches('/'));
+        let updates: Vec<(u64, String)> = self
+            .staged
+            .values()
+            .filter_map(|s| {
+                s.path
+                    .strip_prefix(&old_p)
+                    .map(|rel| (s.ino, format!("{new_p}{rel}")))
+            })
+            .collect();
+
+        let mut updated_inos = Vec::with_capacity(updates.len());
+        for (ino, new_path) in updates {
+            self.stage_rename(ino, &new_path, sync)?;
+            updated_inos.push(ino);
+        }
+        Ok(updated_inos)
+    }
+
+    pub fn stage_file_path(&self, ino: u64) -> PathBuf {
+        Self::stage_file_path_for(&self.objs_dir, ino)
+    }
+
+    /// Reads an exact byte slice `[offset, offset + len)` from the local sparse staging file,
+    /// zero-filling any sparse `SetEndOfFile` hole past physical EOF without loading the whole file.
+    pub fn read_staged_slice(&self, ino: u64, offset: u64, len: usize) -> VfsResult<Bytes> {
+        let mut out = vec![0u8; len];
+        if len == 0 {
+            return Ok(Bytes::new());
+        }
+        let stage_path = Self::stage_file_path_for(&self.objs_dir, ino);
+        if let Ok(mut f) = OpenOptions::new().read(true).open(&stage_path) {
+            let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
+            if offset < file_len {
+                let to_read = ((file_len - offset) as usize).min(len);
+                f.seek(SeekFrom::Start(offset))
+                    .map_err(|e| VfsError::Io(e.to_string()))?;
+                let mut filled = 0usize;
+                while filled < to_read {
+                    let n = f
+                        .read(&mut out[filled..to_read])
+                        .map_err(|e| VfsError::Io(e.to_string()))?;
+                    if n == 0 {
+                        break;
+                    }
+                    filled += n;
+                }
+            }
+        }
+        Ok(Bytes::from(out))
     }
 
     pub fn mark_committed(&mut self, ino: u64) -> VfsResult<()> {

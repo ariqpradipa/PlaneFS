@@ -1064,3 +1064,240 @@ describe("PlaneFS Multi-Protocol Gateway Control Plane (FUSE, NFSv4.1, SMB3, iSC
     expect(verify.signedEntries).toBeGreaterThanOrEqual(10);
   });
 });
+
+describe("Instant O(1) Folder Rename, Zero-Download Chunk-Spliced Partial Updates & MCP Folder Move", () => {
+  it("performs O(1) zero-Telegram-traffic non-empty folder rename and zero-download chunk-spliced partial update, append, sparse-extend & truncate", async () => {
+    const sqlite = new Database(":memory:");
+    applySqliteSchemaSync((stmt) => sqlite.exec(stmt));
+    const db = drizzle(sqlite, { schema: sqliteSchema.fullSchemaSqlite });
+
+    // Force 64 KiB max Telegram chunk size so a 200 KiB file spans 4 distinct PFENC1 encrypted chunks!
+    const transport = new MemoryTelegramTransport({ maxChunkBytes: 64 * 1024 });
+
+    let baseURL = "";
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: (req) => appRef.fetch(req),
+    });
+    baseURL = `http://127.0.0.1:${server.port}`;
+
+    const { app, engine } = createPlanefsApp({
+      db,
+      dialect: "sqlite",
+      authSchema: sqliteSchema.authSchemaSqlite,
+      baseURL,
+      authSecret: AUTH_SECRET,
+      masterEncryptionKey: MASTER_KEY,
+      s3Region: "us-east-1",
+      s3BaseDomains: [`127.0.0.1:${server.port}`],
+      deploymentProfile: "docker",
+      capabilities: {
+        hasD1: false,
+        hasDurableObjects: false,
+        hasKv: false,
+        hasR2: false,
+        hasQueues: false,
+        hasWorkflows: false,
+        hasContainers: false,
+        hasExternalProcessor: false,
+        hasTurnstile: false,
+        hasTelegramOidc: false,
+        hasCfAccess: false,
+        maxSingleRequestBytes: 100 * 1024 * 1024,
+        recommendedPartSizeBytes: 16 * 1024 * 1024,
+        databaseDialect: "sqlite",
+        transportMode: "memory",
+      },
+      transport,
+      secondaryStorage: createTestSecondaryStorage(),
+    });
+    const appRef = app;
+
+    try {
+      // Bootstrap Super Admin + default Telegram pool + bucket
+      const boot = await fetch(`${baseURL}/_planefs/api/auth/sign-up/email`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-forwarded-for": "10.251.0.1" },
+        body: JSON.stringify({
+          name: "Root",
+          email: "root@splice.test",
+          password: "SuperStrongPassword#2026!",
+        }),
+      });
+      expect(boot.status).toBe(200);
+      const cookie = (boot.headers.get("set-cookie") || "").split(";")[0]!;
+
+      const bRes = await fetch(`${baseURL}/_planefs/api/v1/buckets`, {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie },
+        body: JSON.stringify({ name: "media-vault" }),
+      });
+      expect(bRes.status).toBe(201);
+      const bucketRow = (await db.select().from(sqliteSchema.buckets).where(eq(sqliteSchema.buckets.name, "media-vault")))[0]!;
+
+      // Upload a 200 KiB multi-chunk encrypted file (spans 4 x 64 KiB PFENC1 chunks!) + a nested sibling
+      const original = new Uint8Array(200 * 1024);
+      for (let i = 0; i < original.length; i++) original[i] = (i * 17 + 13) & 0xff;
+      await engine.putObject({
+        bucket: bucketRow,
+        key: "movies/scifi/film.bin",
+        body: original,
+        contentType: "application/octet-stream",
+      });
+      await engine.putObject({
+        bucket: bucketRow,
+        key: "movies/scifi/notes.txt",
+        body: new TextEncoder().encode("director notes"),
+        contentType: "text/plain",
+      });
+
+      const chunksBeforeRename = (await db.select().from(sqliteSchema.chunks)).length;
+      const replicasBeforeRename = (await db.select().from(sqliteSchema.chunkReplicas)).length;
+      expect(chunksBeforeRename).toBe(4); // 200 KiB / 64 KiB = 4 chunks (notes.txt is inline)
+
+      // 1. Instant O(1) non-empty folder rename via REST API: movies/ -> archive/2026/movies/
+      const selfMove = await fetch(`${baseURL}/_planefs/api/v1/buckets/media-vault/prefix-rename`, {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie },
+        body: JSON.stringify({ sourcePrefix: "movies/", destPrefix: "movies/sub/" }),
+      });
+      expect(selfMove.status).toBe(400); // Moving folder into descendant rejected!
+
+      const renameRes = await fetch(`${baseURL}/_planefs/api/v1/buckets/media-vault/prefix-rename`, {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie },
+        body: JSON.stringify({ sourcePrefix: "movies/", destPrefix: "archive/2026/movies/" }),
+      });
+      expect(renameRes.status).toBe(200);
+      const renameJson = (await renameRes.json()) as any;
+      expect(renameJson.movedCount).toBe(2);
+      expect(renameJson.totalBytes).toBe(original.length + "director notes".length);
+
+      // ZERO new Telegram chunks or replicas created during non-empty folder move!
+      expect((await db.select().from(sqliteSchema.chunks)).length).toBe(chunksBeforeRename);
+      expect((await db.select().from(sqliteSchema.chunkReplicas)).length).toBe(replicasBeforeRename);
+
+      // Old keys gone, new keys readable byte-for-byte
+      expect(await engine.getObjectVersion(bucketRow.id, "movies/scifi/film.bin")).toBeNull();
+      const movedVer = await engine.getObjectVersion(bucketRow.id, "archive/2026/movies/scifi/film.bin");
+      expect(movedVer).not.toBeNull();
+      const { body: movedBytes } = await engine.readObjectData({ bucket: bucketRow, version: movedVer! });
+      expect(movedBytes).toEqual(original);
+
+      // 2. Also verify MCP tool `planefs_rename_folder` works cleanly!
+      const tokRes = await fetch(`${baseURL}/_planefs/api/v1/tokens`, {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie },
+        body: JSON.stringify({ name: "MCP Admin", kind: "mcp", tier: "instance_admin" }),
+      });
+      expect(tokRes.status).toBe(201);
+      const { secret: mcpTok } = (await tokRes.json()) as any;
+
+      const mcpMove = await mcpRpc(baseURL, mcpTok, "tools/call", {
+        name: "planefs_rename_folder",
+        arguments: {
+          bucket: "media-vault",
+          sourcePrefix: "archive/2026/movies/",
+          destPrefix: "vault/",
+        },
+      });
+      expect(mcpMove.status).toBe(200);
+      expect(mcpMove.body.result.isError).not.toBe(true);
+      expect(await engine.getObjectVersion(bucketRow.id, "vault/scifi/film.bin")).not.toBeNull();
+
+      // 3. Zero-download chunk-spliced partial update in the middle of chunk #1 (offset 80_000, len 1024)!
+      const patch1 = new Uint8Array(1024).fill(0xee);
+      const patchRes1 = await fetch(`${baseURL}/_planefs/api/v1/buckets/media-vault/object-patch`, {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie },
+        body: JSON.stringify({
+          key: "vault/scifi/film.bin",
+          newSize: original.length,
+          patches: [{ offset: 80_000, dataBase64: Buffer.from(patch1).toString("base64") }],
+        }),
+      });
+      expect(patchRes1.status).toBe(200);
+      const p1 = (await patchRes1.json()) as any;
+      expect(p1.reusedChunks).toBe(5); // chunk 0 + left of chunk 1 + right of chunk 1 + chunk 2 + chunk 3!
+      expect(p1.uploadedChunks).toBe(1);
+      expect(p1.uploadedBytes).toBe(1024);
+
+      const expectedAfterP1 = new Uint8Array(original);
+      expectedAfterP1.set(patch1, 80_000);
+      const verAfterP1 = (await engine.getObjectVersion(bucketRow.id, "vault/scifi/film.bin"))!;
+      const { body: fullAfterP1 } = await engine.readObjectData({ bucket: bucketRow, version: verAfterP1 });
+      expect(fullAfterP1).toEqual(expectedAfterP1);
+
+      // Verify HTTP Range read directly straddling left-slice + patched-chunk + right-slice boundary!
+      const straddleStream = await engine.readObjectStream({
+        bucket: bucketRow,
+        version: verAfterP1,
+        range: { start: 79_500, endInclusive: 81_500 },
+      });
+      const straddleChunks: Uint8Array[] = [];
+      const rdr = straddleStream.stream.getReader();
+      while (true) {
+        const { done, value } = await rdr.read();
+        if (done) break;
+        if (value) straddleChunks.push(value);
+      }
+      const straddleActual = Buffer.concat(straddleChunks);
+      expect(new Uint8Array(straddleActual)).toEqual(expectedAfterP1.subarray(79_500, 81_501));
+
+      // 4. Sparse extend + append 2048 bytes past EOF (200 KiB -> 208 KiB, with 4 KiB zeros + 2 KiB data + 2 KiB zeros)
+      const tailData = new Uint8Array(2048).fill(0x77);
+      const patchRes2 = await fetch(`${baseURL}/_planefs/api/v1/buckets/media-vault/object-patch`, {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie },
+        body: JSON.stringify({
+          key: "vault/scifi/film.bin",
+          newSize: 208 * 1024,
+          patches: [{ offset: 204 * 1024, dataBase64: Buffer.from(tailData).toString("base64") }],
+        }),
+      });
+      expect(patchRes2.status).toBe(200);
+      const p2 = (await patchRes2.json()) as any;
+      expect(p2.reusedChunks).toBe(6); // All 6 existing links reused untouched!
+      expect(p2.size).toBe(208 * 1024);
+
+      const expectedAfterP2 = new Uint8Array(208 * 1024);
+      expectedAfterP2.set(expectedAfterP1, 0);
+      expectedAfterP2.set(tailData, 204 * 1024);
+      const verAfterP2 = (await engine.getObjectVersion(bucketRow.id, "vault/scifi/film.bin"))!;
+      const { body: fullAfterP2 } = await engine.readObjectData({ bucket: bucketRow, version: verAfterP2 });
+      expect(fullAfterP2).toEqual(expectedAfterP2);
+
+      // 5. Pure metadata truncate from 208 KiB down to 90_000 bytes -> ZERO bytes uploaded!
+      const truncRes = await fetch(`${baseURL}/_planefs/api/v1/buckets/media-vault/object-patch`, {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie },
+        body: JSON.stringify({
+          key: "vault/scifi/film.bin",
+          newSize: 90_000,
+          patches: [],
+        }),
+      });
+      expect(truncRes.status).toBe(200);
+      const p3 = (await truncRes.json()) as any;
+      expect(p3.uploadedChunks).toBe(0);
+      expect(p3.uploadedBytes).toBe(0);
+      expect(p3.size).toBe(90_000);
+
+      const verAfterP3 = (await engine.getObjectVersion(bucketRow.id, "vault/scifi/film.bin"))!;
+      const { body: fullAfterP3 } = await engine.readObjectData({ bucket: bucketRow, version: verAfterP3 });
+      expect(fullAfterP3).toEqual(expectedAfterP2.subarray(0, 90_000));
+
+      // 6. Delete the patched object and confirm ZERO chunk refCount leaks (every chunk drops to refCount = 0 / pending_gc)!
+      await engine.deleteObject({ bucket: bucketRow, key: "vault/scifi/film.bin" });
+      const allChunksAfterDelete = await db.select().from(sqliteSchema.chunks);
+      for (const ch of allChunksAfterDelete) {
+        expect(ch.refCount).toBe(0);
+        expect(ch.status).toBe("pending_gc");
+      }
+    } finally {
+      server.stop();
+      sqlite.close();
+    }
+  });
+});

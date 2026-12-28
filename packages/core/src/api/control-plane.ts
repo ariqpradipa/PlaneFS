@@ -1101,3 +1101,150 @@ export async function copyObjectZeroCopy(
     throw err;
   }
 }
+
+export async function renamePrefixZeroCopy(
+  deps: ControlPlaneDeps,
+  principal: ResolvedPrincipal,
+  input: {
+    bucket: string;
+    sourcePrefix: string;
+    destPrefix: string;
+    overwrite?: boolean;
+  },
+) {
+  const srcPrefix = input.sourcePrefix.replace(/^\/+/, "").replace(/\/?$/, "/");
+  const dstPrefix = input.destPrefix.replace(/^\/+/, "").replace(/\/?$/, "/");
+
+  const srcRead = await resolveAuthorizedBucket({
+    db: deps.db,
+    principal,
+    bucketName: input.bucket,
+    requiredPermission: "objects:read",
+    objectKey: srcPrefix,
+  });
+  if (!srcRead.ok) throw new ControlPlaneError(srcRead.reason, srcRead.status, srcRead.status === 404 ? "NOT_FOUND" : "FORBIDDEN");
+
+  const srcDel = await resolveAuthorizedBucket({
+    db: deps.db,
+    principal,
+    bucketName: input.bucket,
+    requiredPermission: "objects:delete",
+    objectKey: srcPrefix,
+  });
+  if (!srcDel.ok) throw new ControlPlaneError(srcDel.reason, srcDel.status, srcDel.status === 404 ? "NOT_FOUND" : "FORBIDDEN");
+
+  const dstWrite = await resolveAuthorizedBucket({
+    db: deps.db,
+    principal,
+    bucketName: input.bucket,
+    requiredPermission: "objects:write",
+    objectKey: dstPrefix,
+  });
+  if (!dstWrite.ok) throw new ControlPlaneError(dstWrite.reason, dstWrite.status, dstWrite.status === 404 ? "NOT_FOUND" : "FORBIDDEN");
+
+  try {
+    const res = await deps.engine.renamePrefix({
+      bucket: srcRead.bucket,
+      sourcePrefix: srcPrefix,
+      destPrefix: dstPrefix,
+      overwrite: input.overwrite ?? true,
+    });
+
+    await audit(
+      deps,
+      principal,
+      "prefix:rename",
+      `${srcRead.bucket.name}/${res.sourcePrefix} -> ${res.destPrefix}`,
+      "ok",
+      { movedCount: res.movedCount, totalBytes: res.totalBytes },
+      srcRead.bucket.ownerOrgId ?? null,
+    );
+
+    return {
+      bucket: srcRead.bucket.name,
+      ...res,
+    };
+  } catch (err) {
+    if (err instanceof S3DomainError) {
+      throw new ControlPlaneError(err.message, err.status, err.code);
+    }
+    throw err;
+  }
+}
+
+export async function patchObjectRangesZeroCopy(
+  deps: ControlPlaneDeps,
+  principal: ResolvedPrincipal,
+  input: {
+    bucket: string;
+    key: string;
+    newSize: number;
+    patches: Array<{ offset: number; dataBase64: string }>;
+    contentType?: string;
+  },
+) {
+  const cleanKey = input.key.replace(/^\/+/, "");
+  if (!cleanKey) {
+    throw new ControlPlaneError("'key' is required", 400, "INVALID_ARGUMENT");
+  }
+  const auth = await resolveAuthorizedBucket({
+    db: deps.db,
+    principal,
+    bucketName: input.bucket,
+    requiredPermission: "objects:write",
+    objectKey: cleanKey,
+  });
+  if (!auth.ok) throw new ControlPlaneError(auth.reason, auth.status, auth.status === 404 ? "NOT_FOUND" : "FORBIDDEN");
+
+  const MAX_PATCH_BATCH_BYTES = 32 * 1024 * 1024; // 32 MiB decoded per HTTP patch request
+  let totalDecoded = 0;
+  const decodedPatches: Array<{ offset: number; data: Uint8Array }> = [];
+  for (const p of input.patches ?? []) {
+    const bytes = p.dataBase64 ? base64ToBytes(p.dataBase64) : new Uint8Array(0);
+    totalDecoded += bytes.length;
+    if (totalDecoded > MAX_PATCH_BATCH_BYTES) {
+      throw new ControlPlaneError(
+        `Total patch payload exceeds ${MAX_PATCH_BATCH_BYTES} bytes per request; split into smaller batches.`,
+        413,
+        "PAYLOAD_TOO_LARGE",
+      );
+    }
+    decodedPatches.push({ offset: Number(p.offset), data: bytes });
+  }
+
+  try {
+    const res = await deps.engine.patchObjectRanges({
+      bucket: auth.bucket,
+      key: cleanKey,
+      newSize: Number(input.newSize),
+      patches: decodedPatches,
+      contentType: input.contentType,
+    });
+
+    await audit(
+      deps,
+      principal,
+      "object:patch",
+      `${auth.bucket.name}/${cleanKey}`,
+      "ok",
+      {
+        size: res.size,
+        reusedChunks: res.reusedChunks,
+        uploadedChunks: res.uploadedChunks,
+        uploadedBytes: res.uploadedBytes,
+      },
+      auth.bucket.ownerOrgId ?? null,
+    );
+
+    return {
+      bucket: auth.bucket.name,
+      key: cleanKey,
+      ...res,
+    };
+  } catch (err) {
+    if (err instanceof S3DomainError) {
+      throw new ControlPlaneError(err.message, err.status, err.code);
+    }
+    throw err;
+  }
+}

@@ -2,7 +2,7 @@
 // Implements O(1) Zero-Copy CompleteMultipartUpload, CopyObject, UploadPartCopy, 3-tier PFENC1 seekable encryption,
 // multi-bot rotation, replica failover, ref-counted delayed GC, tenant quotas, and encrypted manifest DR snapshots.
 
-import { and, asc, desc, eq, inArray, isNull, lte, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, like, lte, sql } from "drizzle-orm";
 
 // Cloudflare D1 enforces a strict 100-bound-parameter limit per SQL statement.
 // Batching chunk table inserts to <= 8 rows (8 * 10 cols = 80 params) ensures
@@ -2164,6 +2164,594 @@ export class PlanefsStorageEngine {
       internalVersionId: destVersionId,
       etag: src.etag,
       size: src.size,
+      createdAt: now,
+    };
+  }
+
+  /**
+   * Instant O(1) Metadata-Only Folder / Prefix Rename & Move (Zero Telegram Bytes Transferred!).
+   * - Unversioned buckets: rewrites `object_versions.key` directly in-place while keeping `version_id`
+   *   and all `object_chunks` references completely untouched (0 uploads, 0 downloads, 0 refCount churn).
+   * - Versioned buckets: O(1) zero-copy clones into destination keys + inserts DeleteMarkers on source keys.
+   */
+  async renamePrefix(params: {
+    bucket: typeof schema.buckets.$inferSelect;
+    sourcePrefix: string;
+    destPrefix: string;
+    overwrite?: boolean;
+  }) {
+    const src = params.sourcePrefix.replace(/^\/+/, "").replace(/\/?$/, "/");
+    const dst = params.destPrefix.replace(/^\/+/, "").replace(/\/?$/, "/");
+    const overwrite = params.overwrite ?? true;
+
+    if (src === "/" || dst === "/") {
+      throw new S3DomainError("InvalidArgument", "Source and destination prefixes must not be empty.", 400);
+    }
+    if (src === dst) {
+      return { sourcePrefix: src, destPrefix: dst, movedCount: 0, totalBytes: 0 };
+    }
+    if (dst.startsWith(src)) {
+      throw new S3DomainError("InvalidArgument", "Cannot move a folder into a descendant of itself.", 400);
+    }
+
+    const escapedLike = src.replace(/\\/g, "\\\\").replace(/%/g, "\\%").replace(/_/g, "\\_");
+    const candidates = await this.db
+      .select()
+      .from(schema.objectVersions)
+      .where(
+        and(
+          eq(schema.objectVersions.bucketId, params.bucket.id),
+          eq(schema.objectVersions.isLatest, true),
+          eq(schema.objectVersions.isDeleteMarker, false),
+          like(schema.objectVersions.key, `${escapedLike}%`),
+        ),
+      );
+
+    // Exact prefix filter in JS prevents any SQL dialect LIKE wildcard edge cases
+    const rows = candidates.filter((r: any) => r.key === src || String(r.key).startsWith(src));
+    if (rows.length === 0) {
+      throw new S3DomainError("NoSuchKey", `Source prefix '${src}' does not exist.`, 404);
+    }
+
+    const mapped = rows.map((row: any) => ({
+      row,
+      newKey: `${dst}${String(row.key).slice(src.length)}`,
+    }));
+
+    // Check Object Lock protection on all source rows (move removes source keys)
+    for (const item of mapped) {
+      this.assertObjectLockDeletable(item.row);
+    }
+
+    // Batch-check any existing latest destination versions
+    const newKeys = mapped.map((m: any) => m.newKey);
+    const existingDestByKey = new Map<string, typeof schema.objectVersions.$inferSelect>();
+    for (let i = 0; i < newKeys.length; i += D1_SAFE_IN_CLAUSE_ITEMS) {
+      const batch = newKeys.slice(i, i + D1_SAFE_IN_CLAUSE_ITEMS);
+      const found = await this.db
+        .select()
+        .from(schema.objectVersions)
+        .where(
+          and(
+            eq(schema.objectVersions.bucketId, params.bucket.id),
+            eq(schema.objectVersions.isLatest, true),
+            eq(schema.objectVersions.isDeleteMarker, false),
+            inArray(schema.objectVersions.key, batch),
+          ),
+        );
+      for (const f of found) {
+        existingDestByKey.set(f.key, f);
+      }
+    }
+
+    if (!overwrite && existingDestByKey.size > 0) {
+      throw new S3DomainError(
+        "PreconditionFailed",
+        `Destination prefix '${dst}' already contains conflicting keys and overwrite is false.`,
+        409,
+      );
+    }
+
+    for (const existingDest of existingDestByKey.values()) {
+      this.assertObjectLockDeletable(existingDest);
+    }
+
+    const ownerType = params.bucket.ownerType as "user" | "organization";
+    const ownerId =
+      ownerType === "organization" && params.bucket.ownerOrgId ? params.bucket.ownerOrgId : params.bucket.ownerUserId;
+    let totalBytes = 0;
+
+    if (params.bucket.versioningStatus === "enabled") {
+      // Preserve full S3 version history via O(1) zero-copy clone + DeleteMarker
+      for (const item of mapped) {
+        await this.copyObject({
+          sourceBucket: params.bucket,
+          sourceVersion: item.row,
+          destBucket: params.bucket,
+          destKey: item.newKey,
+          metadataDirective: "COPY",
+          taggingDirective: "COPY",
+        });
+        await this.deleteObject({ bucket: params.bucket, key: item.row.key });
+        totalBytes += Number(item.row.size ?? 0);
+      }
+    } else {
+      // Pure O(1) in-place metadata key rewrite — zero chunk/refCount churn, zero Telegram I/O!
+      for (const item of mapped) {
+        const existingDest = existingDestByKey.get(item.newKey);
+        if (existingDest && existingDest.versionId !== item.row.versionId) {
+          const oldChunks = await this.db
+            .select({ chunkHash: schema.objectChunks.chunkHash })
+            .from(schema.objectChunks)
+            .where(eq(schema.objectChunks.versionId, existingDest.versionId));
+          await this.db
+            .delete(schema.objectVersions)
+            .where(eq(schema.objectVersions.versionId, existingDest.versionId));
+          await this.decrementChunkRefs(oldChunks.map((c: any) => c.chunkHash));
+          await this.releaseQuota(ownerType, ownerId, existingDest.size);
+        }
+
+        await this.db
+          .update(schema.objectVersions)
+          .set({ key: item.newKey })
+          .where(eq(schema.objectVersions.versionId, item.row.versionId));
+        totalBytes += Number(item.row.size ?? 0);
+      }
+    }
+
+    // Ensure explicit folder marker exists at destination prefix if source was an implicit directory
+    const hasDstMarker = mapped.some((m: any) => m.newKey === dst);
+    if (!hasDstMarker) {
+      const existingMarker = await this.getObjectVersion(params.bucket.id, dst);
+      if (!existingMarker || existingMarker.isDeleteMarker) {
+        await this.putObject({
+          bucket: params.bucket,
+          key: dst,
+          body: new Uint8Array(0),
+          contentType: "application/x-directory",
+        });
+      }
+    }
+
+    return {
+      sourcePrefix: src,
+      destPrefix: dst,
+      movedCount: mapped.length,
+      totalBytes,
+    };
+  }
+
+  /**
+   * Zero-Download Chunk-Spliced Partial Object Update, Append, Sparse Extend & Truncate!
+   * Reuses untouched Telegram chunks via `object_chunks` (`chunkSliceOffset` / `chunkSliceLength` /
+   * `chunkDek` / `chunkSalt` / `chunkIndex`) and uploads ONLY newly modified byte ranges.
+   * Ideal for SMB 3.1.1, NFSv3, and FUSE3 partial writes, appends, and truncates on multi-GB files.
+   */
+  async patchObjectRanges(params: {
+    bucket: typeof schema.buckets.$inferSelect;
+    key: string;
+    newSize: number;
+    patches: Array<{ offset: number; data: Uint8Array }>;
+    contentType?: string;
+  }) {
+    const newSize = Math.floor(params.newSize);
+    if (!Number.isFinite(newSize) || newSize < 0) {
+      throw new S3DomainError("InvalidArgument", "newSize must be a non-negative integer.", 400);
+    }
+
+    // Validate & normalize patches (later patch wins on overlap, sorted ascending, coalesced)
+    for (const p of params.patches) {
+      if (!Number.isFinite(p.offset) || p.offset < 0) {
+        throw new S3DomainError("InvalidArgument", "Patch offset must be >= 0.", 400);
+      }
+      if (p.offset + p.data.length > newSize) {
+        throw new S3DomainError(
+          "InvalidArgument",
+          `Patch range [${p.offset}, ${p.offset + p.data.length}) exceeds newSize (${newSize}).`,
+          400,
+        );
+      }
+    }
+
+    type NormalizedPatch = { start: number; end: number; data: Uint8Array };
+    const normalizePatches = (raw: Array<{ offset: number; data: Uint8Array }>): NormalizedPatch[] => {
+      const active = raw.filter((p) => p.data.length > 0);
+      if (active.length === 0) return [];
+      // Fast path when patches are already non-overlapping
+      const sorted = active
+        .map((p, idx) => ({ start: p.offset, end: p.offset + p.data.length, data: p.data, order: idx }))
+        .sort((a, b) => a.start - b.start || a.order - b.order);
+
+      let hasOverlap = false;
+      for (let i = 1; i < sorted.length; i++) {
+        if (sorted[i]!.start < sorted[i - 1]!.end) {
+          hasOverlap = true;
+          break;
+        }
+      }
+
+      let pieces: NormalizedPatch[];
+      if (!hasOverlap) {
+        pieces = sorted.map((p) => ({ start: p.start, end: p.end, data: p.data }));
+      } else {
+        // Resolve overlapping patches cleanly in arrival order (later patch overwrites earlier bytes)
+        const boundaries = new Set<number>();
+        for (const p of sorted) {
+          boundaries.add(p.start);
+          boundaries.add(p.end);
+        }
+        const pts = Array.from(boundaries).sort((a, b) => a - b);
+        pieces = [];
+        for (let i = 0; i < pts.length - 1; i++) {
+          const s = pts[i]!;
+          const e = pts[i + 1]!;
+          if (s >= e) continue;
+          let winner: (typeof sorted)[number] | null = null;
+          for (const p of sorted) {
+            if (p.start <= s && p.end >= e && (!winner || p.order > winner.order)) {
+              winner = p;
+            }
+          }
+          if (winner) {
+            pieces.push({
+              start: s,
+              end: e,
+              data: winner.data.subarray(s - winner.start, e - winner.start),
+            });
+          }
+        }
+      }
+
+      // Coalesce directly adjacent patches (up to 16 MiB) to minimize Telegram chunk count
+      const merged: NormalizedPatch[] = [];
+      for (const p of pieces) {
+        const last = merged[merged.length - 1];
+        if (last && last.end === p.start && last.data.length + p.data.length <= 16 * 1024 * 1024) {
+          const combined = new Uint8Array(last.data.length + p.data.length);
+          combined.set(last.data, 0);
+          combined.set(p.data, last.data.length);
+          last.end = p.end;
+          last.data = combined;
+        } else {
+          merged.push({ start: p.start, end: p.end, data: p.data });
+        }
+      }
+      return merged;
+    };
+
+    const patches = normalizePatches(params.patches);
+    const existing = await this.getObjectVersion(params.bucket.id, params.key);
+
+    if (existing && !existing.isDeleteMarker && params.bucket.versioningStatus !== "enabled") {
+      this.assertObjectLockDeletable(existing);
+    }
+
+    const contentType =
+      params.contentType || (existing && !existing.isDeleteMarker ? existing.contentType : "application/octet-stream");
+
+    // Fast path 1: empty object, brand-new object, L0 inline existing object, or small target <= inlineThresholdBytes
+    const existingIsUsable = Boolean(existing && !existing.isDeleteMarker);
+    const existingChunks = existingIsUsable
+      ? await this.db
+          .select()
+          .from(schema.objectChunks)
+          .where(eq(schema.objectChunks.versionId, existing!.versionId))
+          .orderBy(asc(schema.objectChunks.logicalOffset))
+      : [];
+
+    // Compact small heavily-fragmented files (<= 8 MiB with >= 128 slices) so tiny repeated edits never bloat DB rows
+    const shouldCompactSmall =
+      existingIsUsable && existingChunks.length >= 128 && newSize <= 8 * 1024 * 1024;
+
+    if (
+      !existingIsUsable ||
+      existing!.isInline ||
+      existingChunks.length === 0 ||
+      newSize === 0 ||
+      newSize <= params.bucket.inlineThresholdBytes ||
+      shouldCompactSmall
+    ) {
+      const out = new Uint8Array(newSize);
+      if (existingIsUsable && existing!.size > 0 && newSize > 0) {
+        const keepLen = Math.min(existing!.size, newSize);
+        const rangeRes = await this.readObjectStream({
+          bucket: params.bucket,
+          version: existing!,
+          range: { start: 0, endInclusive: keepLen - 1 },
+        });
+        const reader = rangeRes.stream.getReader();
+        let pos = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            const take = Math.min(value.length, keepLen - pos);
+            out.set(value.subarray(0, take), pos);
+            pos += take;
+          }
+        }
+      }
+      for (const p of patches) {
+        out.set(p.data, p.start);
+      }
+      const res = await this.putObject({
+        bucket: params.bucket,
+        key: params.key,
+        body: out,
+        contentType,
+        metadata: existingIsUsable ? JSON.parse(existing!.metadataJson || "{}") : {},
+        tags: existingIsUsable ? JSON.parse(existing!.tagsJson || "{}") : {},
+      });
+      return {
+        versionId: res.versionId,
+        internalVersionId: res.internalVersionId,
+        etag: res.etag,
+        size: res.size,
+        reusedChunks: 0,
+        uploadedChunks: res.isInline ? 0 : 1,
+        uploadedBytes: res.isInline ? 0 : res.size,
+        createdAt: res.createdAt,
+      };
+    }
+
+    // Fast path 2: Zero-Download Multi-Chunk Splice!
+    // Build ordered contiguous segments across [0, newSize): clean (reused), dirty (patches), zeros (sparse extend)
+    type Segment =
+      | { kind: "clean"; start: number; end: number }
+      | { kind: "dirty"; start: number; end: number; data: Uint8Array }
+      | { kind: "zeros"; start: number; end: number };
+
+    const segments: Segment[] = [];
+    const oldSize = existing!.size;
+    let cursor = 0;
+
+    const pushGap = (gapStart: number, gapEnd: number) => {
+      if (gapStart >= gapEnd) return;
+      if (gapStart < oldSize) {
+        const cleanEnd = Math.min(gapEnd, oldSize);
+        if (cleanEnd > gapStart) {
+          segments.push({ kind: "clean", start: gapStart, end: cleanEnd });
+        }
+        if (gapEnd > cleanEnd) {
+          segments.push({ kind: "zeros", start: cleanEnd, end: gapEnd });
+        }
+      } else {
+        segments.push({ kind: "zeros", start: gapStart, end: gapEnd });
+      }
+    };
+
+    for (const p of patches) {
+      pushGap(cursor, p.start);
+      segments.push({ kind: "dirty", start: p.start, end: p.end, data: p.data });
+      cursor = p.end;
+    }
+    pushGap(cursor, newSize);
+
+    const ownerType = params.bucket.ownerType as "user" | "organization";
+    const ownerId =
+      ownerType === "organization" && params.bucket.ownerOrgId ? params.bucket.ownerOrgId : params.bucket.ownerUserId;
+    const { tenantId, tkek } = await this.resolveTenantKek(params.bucket);
+
+    const versionId =
+      params.bucket.versioningStatus === "enabled" ? `v_${randomHex(12)}` : `null_${randomHex(10)}`;
+    const dekBytes = generateRandomKeyBytes();
+    const wrappedDek = await wrapKeyBytes(tkek, dekBytes, 1);
+    const { transport } = await this.resolvePoolContext(params.bucket);
+    const maxChunk = Math.max(64 * 1024, transport.maxChunkBytes);
+
+    // Reserve quota delta BEFORE uploading any new chunks
+    const quotaDelta = params.bucket.versioningStatus === "enabled" ? newSize : Math.max(0, newSize - oldSize);
+    if (quotaDelta > 0) {
+      await this.reserveQuota(ownerType, ownerId, quotaDelta);
+    }
+
+    const newLinks: Array<{
+      partNumber: number;
+      chunkIndex: number;
+      chunkHash: string;
+      chunkSliceOffset: number;
+      chunkSliceLength: number;
+      logicalOffset: number;
+      logicalLength: number;
+      chunkDek: string | null;
+      chunkSalt: string | null;
+      reused: boolean;
+    }> = [];
+
+    let nextPartNumber = 1;
+    let nextNewChunkIndex = 0;
+    let reusedChunks = 0;
+    let uploadedChunks = 0;
+    let uploadedBytes = 0;
+    const uploadedHashesForRollback: string[] = [];
+
+    try {
+      for (const seg of segments) {
+        if (seg.kind === "clean") {
+          for (const c of existingChunks) {
+            const cStart = c.logicalOffset;
+            const cEnd = c.logicalOffset + c.logicalLength;
+            if (cEnd <= seg.start) continue;
+            if (cStart >= seg.end) break;
+            const ovStart = Math.max(seg.start, cStart);
+            const ovEnd = Math.min(seg.end, cEnd);
+            const ovLen = ovEnd - ovStart;
+            if (ovLen <= 0) continue;
+            newLinks.push({
+              partNumber: nextPartNumber++,
+              chunkIndex: c.chunkIndex, // MUST stay identical to original chunk's PFENC1 AAD chunkIndex!
+              chunkHash: c.chunkHash,
+              chunkSliceOffset: c.chunkSliceOffset + (ovStart - cStart),
+              chunkSliceLength: ovLen,
+              logicalOffset: ovStart,
+              logicalLength: ovLen,
+              chunkDek: c.chunkDek ?? existing!.wrappedDek,
+              chunkSalt: c.chunkSalt ?? existing!.versionId,
+              reused: true,
+            });
+            reusedChunks++;
+          }
+        } else if (seg.kind === "dirty") {
+          let localOff = 0;
+          while (localOff < seg.data.length) {
+            const take = Math.min(maxChunk, seg.data.length - localOff);
+            const slice = seg.data.subarray(localOff, localOff + take);
+            const chunkIdx = nextNewChunkIndex++;
+            const uploaded = await this.uploadSingleChunkToTelegram({
+              bucket: params.bucket,
+              objectId: versionId,
+              chunkIndex: chunkIdx,
+              plaintext: slice,
+              dekBytes,
+              tenantId,
+              tenantKek: tkek,
+            });
+            uploadedHashesForRollback.push(uploaded.chunkHash);
+            newLinks.push({
+              partNumber: nextPartNumber++,
+              chunkIndex: chunkIdx,
+              chunkHash: uploaded.chunkHash,
+              chunkSliceOffset: 0,
+              chunkSliceLength: slice.length,
+              logicalOffset: seg.start + localOff,
+              logicalLength: slice.length,
+              chunkDek: wrappedDek,
+              chunkSalt: versionId,
+              reused: false,
+            });
+            uploadedChunks++;
+            uploadedBytes += slice.length;
+            localOff += take;
+          }
+        } else {
+          // Sparse zero-filled extension
+          let pos = seg.start;
+          while (pos < seg.end) {
+            const take = Math.min(maxChunk, seg.end - pos);
+            const zeroSlice = new Uint8Array(take);
+            const chunkIdx = nextNewChunkIndex++;
+            const uploaded = await this.uploadSingleChunkToTelegram({
+              bucket: params.bucket,
+              objectId: versionId,
+              chunkIndex: chunkIdx,
+              plaintext: zeroSlice,
+              dekBytes,
+              tenantId,
+              tenantKek: tkek,
+            });
+            uploadedHashesForRollback.push(uploaded.chunkHash);
+            newLinks.push({
+              partNumber: nextPartNumber++,
+              chunkIndex: chunkIdx,
+              chunkHash: uploaded.chunkHash,
+              chunkSliceOffset: 0,
+              chunkSliceLength: take,
+              logicalOffset: pos,
+              logicalLength: take,
+              chunkDek: wrappedDek,
+              chunkSalt: versionId,
+              reused: false,
+            });
+            uploadedChunks++;
+            uploadedBytes += take;
+            pos += take;
+          }
+        }
+      }
+    } catch (err) {
+      if (uploadedHashesForRollback.length > 0) {
+        await this.decrementChunkRefs(uploadedHashesForRollback);
+      }
+      if (quotaDelta > 0) {
+        await this.releaseQuota(ownerType, ownerId, quotaDelta);
+      }
+      throw err;
+    }
+
+    // Increment ref_counts for EVERY reused link BEFORE superseding/deleting the old version!
+    const reusedRefAdds = new Map<string, number>();
+    for (const link of newLinks) {
+      if (link.reused) {
+        reusedRefAdds.set(link.chunkHash, (reusedRefAdds.get(link.chunkHash) ?? 0) + 1);
+      }
+    }
+    for (const [chunkHash, addCount] of reusedRefAdds.entries()) {
+      await this.db
+        .update(schema.chunks)
+        .set({ refCount: sql`${schema.chunks.refCount} + ${addCount}`, status: "active", gcAfterTs: null })
+        .where(eq(schema.chunks.chunkHash, chunkHash));
+    }
+
+    // Supersede or remove previous version
+    if (params.bucket.versioningStatus === "enabled") {
+      await this.db
+        .update(schema.objectVersions)
+        .set({ isLatest: false, state: "superseded" })
+        .where(eq(schema.objectVersions.versionId, existing!.versionId));
+    } else {
+      await this.db
+        .delete(schema.objectVersions)
+        .where(eq(schema.objectVersions.versionId, existing!.versionId));
+      await this.decrementChunkRefs(existingChunks.map((c: any) => c.chunkHash));
+      if (newSize < oldSize) {
+        await this.releaseQuota(ownerType, ownerId, oldSize - newSize);
+      }
+    }
+
+    const now = Date.now();
+    const etagSeed = newLinks
+      .map((l) => `${l.chunkHash}:${l.chunkSliceOffset}:${l.chunkSliceLength}:${l.logicalOffset}`)
+      .join("|");
+    const etag = `${(await sha256Hex(`${versionId}:${etagSeed}`)).slice(0, 32)}-${newLinks.length}`;
+
+    await this.db.insert(schema.objectVersions).values({
+      versionId,
+      bucketId: params.bucket.id,
+      key: params.key,
+      isLatest: true,
+      isDeleteMarker: false,
+      size: newSize,
+      etag,
+      contentType,
+      contentEncoding: existing!.contentEncoding ?? null,
+      contentDisposition: existing!.contentDisposition ?? null,
+      contentLanguage: existing!.contentLanguage ?? null,
+      cacheControl: existing!.cacheControl ?? null,
+      expiresHeader: existing!.expiresHeader ?? null,
+      metadataJson: existing!.metadataJson || "{}",
+      tagsJson: existing!.tagsJson || "{}",
+      checksumsJson: "{}",
+      checksumType: null,
+      storageClass: existing!.storageClass || "STANDARD",
+      sseAlgorithm: params.bucket.encryptionEnabled ? "AES256" : null,
+      wrappedDek,
+      isInline: false,
+      partCount: null,
+      state: "committed",
+      createdAt: now,
+    });
+
+    if (newLinks.length > 0) {
+      await insertInBatches(
+        this.db,
+        schema.objectChunks,
+        newLinks.map(({ reused: _reused, ...l }) => ({
+          versionId,
+          ...l,
+        })),
+      );
+    }
+
+    this.onMetricsEvent?.({ kind: "put", bytes: uploadedBytes, bucket: params.bucket.name });
+
+    return {
+      versionId: params.bucket.versioningStatus === "enabled" ? versionId : undefined,
+      internalVersionId: versionId,
+      etag,
+      size: newSize,
+      reusedChunks,
+      uploadedChunks,
+      uploadedBytes,
       createdAt: now,
     };
   }

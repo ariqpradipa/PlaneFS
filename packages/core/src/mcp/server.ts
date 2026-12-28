@@ -61,6 +61,7 @@ import {
   listWorkspaces,
   readObjectInline,
   removeWorkspaceMember,
+  renamePrefixZeroCopy,
   revokeScopedToken,
   setAdminUserBanned,
   setAdminUserRole,
@@ -531,6 +532,30 @@ export function createPlanefsMcpRouter(deps: McpServerDeps) {
           sourceKey: String(args.sourceKey ?? ""),
           destBucket: String(args.destBucket ?? args.sourceBucket ?? ""),
           destKey: String(args.destKey ?? ""),
+        }),
+    },
+    {
+      name: "planefs_rename_folder",
+      description: "Perform an instant O(1) metadata-only rename or move of an entire folder/prefix without transferring bytes on Telegram.",
+      minTier: "member",
+      requiredPermissions: ["objects:read", "objects:write", "objects:delete"],
+      mutating: true,
+      inputSchema: {
+        type: "object",
+        required: ["bucket", "sourcePrefix", "destPrefix"],
+        properties: {
+          bucket: { type: "string" },
+          sourcePrefix: { type: "string", description: "Source folder prefix (e.g. 'movies/')" },
+          destPrefix: { type: "string", description: "Destination folder prefix (e.g. 'archive/movies/')" },
+          overwrite: { type: "boolean", description: "Overwrite existing destination keys (default: true)" },
+        },
+      },
+      execute: async (args, { principal }) =>
+        await renamePrefixZeroCopy(cpDeps, principal, {
+          bucket: String(args.bucket ?? ""),
+          sourcePrefix: String(args.sourcePrefix ?? ""),
+          destPrefix: String(args.destPrefix ?? ""),
+          overwrite: typeof args.overwrite === "boolean" ? args.overwrite : true,
         }),
     },
     {

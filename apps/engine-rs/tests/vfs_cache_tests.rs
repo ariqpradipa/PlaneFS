@@ -212,3 +212,146 @@ async fn rename_safe_inode_table_virtual_dirs_and_open_unlinked_refcounting() {
         Bytes::from_static(b"atomic word save!")
     );
 }
+
+#[tokio::test]
+async fn instant_non_empty_folder_rename_zero_download_partial_patch_and_streaming_multipart_commit()
+{
+    let tmp = TempDir::new().unwrap();
+    let backend = Arc::new(MemoryVfsBackend::new());
+
+    // Pre-populate a nested folder tree + a 256 KiB existing remote file
+    backend.put_sync("media/action/movie.mkv", b"MOVIE-PAYLOAD-001".as_slice());
+    backend.put_sync("media/subs/movie.srt", b"SUBTITLE-PAYLOAD".as_slice());
+    let mut big_initial = vec![0u8; 256 * 1024];
+    for (i, b) in big_initial.iter_mut().enumerate() {
+        *b = ((i * 31 + 7) % 251) as u8;
+    }
+    backend.put_sync("datasets/weights.bin", big_initial.clone());
+
+    let vfs = PlaneFsVfs::open(
+        backend.clone(),
+        VfsConfig::with_staging_dir("media-bucket", tmp.path().to_path_buf()),
+    )
+    .unwrap();
+
+    // 1. Non-empty folder rename (media -> archive/media) including an uncommitted dirty child!
+    let media_dir = vfs.lookup(ROOT_INO, "media").await.unwrap();
+    let action_dir = vfs.lookup(media_dir.ino, "action").await.unwrap();
+    let movie_attr = vfs.lookup(action_dir.ino, "movie.mkv").await.unwrap();
+    let archive_dir = vfs.mkdir(ROOT_INO, "archive", 0o755).await.unwrap();
+
+    // Stage an uncommitted dirty file inside media/ BEFORE renaming the directory
+    let draft = vfs.create(media_dir.ino, "draft.txt", 0o644, true).await.unwrap();
+    vfs.write(draft.ino, 0, b"dirty-before-move", SyncMode::Unstable)
+        .await
+        .unwrap();
+
+    let moved_dir = vfs
+        .rename(ROOT_INO, "media", archive_dir.ino, "media")
+        .await
+        .unwrap();
+    // Directory and nested child inodes keep identical (ino, generation) -> zero NFS ESTALE!
+    assert_eq!(moved_dir.ino, media_dir.ino);
+    assert_eq!(moved_dir.generation, media_dir.generation);
+    let movie_after = vfs.lookup(action_dir.ino, "movie.mkv").await.unwrap();
+    assert_eq!(movie_after.ino, movie_attr.ino);
+    assert_eq!(movie_after.generation, movie_attr.generation);
+
+    // Backend received O(1) prefix rename and rewrote all nested keys cleanly
+    assert_eq!(
+        backend.recorded_prefix_renames(),
+        vec![("media".to_string(), "archive/media".to_string())]
+    );
+    assert!(backend.get_sync("media/action/movie.mkv").is_none());
+    assert_eq!(
+        backend.get_sync("archive/media/action/movie.mkv").unwrap(),
+        Bytes::from_static(b"MOVIE-PAYLOAD-001")
+    );
+    assert_eq!(
+        backend.get_sync("archive/media/subs/movie.srt").unwrap(),
+        Bytes::from_static(b"SUBTITLE-PAYLOAD")
+    );
+
+    // Committing the staged dirty file flushes directly to its NEW path under archive/media/!
+    vfs.commit(draft.ino).await.unwrap();
+    assert!(backend.get_sync("media/draft.txt").is_none());
+    assert_eq!(
+        backend.get_sync("archive/media/draft.txt").unwrap(),
+        Bytes::from_static(b"dirty-before-move")
+    );
+
+    // 2. Zero-download partial update + append + truncate on existing 256 KiB remote object!
+    let ds_dir = vfs.lookup(ROOT_INO, "datasets").await.unwrap();
+    let weights = vfs.lookup(ds_dir.ino, "weights.bin").await.unwrap();
+    backend.clear_recorded_reads();
+
+    // Patch 64 bytes right in the middle at offset 100_000
+    let patch_bytes = vec![0xAAu8; 64];
+    vfs.write(weights.ino, 100_000, &patch_bytes, SyncMode::DataSync)
+        .await
+        .unwrap();
+    vfs.commit(weights.ino).await.unwrap();
+
+    // ZERO remote reads were performed during partial update!
+    assert!(
+        backend.recorded_reads().is_empty(),
+        "partial update must not download untouched bytes from remote"
+    );
+    let patches = backend.recorded_patches();
+    assert_eq!(patches.len(), 1);
+    assert_eq!(patches[0].path, "datasets/weights.bin");
+    assert_eq!(patches[0].uploaded_bytes, 64);
+    assert_eq!(patches[0].new_size, 256 * 1024);
+
+    let mut expected = big_initial.clone();
+    expected[100_000..100_064].copy_from_slice(&patch_bytes);
+    assert_eq!(backend.get_sync("datasets/weights.bin").unwrap().as_ref(), expected.as_slice());
+
+    // Pure truncate of existing 256 KiB file down to 120_000 bytes (preserves untouched bytes + our patch!)
+    vfs.setattr(
+        weights.ino,
+        planefs_engine::vfs::inode::SetAttrReq {
+            size: Some(120_000),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    vfs.commit(weights.ino).await.unwrap();
+
+    assert!(backend.recorded_reads().is_empty());
+    let patches = backend.recorded_patches();
+    assert_eq!(patches.len(), 2);
+    assert_eq!(patches[1].uploaded_bytes, 0);
+    assert_eq!(patches[1].new_size, 120_000);
+    assert_eq!(
+        backend.get_sync("datasets/weights.bin").unwrap().as_ref(),
+        &expected[..120_000]
+    );
+
+    // 3. Large brand-new file (> 4 MiB) streams straight from local staging file via put_object_from_file!
+    let large_size: usize = 5 * 1024 * 1024;
+    let large_attr = vfs
+        .create(ROOT_INO, "iso-image.bin", 0o644, true)
+        .await
+        .unwrap();
+    let chunk_1m = vec![0x5Au8; 1024 * 1024];
+    for i in 0..5 {
+        vfs.write(
+            large_attr.ino,
+            (i * 1024 * 1024) as u64,
+            &chunk_1m,
+            SyncMode::Unstable,
+        )
+        .await
+        .unwrap();
+    }
+    vfs.commit(large_attr.ino).await.unwrap();
+    assert_eq!(
+        backend.recorded_stream_puts(),
+        vec![("iso-image.bin".to_string(), large_size as u64)]
+    );
+    let stored_large = backend.get_sync("iso-image.bin").unwrap();
+    assert_eq!(stored_large.len(), large_size);
+    assert!(stored_large.iter().all(|&b| b == 0x5A));
+}

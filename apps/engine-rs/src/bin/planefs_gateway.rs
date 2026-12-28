@@ -570,6 +570,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let handle = NfsServer::new(Arc::clone(&vfs), scfg).spawn().await?;
         let nfs_port = handle.local_addr.port();
 
+        // Periodic background debounced flusher ensures NFSv3 SETATTR truncates and UNSTABLE writes
+        // flush to PlaneFS cleanly even if a client disconnects before sending COMMIT3.
+        let flush_vfs = Arc::clone(&vfs);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                interval.tick().await;
+                let _ = flush_vfs.flush_debounced().await;
+            }
+        });
+
         if let Some(pmap_addr) = nfs_cfg.portmap_bind {
             let pm = spawn_portmap_server(pmap_addr, Some(pmap_addr), nfs_port).await?;
             info!(tcp = %pm.tcp_addr, nfs_port, "PORTMAP v2 responder active");

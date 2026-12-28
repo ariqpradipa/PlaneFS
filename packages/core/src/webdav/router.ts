@@ -2003,28 +2003,11 @@ export function createWebDavRouter(deps: WebDavRouterDeps) {
             }
           } else {
             const dstFolderKey = `${dest.cleanPath}/`;
-            // Copy explicit folder marker (or create one for destination collection)
-            if (srcResolved.markerVersion) {
-              await deps.engine.copyObject({
-                sourceBucket: srcBucket,
-                sourceVersion: srcResolved.markerVersion,
-                destBucket: dstBucket,
-                destKey: dstFolderKey,
-                metadataDirective: "COPY",
-                taggingDirective: "COPY",
-              });
-            } else {
-              await deps.engine.putObject({
-                bucket: dstBucket,
-                key: dstFolderKey,
-                body: new Uint8Array(0),
-                contentType: "application/x-directory",
-              });
-            }
 
-            if (copyDepth === "infinity") {
+            // Fast Path: Same-bucket WebDAV MOVE on a collection -> O(1) instant metadata prefix rename!
+            if (method === "MOVE" && srcBucket.id === dstBucket.id) {
               const children = await db
-                .select()
+                .select({ key: schema.objectVersions.key })
                 .from(schema.objectVersions)
                 .where(
                   and(
@@ -2036,11 +2019,11 @@ export function createWebDavRouter(deps: WebDavRouterDeps) {
                 );
 
               const matching = children.filter(
-                (r: any) => String(r.key).startsWith(srcResolved.folderKey) && r.key !== srcResolved.folderKey,
+                (r: any) => String(r.key) === srcResolved.folderKey || String(r.key).startsWith(srcResolved.folderKey),
               );
 
               for (const child of matching) {
-                if (!isKeyAllowedForWebDavPrincipal(principal, child.key, method === "MOVE" ? "delete" : "read")) {
+                if (!isKeyAllowedForWebDavPrincipal(principal, child.key, "delete")) {
                   return textErrorResponse(403, `Access denied for nested key '${child.key}'`, req);
                 }
                 const rel = child.key.slice(srcResolved.folderKey.length);
@@ -2048,21 +2031,77 @@ export function createWebDavRouter(deps: WebDavRouterDeps) {
                 if (!isKeyAllowedForWebDavPrincipal(principal, targetChildKey, "write")) {
                   return textErrorResponse(403, `Destination key '${targetChildKey}' exceeds prefix sandbox`, req);
                 }
+              }
+
+              await deps.engine.renamePrefix({
+                bucket: srcBucket,
+                sourcePrefix: srcResolved.folderKey,
+                destPrefix: dstFolderKey,
+                overwrite: true,
+              });
+              await deleteLocksUnderPath(db, srcBucket.id, srcResolved.folderKey);
+            } else {
+              // Copy explicit folder marker (or create one for destination collection)
+              if (srcResolved.markerVersion) {
                 await deps.engine.copyObject({
                   sourceBucket: srcBucket,
-                  sourceVersion: child,
+                  sourceVersion: srcResolved.markerVersion,
                   destBucket: dstBucket,
-                  destKey: targetChildKey,
+                  destKey: dstFolderKey,
                   metadataDirective: "COPY",
                   taggingDirective: "COPY",
                 });
+              } else {
+                await deps.engine.putObject({
+                  bucket: dstBucket,
+                  key: dstFolderKey,
+                  body: new Uint8Array(0),
+                  contentType: "application/x-directory",
+                });
               }
-            }
 
-            if (method === "MOVE") {
-              const delRes = await deleteCollectionRecursive(srcBucket, srcResolved.folderKey, principal);
-              if (!delRes.ok) {
-                return textErrorResponse(delRes.status, delRes.reason, req);
+              if (copyDepth === "infinity") {
+                const children = await db
+                  .select()
+                  .from(schema.objectVersions)
+                  .where(
+                    and(
+                      eq(schema.objectVersions.bucketId, srcBucket.id),
+                      eq(schema.objectVersions.isLatest, true),
+                      eq(schema.objectVersions.isDeleteMarker, false),
+                      like(schema.objectVersions.key, `${escapeSqlLike(srcResolved.folderKey)}%`),
+                    ),
+                  );
+
+                const matching = children.filter(
+                  (r: any) => String(r.key).startsWith(srcResolved.folderKey) && r.key !== srcResolved.folderKey,
+                );
+
+                for (const child of matching) {
+                  if (!isKeyAllowedForWebDavPrincipal(principal, child.key, method === "MOVE" ? "delete" : "read")) {
+                    return textErrorResponse(403, `Access denied for nested key '${child.key}'`, req);
+                  }
+                  const rel = child.key.slice(srcResolved.folderKey.length);
+                  const targetChildKey = `${dstFolderKey}${rel}`;
+                  if (!isKeyAllowedForWebDavPrincipal(principal, targetChildKey, "write")) {
+                    return textErrorResponse(403, `Destination key '${targetChildKey}' exceeds prefix sandbox`, req);
+                  }
+                  await deps.engine.copyObject({
+                    sourceBucket: srcBucket,
+                    sourceVersion: child,
+                    destBucket: dstBucket,
+                    destKey: targetChildKey,
+                    metadataDirective: "COPY",
+                    taggingDirective: "COPY",
+                  });
+                }
+              }
+
+              if (method === "MOVE") {
+                const delRes = await deleteCollectionRecursive(srcBucket, srcResolved.folderKey, principal);
+                if (!delRes.ok) {
+                  return textErrorResponse(delRes.status, delRes.reason, req);
+                }
               }
             }
           }

@@ -5,6 +5,9 @@
 //! - `MemoryVfsBackend`: full deterministic in-memory backend with `FloodWait` injection & read telemetry.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::OpenOptions;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -18,6 +21,12 @@ use serde_json::json;
 use crate::vfs::inode::Timestamp;
 use crate::vfs::{DirEntry, EntryKind, ObjectStat, VfsError, VfsResult};
 
+#[derive(Debug, Clone)]
+pub struct ByteRangePatch {
+    pub offset: u64,
+    pub data: Bytes,
+}
+
 #[async_trait]
 pub trait VfsBackend: Send + Sync {
     async fn list_dir(&self, prefix: &str) -> VfsResult<Vec<DirEntry>>;
@@ -29,8 +38,23 @@ pub trait VfsBackend: Send + Sync {
         data: Bytes,
         content_type: Option<&str>,
     ) -> VfsResult<ObjectStat>;
+    async fn put_object_from_file(
+        &self,
+        path: &str,
+        file_path: &Path,
+        total_size: u64,
+        content_type: Option<&str>,
+    ) -> VfsResult<ObjectStat>;
+    async fn patch_object(
+        &self,
+        path: &str,
+        new_size: u64,
+        patches: Vec<ByteRangePatch>,
+        content_type: Option<&str>,
+    ) -> VfsResult<ObjectStat>;
     async fn delete_object(&self, path: &str) -> VfsResult<()>;
     async fn copy_object(&self, src_path: &str, dst_path: &str) -> VfsResult<ObjectStat>;
+    async fn rename_prefix(&self, old_prefix: &str, new_prefix: &str) -> VfsResult<u64>;
     async fn mkdir(&self, path: &str) -> VfsResult<ObjectStat>;
 }
 
@@ -102,6 +126,73 @@ struct InlineContentResponse {
     content: String,
     #[serde(default)]
     encoding: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PrefixRenameResponse {
+    #[serde(default)]
+    moved_count: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PatchObjectResponse {
+    size: u64,
+    #[serde(default)]
+    etag: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InitiateUploadResponse {
+    mode: String,
+    #[serde(default)]
+    put_url: Option<String>,
+    #[serde(default)]
+    upload_id: Option<String>,
+    #[serde(default)]
+    part_size: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct PresignPartsResponse {
+    urls: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CompleteUploadResponse {
+    #[serde(default)]
+    etag: Option<String>,
+    #[serde(default)]
+    size: u64,
+}
+
+fn read_file_window_zero_padded(file_path: &Path, offset: u64, len: usize) -> VfsResult<Bytes> {
+    let mut buf = vec![0u8; len];
+    if len == 0 {
+        return Ok(Bytes::new());
+    }
+    if let Ok(mut f) = OpenOptions::new().read(true).open(file_path) {
+        let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        if offset < file_len {
+            let to_read = ((file_len - offset) as usize).min(len);
+            f.seek(SeekFrom::Start(offset))
+                .map_err(|e| VfsError::Io(e.to_string()))?;
+            let mut filled = 0usize;
+            while filled < to_read {
+                let n = f
+                    .read(&mut buf[filled..to_read])
+                    .map_err(|e| VfsError::Io(e.to_string()))?;
+                if n == 0 {
+                    break;
+                }
+                filled += n;
+            }
+        }
+    }
+    Ok(Bytes::from(buf))
 }
 
 impl PlaneFsHttpBackend {
@@ -468,6 +559,218 @@ impl VfsBackend for PlaneFsHttpBackend {
         }
     }
 
+    async fn put_object_from_file(
+        &self,
+        path: &str,
+        file_path: &Path,
+        total_size: u64,
+        content_type: Option<&str>,
+    ) -> VfsResult<ObjectStat> {
+        let clean = path.trim_matches('/');
+        let ct = content_type.unwrap_or("application/octet-stream");
+
+        let init_resp = self
+            .client
+            .post(self.api_url("/uploads/initiate"))
+            .header(header::AUTHORIZATION, self.auth_header())
+            .json(&json!({
+                "bucket": self.bucket,
+                "key": clean,
+                "contentType": ct,
+                "size": total_size
+            }))
+            .send()
+            .await
+            .map_err(|e| VfsError::Backend(format!("uploads/initiate failed: {e}")))?;
+        let init_resp = Self::check_status(init_resp).await?;
+        let init: InitiateUploadResponse = init_resp
+            .json()
+            .await
+            .map_err(|e| VfsError::Backend(format!("invalid uploads/initiate JSON: {e}")))?;
+
+        if init.mode == "single" {
+            let payload = read_file_window_zero_padded(file_path, 0, total_size as usize)?;
+            if let Some(put_url) = init.put_url {
+                let resp = self
+                    .client
+                    .put(&put_url)
+                    .header(header::CONTENT_TYPE, ct)
+                    .body(payload)
+                    .send()
+                    .await
+                    .map_err(|e| VfsError::Backend(format!("single presigned PUT failed: {e}")))?;
+                let resp = Self::check_status(resp).await?;
+                let etag = resp
+                    .headers()
+                    .get(header::ETAG)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                return Ok(ObjectStat {
+                    path: clean.to_string(),
+                    kind: EntryKind::RegularFile,
+                    size: total_size,
+                    mtime: Timestamp::now(),
+                    etag,
+                    content_type: Some(ct.to_string()),
+                });
+            }
+            return self.put_object(clean, payload, Some(ct)).await;
+        }
+
+        // Streaming constant-RAM S3 Multipart Upload for large / multi-GB files!
+        let upload_id = init.upload_id.ok_or_else(|| {
+            VfsError::Backend("uploads/initiate returned multipart mode without uploadId".into())
+        })?;
+        let part_size = init.part_size.max(5 * 1024 * 1024);
+        let total_parts = total_size.div_ceil(part_size).max(1);
+
+        let upload_result: VfsResult<ObjectStat> = async {
+            let mut completed_parts: Vec<serde_json::Value> =
+                Vec::with_capacity(total_parts as usize);
+            let mut part_num: u64 = 1;
+            const PRESIGN_BATCH: u64 = 16;
+
+            while part_num <= total_parts {
+                let batch_end = (part_num + PRESIGN_BATCH - 1).min(total_parts);
+                let part_numbers: Vec<u64> = (part_num..=batch_end).collect();
+
+                let ps_resp = self
+                    .client
+                    .post(self.api_url("/uploads/presign-parts"))
+                    .header(header::AUTHORIZATION, self.auth_header())
+                    .json(&json!({
+                        "bucket": self.bucket,
+                        "key": clean,
+                        "uploadId": upload_id,
+                        "partNumbers": part_numbers
+                    }))
+                    .send()
+                    .await
+                    .map_err(|e| VfsError::Backend(format!("uploads/presign-parts failed: {e}")))?;
+                let ps_resp = Self::check_status(ps_resp).await?;
+                let ps: PresignPartsResponse = ps_resp.json().await.map_err(|e| {
+                    VfsError::Backend(format!("invalid uploads/presign-parts JSON: {e}"))
+                })?;
+
+                for pn in part_num..=batch_end {
+                    let offset = (pn - 1) * part_size;
+                    let len = (total_size.saturating_sub(offset)).min(part_size) as usize;
+                    let chunk = read_file_window_zero_padded(file_path, offset, len)?;
+                    let part_url = ps.urls.get(&pn.to_string()).ok_or_else(|| {
+                        VfsError::Backend(format!("missing presigned URL for part {pn}"))
+                    })?;
+
+                    let put_resp = self
+                        .client
+                        .put(part_url)
+                        .body(chunk)
+                        .send()
+                        .await
+                        .map_err(|e| VfsError::Backend(format!("multipart part {pn} PUT failed: {e}")))?;
+                    let put_resp = Self::check_status(put_resp).await?;
+                    let etag = put_resp
+                        .headers()
+                        .get(header::ETAG)
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| s.trim_matches('"').to_string())
+                        .ok_or_else(|| {
+                            VfsError::Backend(format!("missing ETag on uploaded part {pn}"))
+                        })?;
+                    completed_parts.push(json!({ "partNumber": pn, "etag": etag }));
+                }
+                part_num = batch_end + 1;
+            }
+
+            let comp_resp = self
+                .client
+                .post(self.api_url("/uploads/complete"))
+                .header(header::AUTHORIZATION, self.auth_header())
+                .json(&json!({
+                    "bucket": self.bucket,
+                    "uploadId": upload_id,
+                    "parts": completed_parts
+                }))
+                .send()
+                .await
+                .map_err(|e| VfsError::Backend(format!("uploads/complete failed: {e}")))?;
+            let comp_resp = Self::check_status(comp_resp).await?;
+            let comp: CompleteUploadResponse = comp_resp
+                .json()
+                .await
+                .map_err(|e| VfsError::Backend(format!("invalid uploads/complete JSON: {e}")))?;
+
+            Ok(ObjectStat {
+                path: clean.to_string(),
+                kind: EntryKind::RegularFile,
+                size: if comp.size > 0 { comp.size } else { total_size },
+                mtime: Timestamp::now(),
+                etag: comp.etag,
+                content_type: Some(ct.to_string()),
+            })
+        }
+        .await;
+
+        if upload_result.is_err() {
+            let _ = self
+                .client
+                .post(self.api_url("/uploads/abort"))
+                .header(header::AUTHORIZATION, self.auth_header())
+                .json(&json!({
+                    "bucket": self.bucket,
+                    "uploadId": upload_id
+                }))
+                .send()
+                .await;
+        }
+        upload_result
+    }
+
+    async fn patch_object(
+        &self,
+        path: &str,
+        new_size: u64,
+        patches: Vec<ByteRangePatch>,
+        content_type: Option<&str>,
+    ) -> VfsResult<ObjectStat> {
+        let clean = path.trim_matches('/');
+        let encoded_patches: Vec<serde_json::Value> = patches
+            .iter()
+            .map(|p| {
+                json!({
+                    "offset": p.offset,
+                    "dataBase64": base64::engine::general_purpose::STANDARD.encode(&p.data)
+                })
+            })
+            .collect();
+
+        let resp = self
+            .client
+            .post(self.api_url(&format!("/buckets/{}/object-patch", self.bucket)))
+            .header(header::AUTHORIZATION, self.auth_header())
+            .json(&json!({
+                "key": clean,
+                "newSize": new_size,
+                "patches": encoded_patches,
+                "contentType": content_type
+            }))
+            .send()
+            .await
+            .map_err(|e| VfsError::Backend(format!("patch_object failed: {e}")))?;
+        let resp = Self::check_status(resp).await?;
+        let parsed: PatchObjectResponse = resp
+            .json()
+            .await
+            .map_err(|e| VfsError::Backend(format!("invalid patch_object JSON: {e}")))?;
+        Ok(ObjectStat {
+            path: clean.to_string(),
+            kind: EntryKind::RegularFile,
+            size: parsed.size,
+            mtime: Timestamp::now(),
+            etag: parsed.etag,
+            content_type: content_type.map(str::to_string),
+        })
+    }
+
     async fn delete_object(&self, path: &str) -> VfsResult<()> {
         let clean = path.trim_matches('/');
         let resp = self
@@ -499,6 +802,29 @@ impl VfsBackend for PlaneFsHttpBackend {
             .map_err(|e| VfsError::Backend(format!("copy_object failed: {e}")))?;
         let _ = Self::check_status(resp).await?;
         self.stat(dst).await
+    }
+
+    async fn rename_prefix(&self, old_prefix: &str, new_prefix: &str) -> VfsResult<u64> {
+        let src = format!("{}/", old_prefix.trim_matches('/'));
+        let dst = format!("{}/", new_prefix.trim_matches('/'));
+        let resp = self
+            .client
+            .post(self.api_url(&format!("/buckets/{}/prefix-rename", self.bucket)))
+            .header(header::AUTHORIZATION, self.auth_header())
+            .json(&json!({
+                "sourcePrefix": src,
+                "destPrefix": dst,
+                "overwrite": true
+            }))
+            .send()
+            .await
+            .map_err(|e| VfsError::Backend(format!("rename_prefix failed: {e}")))?;
+        let resp = Self::check_status(resp).await?;
+        let parsed: PrefixRenameResponse = resp
+            .json()
+            .await
+            .map_err(|e| VfsError::Backend(format!("invalid rename_prefix JSON: {e}")))?;
+        Ok(parsed.moved_count)
     }
 
     async fn mkdir(&self, path: &str) -> VfsResult<ObjectStat> {
@@ -544,6 +870,14 @@ pub struct RecordedRead {
     pub len: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedPatch {
+    pub path: String,
+    pub new_size: u64,
+    pub patch_count: usize,
+    pub uploaded_bytes: u64,
+}
+
 #[derive(Default)]
 struct MemoryBackendInner {
     objects: BTreeMap<String, MemoryObject>,
@@ -552,6 +886,9 @@ struct MemoryBackendInner {
     rate_limit_retry_after: u64,
     persistent_rate_limit: Option<u64>,
     recorded_reads: Vec<RecordedRead>,
+    recorded_patches: Vec<RecordedPatch>,
+    recorded_prefix_renames: Vec<(String, String)>,
+    recorded_stream_puts: Vec<(String, u64)>,
 }
 
 #[derive(Clone, Default)]
@@ -583,6 +920,18 @@ impl MemoryVfsBackend {
 
     pub fn clear_recorded_reads(&self) {
         self.inner.write().unwrap().recorded_reads.clear();
+    }
+
+    pub fn recorded_patches(&self) -> Vec<RecordedPatch> {
+        self.inner.read().unwrap().recorded_patches.clone()
+    }
+
+    pub fn recorded_prefix_renames(&self) -> Vec<(String, String)> {
+        self.inner.read().unwrap().recorded_prefix_renames.clone()
+    }
+
+    pub fn recorded_stream_puts(&self) -> Vec<(String, u64)> {
+        self.inner.read().unwrap().recorded_stream_puts.clone()
     }
 
     pub fn put_sync(&self, path: &str, data: impl Into<Bytes>) {
@@ -807,6 +1156,93 @@ impl VfsBackend for MemoryVfsBackend {
         })
     }
 
+    async fn put_object_from_file(
+        &self,
+        path: &str,
+        file_path: &Path,
+        total_size: u64,
+        content_type: Option<&str>,
+    ) -> VfsResult<ObjectStat> {
+        self.check_rate_limit()?;
+        let data = read_file_window_zero_padded(file_path, 0, total_size as usize)?;
+        {
+            let mut guard = self.inner.write().unwrap();
+            guard
+                .recorded_stream_puts
+                .push((path.trim_matches('/').to_string(), total_size));
+        }
+        self.put_object(path, data, content_type).await
+    }
+
+    async fn patch_object(
+        &self,
+        path: &str,
+        new_size: u64,
+        patches: Vec<ByteRangePatch>,
+        content_type: Option<&str>,
+    ) -> VfsResult<ObjectStat> {
+        self.check_rate_limit()?;
+        let clean = path.trim_matches('/').to_string();
+        if clean.is_empty() {
+            return Err(VfsError::InvalidArgument("empty object path".into()));
+        }
+        let mut guard = self.inner.write().unwrap();
+        let existing_bytes = guard
+            .objects
+            .get(&clean)
+            .map(|o| o.data.clone())
+            .unwrap_or_default();
+        let ct = content_type
+            .map(str::to_string)
+            .or_else(|| guard.objects.get(&clean).map(|o| o.content_type.clone()))
+            .unwrap_or_else(|| "application/octet-stream".to_string());
+
+        let mut out = vec![0u8; new_size as usize];
+        let copy_len = existing_bytes.len().min(out.len());
+        out[..copy_len].copy_from_slice(&existing_bytes[..copy_len]);
+
+        let mut uploaded_bytes = 0u64;
+        for p in &patches {
+            let start = p.offset as usize;
+            let end = start.saturating_add(p.data.len());
+            if end > out.len() {
+                return Err(VfsError::InvalidArgument(format!(
+                    "patch range {start}..{end} exceeds new_size {new_size}"
+                )));
+            }
+            out[start..end].copy_from_slice(&p.data);
+            uploaded_bytes = uploaded_bytes.saturating_add(p.data.len() as u64);
+        }
+
+        let now = Timestamp::now();
+        let etag = format!("\"{:016x}\"", crc32c::crc32c(&out));
+        let bytes = Bytes::from(out);
+        guard.recorded_patches.push(RecordedPatch {
+            path: clean.clone(),
+            new_size,
+            patch_count: patches.len(),
+            uploaded_bytes,
+        });
+        guard.objects.insert(
+            clean.clone(),
+            MemoryObject {
+                data: bytes,
+                kind: EntryKind::RegularFile,
+                mtime: now,
+                etag: etag.clone(),
+                content_type: ct.clone(),
+            },
+        );
+        Ok(ObjectStat {
+            path: clean,
+            kind: EntryKind::RegularFile,
+            size: new_size,
+            mtime: now,
+            etag: Some(etag),
+            content_type: Some(ct),
+        })
+    }
+
     async fn delete_object(&self, path: &str) -> VfsResult<()> {
         self.check_rate_limit()?;
         let clean = path.trim_matches('/');
@@ -839,6 +1275,63 @@ impl VfsBackend for MemoryVfsBackend {
         moved.mtime = now;
         guard.objects.insert(dst, moved);
         Ok(stat)
+    }
+
+    async fn rename_prefix(&self, old_prefix: &str, new_prefix: &str) -> VfsResult<u64> {
+        self.check_rate_limit()?;
+        let old_clean = old_prefix.trim_matches('/').to_string();
+        let new_clean = new_prefix.trim_matches('/').to_string();
+        if old_clean.is_empty() || new_clean.is_empty() {
+            return Err(VfsError::InvalidArgument("empty prefix".into()));
+        }
+        let old_slash = format!("{old_clean}/");
+        let new_slash = format!("{new_clean}/");
+
+        let mut guard = self.inner.write().unwrap();
+        let obj_keys: Vec<String> = guard
+            .objects
+            .keys()
+            .filter(|k| *k == &old_clean || k.starts_with(&old_slash))
+            .cloned()
+            .collect();
+        let dir_keys: Vec<String> = guard
+            .dirs
+            .iter()
+            .filter(|d| *d == &old_clean || d.starts_with(&old_slash))
+            .cloned()
+            .collect();
+
+        if obj_keys.is_empty() && dir_keys.is_empty() {
+            return Err(VfsError::NotFound(old_clean));
+        }
+
+        let mut moved_count = 0u64;
+        for k in obj_keys {
+            if let Some(obj) = guard.objects.remove(&k) {
+                let target = if k == old_clean {
+                    new_clean.clone()
+                } else {
+                    format!("{new_slash}{}", &k[old_slash.len()..])
+                };
+                guard.objects.insert(target, obj);
+                moved_count += 1;
+            }
+        }
+        for d in dir_keys {
+            guard.dirs.remove(&d);
+            let target = if d == old_clean {
+                new_clean.clone()
+            } else {
+                format!("{new_slash}{}", &d[old_slash.len()..])
+            };
+            guard.dirs.insert(target);
+            moved_count += 1;
+        }
+        guard.dirs.insert(new_clean.clone());
+        guard
+            .recorded_prefix_renames
+            .push((old_clean, new_clean));
+        Ok(moved_count)
     }
 
     async fn mkdir(&self, path: &str) -> VfsResult<ObjectStat> {
