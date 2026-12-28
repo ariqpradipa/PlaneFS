@@ -884,7 +884,10 @@ export function ObjectBrowserView({ bucket }: ObjectBrowserViewProps) {
 
       {/* Object Detail & Telegram Chunk Map Sheet */}
       <Sheet open={Boolean(inspectTarget)} onOpenChange={(o) => !o && setInspectTarget(null)}>
-        <SheetContent side="right" className="w-full p-0 sm:max-w-2xl">
+        <SheetContent
+          side="right"
+          className="w-full bg-background p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-2xl"
+        >
           <SheetHeader className="border-b px-5 py-4">
             <SheetTitle className="truncate pr-8 font-mono text-sm">{inspectTarget?.key}</SheetTitle>
             <SheetDescription className="text-xs">
@@ -995,7 +998,7 @@ export function ObjectBrowserView({ bucket }: ObjectBrowserViewProps) {
                         </AlertDescription>
                       </Alert>
                     ) : (
-                      <div className="overflow-hidden rounded-xl border">
+                      <div className="overflow-x-auto rounded-xl border">
                         <Table>
                           <TableHeader>
                             <TableRow>

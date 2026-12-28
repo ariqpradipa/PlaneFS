@@ -115,10 +115,10 @@ export function buildVpsProcessorCompose(jwksUrl: string): string {
 # zero-CPU-limit uploads, and 1 KiB exact Range seeking behind Cloudflare Free!
 services:
   telefs-engine:
-    image: ghcr.io/telefs/engine-rs:latest
+    image: ghcr.io/telefs/telefs-engine:latest
     restart: unless-stopped
     environment:
-      PORT: "8081"
+      PORT: "8080"
       RUST_LOG: "info,telefs_engine=debug"
       # Verifies short-lived EdDSA JWTs minted by Better Auth on your Control Plane
       TELEFS_JWKS_URL: "${jwksUrl}"
@@ -126,7 +126,7 @@ services:
       TELEGRAM_API_ID: "\${TELEGRAM_API_ID:-}"
       TELEGRAM_API_HASH: "\${TELEGRAM_API_HASH:-}"
     expose:
-      - "8081"
+      - "8080"
 
   cloudflared:
     image: cloudflare/cloudflared:latest
@@ -139,6 +139,6 @@ services:
 
 # Next steps:
 # 1. Point your Cloudflare Tunnel public hostname (e.g. https://engine-eu.yourdomain.com)
-#    to http://telefs-engine:8081 and protect it with a Cloudflare Access Service Token.
+#    to http://telefs-engine:8080 and protect it with a Cloudflare Access Service Token.
 # 2. Register https://engine-eu.yourdomain.com in TeleFS -> Super Admin -> Processor Nodes.`;
 }

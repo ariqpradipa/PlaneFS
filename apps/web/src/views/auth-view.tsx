@@ -62,6 +62,37 @@ export function AuthView({ mode, status, isAuthenticated, userEmail, onAuthSucce
   const rawQueryCode = (searchParams.get("user_code") || "").replace(/[^A-Za-z0-9]/g, "").toUpperCase().slice(0, 8);
   const [deviceCode, setDeviceCode] = React.useState(rawQueryCode);
   const [deviceDecision, setDeviceDecision] = React.useState<"idle" | "approved" | "denied">("idle");
+  const [deviceMeta, setDeviceMeta] = React.useState<{
+    code: string;
+    clientId?: string;
+    scope?: string;
+    status?: string;
+  } | null>(null);
+  const cleanDeviceCode = deviceCode.replace(/[^A-Za-z0-9]/g, "").toUpperCase();
+  const activeDeviceMeta = deviceMeta?.code === cleanDeviceCode ? deviceMeta : null;
+
+  React.useEffect(() => {
+    if (mode !== "device" || !isAuthenticated || deviceDecision !== "idle" || cleanDeviceCode.length < 8) {
+      return;
+    }
+    let cancelled = false;
+    void authClient
+      .device({ query: { user_code: cleanDeviceCode } })
+      .then((res) => {
+        if (cancelled) return;
+        if (!res.error && res.data) {
+          const d = res.data as { client_id?: string; scope?: string; status?: string };
+          setDeviceMeta({ code: cleanDeviceCode, clientId: d.client_id, scope: d.scope, status: d.status });
+          setErrorMsg(null);
+        }
+      })
+      .catch(() => {
+        // Defer explicit error surfacing to explicit submit action
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [mode, isAuthenticated, cleanDeviceCode, deviceDecision]);
 
   const handleSignIn = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -167,24 +198,23 @@ export function AuthView({ mode, status, isAuthenticated, userEmail, onAuthSucce
       setErrorMsg("Enter the full device code shown in your CLI terminal.");
       return;
     }
-    const formatted = clean.length === 8 ? `${clean.slice(0, 4)}-${clean.slice(4)}` : clean;
     setErrorMsg(null);
     setSubmitting(true);
     try {
+      // Better Auth v1.7+ requires claiming the code via GET /device?user_code=... while signed in first
+      const verifyRes = await authClient.device({ query: { user_code: clean } });
+      if (verifyRes.error) {
+        setErrorMsg(
+          verifyRes.error.error_description || verifyRes.error.statusText || "Invalid or expired device code"
+        );
+        return;
+      }
       const res = approve
-        ? await authClient.device.approve({ userCode: formatted })
-        : await authClient.device.deny({ userCode: formatted });
+        ? await authClient.device.approve({ userCode: clean })
+        : await authClient.device.deny({ userCode: clean });
       if (res.error) {
-        // Retry without hyphen if server stored raw code
-        const fallback = approve
-          ? await authClient.device.approve({ userCode: clean })
-          : await authClient.device.deny({ userCode: clean });
-        if (fallback.error) {
-          setErrorMsg(
-            fallback.error.error_description || res.error.error_description || "Device verification failed"
-          );
-          return;
-        }
+        setErrorMsg(res.error.error_description || res.error.statusText || "Device verification failed");
+        return;
       }
       setDeviceDecision(approve ? "approved" : "denied");
       toast.success(approve ? "CLI device authorized!" : "CLI device request denied.");
@@ -239,8 +269,20 @@ export function AuthView({ mode, status, isAuthenticated, userEmail, onAuthSucce
               </div>
             ) : (
               <>
-                <div className="rounded-lg border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
-                  Authorizing as <span className="font-medium text-foreground">{userEmail}</span>
+                <div className="space-y-1 rounded-lg border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+                  <div>
+                    Authorizing as <span className="font-medium text-foreground">{userEmail}</span>
+                  </div>
+                  {activeDeviceMeta?.clientId && (
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span>
+                        Client: <span className="font-mono text-foreground">{activeDeviceMeta.clientId}</span>
+                      </span>
+                      {activeDeviceMeta.scope && (
+                        <span className="font-mono text-muted-foreground">{activeDeviceMeta.scope}</span>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 {errorMsg && (
