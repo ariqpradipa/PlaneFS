@@ -59,3 +59,7 @@ bun apps/cli/src/index.ts import-meta --url https://new.example.com --in backup.
 ## Reverse Proxy (Virtual-Hosted S3 Buckets)
 
 Point both `storage.example.com` and `*.storage.example.com` to port `9000`, forwarding `Host`, `X-Forwarded-Proto`, and `X-Forwarded-For`, and disable proxy request buffering (`proxy_request_buffering off;` in Nginx) for streaming S3 uploads.
+
+---
+
+> **Disclaimer:** PlaneFS is an independent open-source project and is **not affiliated with or endorsed by Telegram**. Use at your own risk and maintain independent backups of critical data. See the root [`README.md`](../../README.md#disclaimer--use-at-your-own-risk) and [`LICENSE`](../../LICENSE).

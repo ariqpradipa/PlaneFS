@@ -1,0 +1,61 @@
+name: Bug Report
+description: Report a bug or compatibility issue in PlaneFS
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Please do **not** submit security vulnerabilities here—see `SECURITY.md` for private reporting.
+  - type: dropdown
+    id: deployment
+    attributes:
+      label: Deployment Profile
+      options:
+        - Cloudflare Workers Free (Zero-R2)
+        - Cloudflare Workers Free + Opt-In Micro-R2
+        - Cloudflare Workers Free + VPS Processor (cloudflared)
+        - Cloudflare Workers Paid (Containers)
+        - Self-Hosted Docker (SQLite / PostgreSQL)
+        - Local Development
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Area
+      options:
+        - S3 Data Plane (SigV4 / Multipart / Checksums)
+        - Media Streaming Gateway
+        - Management REST API / MCP Server
+        - Better Auth / RBAC / Organizations
+        - Cryptography (PFENC1 / PQC)
+        - Telegram Transport / Bot Pool
+        - Rust Engine (planefs-engine)
+        - Web Console UI
+        - CLI / Deploy Templates
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and any S3 client (`aws-cli`, `rclone`, `boto3`, etc.) or MCP client involved.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Configure ...
+        2. Run command ...
+        3. Observe error ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs / Error Output
+      description: Redact all bot tokens, secrets, and access keys before pasting!
+      render: shell

@@ -49,3 +49,7 @@ Visit `https://<your-worker-url>/_planefs/` to create the initial **Super Admin*
 ## Want 512 MiB+ Chunks, 1 KiB Range Seek & Thumbnails for $0/mo?
 
 Keep this Cloudflare Free Worker and attach any free/cheap VPS or homelab using [`deploy/vps-processor`](../vps-processor/README.md) over a free **Cloudflare Tunnel (`cloudflared`)** with **zero open ports**!
+
+---
+
+> **Disclaimer:** PlaneFS is an independent open-source project and is **not affiliated with or endorsed by Telegram**. Use at your own risk and maintain independent backups of critical data. See the root [`README.md`](../../README.md#disclaimer--use-at-your-own-risk) and [`LICENSE`](../../LICENSE).

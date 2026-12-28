@@ -1,0 +1,27 @@
+name: Feature Request
+description: Propose a new feature, S3 API enhancement, or deployment improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: Describe the workflow or limitation this feature addresses.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: How should this work across Cloudflare Workers (Free & Paid) and Self-Hosted Docker?
+    validations:
+      required: true
+  - type: checkboxes
+    id: constraints
+    attributes:
+      label: Architectural Alignment
+      options:
+        - label: Works without requiring Cloudflare R2 as primary storage
+        - label: Preserves zero-collision /_planefs/* routing
+        - label: Compatible with multi-tenant RBAC and secure-by-default posture

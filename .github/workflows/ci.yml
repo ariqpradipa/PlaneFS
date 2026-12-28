@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Typecheck, Lint, Build & Test (TS + Rust)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/engine-rs -> target
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck all TypeScript workspaces
+        run: pnpm typecheck
+
+      - name: Lint Web Console (zero warnings)
+        run: pnpm lint
+
+      - name: Build Web Console SPA
+        run: pnpm build:web
+
+      - name: Dry-run bundle Cloudflare Worker
+        run: pnpm build:worker
+
+      - name: Run Bun test suites (S3, Auth, Crypto, PQC, Streaming, MCP)
+        run: pnpm test
+
+      - name: Run Rust planefs-engine tests (deny warnings)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: pnpm test:rust

@@ -61,3 +61,7 @@ If you obtain a Telegram `API_ID` and `API_HASH` from [my.telegram.org](https://
    ```bash
    docker compose --profile local-bot-api up -d
    ```
+
+---
+
+> **Disclaimer:** PlaneFS is an independent open-source project and is **not affiliated with or endorsed by Telegram**. Use at your own risk and maintain independent backups of critical data. See the root [`README.md`](../../README.md#disclaimer--use-at-your-own-risk) and [`LICENSE`](../../LICENSE).

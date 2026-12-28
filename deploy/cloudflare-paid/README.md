@@ -41,3 +41,7 @@ To enable virtual-hosted S3 addressing (`https://my-bucket.storage.yourdomain.co
 
 1. Add both `storage.yourdomain.com` and `*.storage.yourdomain.com` as Worker routes on your Cloudflare zone.
 2. Set `S3 Public Endpoint` and toggle **Virtual-Hosted Style** inside **Settings -> Storage & S3** in the PlaneFS Admin Console.
+
+---
+
+> **Disclaimer:** PlaneFS is an independent open-source project and is **not affiliated with or endorsed by Telegram**. Use at your own risk and maintain independent backups of critical data. See the root [`README.md`](../../README.md#disclaimer--use-at-your-own-risk) and [`LICENSE`](../../LICENSE).

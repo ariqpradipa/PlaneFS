@@ -40,3 +40,7 @@ If you prefer configuring the lifecycle rule in the Cloudflare Dashboard (**R2 -
 - **Prefix:** `staging/`
 - **Action:** Delete uploaded objects after **1 day (24 hours)**
 - **Abort incomplete multipart uploads:** after **1 day**
+
+---
+
+> **Disclaimer:** PlaneFS is an independent open-source project and is **not affiliated with or endorsed by Telegram**. Use at your own risk and maintain independent backups of critical data. See the root [`README.md`](../../README.md#disclaimer--use-at-your-own-risk) and [`LICENSE`](../../LICENSE).
