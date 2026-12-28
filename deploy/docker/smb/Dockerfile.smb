@@ -1,0 +1,87 @@
+# syntax=docker/dockerfile:1.7
+# Multi-stage PlaneFS SMB 3.1.1 Sidecar (`planefs-mount` FUSE3 + hardened Samba 4.x)
+# Matching Debian Trixie builder & runtime ensures identical glibc and libfuse3 SONAME
+# alongside modern Samba 4.x (`vfs_fruit`, SMB 3.1.1 AES-GCM, optional SMB over QUIC).
+# Build context: repository root (`../..` from `deploy/docker/`).
+
+FROM rust:1-slim-trixie AS builder
+WORKDIR /usr/src/planefs-engine
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    pkg-config libfuse3-dev ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
+
+# Cache dependency compilation separately from source changes
+COPY apps/engine-rs/Cargo.toml apps/engine-rs/Cargo.lock* ./
+RUN mkdir -p src/bin && \
+    echo "fn main() {}" > src/main.rs && \
+    echo "" > src/lib.rs && \
+    awk ' \
+      /^\[\[bin\]\]/ { if (in_bin) { t=(path!=""?path:(name!=""?"src/bin/" name ".rs":"")); if (t!="") print t }; in_bin=1; name=""; path=""; next } \
+      /^\[/ { if (in_bin) { t=(path!=""?path:(name!=""?"src/bin/" name ".rs":"")); if (t!="") print t }; in_bin=0 } \
+      in_bin && /^[[:space:]]*name[[:space:]]*=/ { gsub(/.*=[[:space:]]*"|".*/, "", $0); name=$0 } \
+      in_bin && /^[[:space:]]*path[[:space:]]*=/ { gsub(/.*=[[:space:]]*"|".*/, "", $0); path=$0 } \
+      END { if (in_bin) { t=(path!=""?path:(name!=""?"src/bin/" name ".rs":"")); if (t!="") print t } } \
+    ' Cargo.toml | while IFS= read -r target; do \
+      mkdir -p "$(dirname "$target")" && echo "fn main() {}" > "$target"; \
+    done && \
+    cargo build --release --features fuse && \
+    rm -rf src
+
+# Build real `planefs-mount` FUSE3 binary
+COPY apps/engine-rs/src ./src
+RUN find src -type f -name '*.rs' -exec touch {} + && \
+    cargo build --release --features fuse --bin planefs-mount && \
+    strip target/release/planefs-mount
+
+FROM debian:trixie-slim AS runtime
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    samba samba-vfs-modules smbclient fuse3 python3 ca-certificates curl tini procps && \
+    rm -rf /var/lib/apt/lists/* && \
+    sed -i 's/^#[[:space:]]*user_allow_other/user_allow_other/' /etc/fuse.conf && \
+    (grep -q '^user_allow_other' /etc/fuse.conf 2>/dev/null || echo 'user_allow_other' >> /etc/fuse.conf) && \
+    chmod 0644 /etc/fuse.conf && \
+    mkdir -p /srv/planefs /var/cache/planefs-smb /var/lib/samba/private /var/log/samba /run/samba /etc/samba/tls && \
+    chmod 0755 /srv/planefs /var/cache/planefs-smb && \
+    chmod 0700 /var/lib/samba/private /etc/samba/tls
+
+COPY --from=builder /usr/src/planefs-engine/target/release/planefs-mount /usr/local/bin/planefs-mount
+COPY deploy/docker/smb/smb.conf.template /etc/samba/smb.conf.template
+COPY deploy/docker/smb/sync-smb.py /usr/local/bin/sync-smb.py
+COPY deploy/docker/smb/entrypoint.sh /usr/local/bin/entrypoint.sh
+
+RUN chmod 0755 /usr/local/bin/planefs-mount /usr/local/bin/sync-smb.py /usr/local/bin/entrypoint.sh && \
+    chmod 0644 /etc/samba/smb.conf.template
+
+ENV PLANEFS_SMB_WORKGROUP=PLANEFS \
+    PLANEFS_SMB_SERVER_STRING="PlaneFS SMB 3.1.1 Gateway" \
+    PLANEFS_SMB_MIN_PROTOCOL=SMB3_00 \
+    PLANEFS_SMB_ENCRYPT=required \
+    PLANEFS_SMB_PORTS="445 1445" \
+    PLANEFS_SMB_VETO_FILES="/._*/.DS_Store/Thumbs.db/desktop.ini/" \
+    PLANEFS_SMB_LOG_LEVEL=1 \
+    PLANEFS_SMB_QUIC=0 \
+    PLANEFS_SMB_TLS_CERT=/etc/samba/tls/server.crt \
+    PLANEFS_SMB_TLS_KEY=/etc/samba/tls/server.key \
+    PLANEFS_SMB_TLS_CA=/etc/samba/tls/ca.crt \
+    PLANEFS_SMB_SYNC_INTERVAL=15 \
+    PLANEFS_SMB_MOUNT_ROOT=/srv/planefs \
+    PLANEFS_SMB_CACHE_DIR=/var/cache/planefs-smb \
+    PLANEFS_SMB_SHARES_CONF=/etc/samba/shares.conf \
+    PLANEFS_SMB_STATE_FILE=/var/lib/samba/planefs-sync-state.json \
+    PLANEFS_API_URL=http://planefs:9000
+
+# 445/tcp: Standard SMB3
+# 1445/tcp: Alternate SMB3 port (ISP/VPN/non-root port forwarding)
+# 443/udp: Optional SMB over QUIC (requires PLANEFS_SMB_QUIC=1 + host kernel quic.ko)
+EXPOSE 445/tcp 1445/tcp 443/udp
+VOLUME ["/var/cache/planefs-smb", "/var/lib/samba"]
+
+# Verifies `smbd` is alive and completes an SMB3 handshake on the first configured port.
+# Anonymous rejection (`NT_STATUS_ACCESS_DENIED` / `NT_STATUS_LOGON_FAILURE`) is expected
+# under hardened `restrict anonymous = 2` and confirms smbd is actively serving SMB3.
+HEALTHCHECK --interval=20s --timeout=5s --start-period=15s --retries=3 \
+  CMD sh -c 'pgrep -x smbd >/dev/null && port=$(printf "%s" "${PLANEFS_SMB_PORTS:-445}" | awk "{print \$1}") && (smbclient -L //127.0.0.1 -p "$port" -N -t 3 2>&1 | grep -Eq "Sharename|NT_STATUS_(ACCESS_DENIED|LOGON_FAILURE|ACCOUNT_DISABLED|NOT_SUPPORTED)")'
+
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/entrypoint.sh"]

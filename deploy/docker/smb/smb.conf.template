@@ -1,0 +1,77 @@
+# PlaneFS Hardened Enterprise SMB 3.1.1 Configuration Template
+# Rendered to /etc/samba/smb.conf on startup by /usr/local/bin/entrypoint.sh.
+# Dynamic per-bucket shares are generated atomically in ${PLANEFS_SMB_SHARES_CONF} by sync-smb.py.
+
+[global]
+    workgroup = ${PLANEFS_SMB_WORKGROUP}
+    server string = ${PLANEFS_SMB_SERVER_STRING}
+    server role = standalone server
+    security = user
+    passdb backend = tdbsam
+
+    # ── Protocol, Signing & Encryption Hardening (Windows 11 24H2 compliant) ──
+    server min protocol = ${PLANEFS_SMB_MIN_PROTOCOL}
+    server max protocol = SMB3
+    server signing = mandatory
+    smb encrypt = ${PLANEFS_SMB_ENCRYPT}
+    smb ports = ${PLANEFS_SMB_PORTS}
+
+    # ── Authentication & Surface-Area Hardening ──
+    ntlm auth = ntlmv2-only
+    lanman auth = no
+    raw NTLMv2 auth = no
+    restrict anonymous = 2
+    map to guest = never
+    guest ok = no
+    disable netbios = yes
+    dns proxy = no
+    multicast dns register = no
+    usershare max shares = 0
+    obey pam restrictions = no
+    pam password change = no
+    unix password sync = no
+
+    # Disable legacy CUPS / print spooler attack surface
+    load printers = no
+    printing = bsd
+    printcap name = /dev/null
+    disable spoolss = yes
+
+    # ── Container-Safe I/O & Symlink Confinement ──
+    # sendfile must be off for encrypted SMB3 + FUSE mounts
+    use sendfile = no
+    aio read size = 1
+    aio write size = 1
+    follow symlinks = yes
+    wide links = no
+    unix extensions = no
+
+    # ── macOS Finder & iOS 18+ Files Hardened Stack ──
+    # Declared in [global] so Apple AAPL negotiates on the very first TREE_CONNECT.
+    # VFS order MUST be `catia fruit streams_xattr` per vfs_fruit(8).
+    ea support = yes
+    store dos attributes = yes
+    vfs objects = catia fruit streams_xattr
+    fruit:aapl = yes
+    fruit:metadata = stream
+    fruit:resource = file
+    fruit:nfs_aces = no
+    fruit:wipe_intentionally_left_blank_rfork = yes
+    fruit:delete_empty_adfiles = yes
+    fruit:veto_appledouble = no
+    catia:mappings = 0x3a:0xf7,0x22:0xa8,0x2a:0xa4,0x3f:0xbf,0x5c:0xff,0x3c:0xab,0x3e:0xbb,0x7c:0xa6
+
+    # ── Veto Junk Files (configurable via PLANEFS_SMB_VETO_FILES) ──
+    # Note: remove `/._*` from PLANEFS_SMB_VETO_FILES if preserving AppleDouble resource forks.
+    veto files = ${PLANEFS_SMB_VETO_FILES}
+    delete veto files = yes
+
+    # ── Logging (smbd runs foreground with --debug-stdout for container logs) ──
+    log level = ${PLANEFS_SMB_LOG_LEVEL}
+    max log size = 5120
+
+    # ── Optional SMB over QUIC (UDP 443; requires PLANEFS_SMB_QUIC=1 + host kernel quic.ko) ──
+${PLANEFS_SMB_QUIC_BLOCK}
+
+    # ── Dynamically Managed PlaneFS Shares ──
+    include = ${PLANEFS_SMB_SHARES_CONF}

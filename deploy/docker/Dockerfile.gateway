@@ -1,0 +1,79 @@
+# syntax=docker/dockerfile:1.7
+# Multi-stage Rust `planefs-gateway` (NFSv3 + RFC 9289 TLS, optional PORTMAP, iSCSI Target)
+# and `planefs-mount` (FUSE3 client) minimal Debian bookworm-slim image.
+# Build context: repository root (`../..` from `deploy/docker/`).
+
+FROM rust:1-slim-bookworm AS builder
+WORKDIR /usr/src/planefs-engine
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    pkg-config libfuse3-dev ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
+
+# Cache dependency compilation separately from source changes
+COPY apps/engine-rs/Cargo.toml apps/engine-rs/Cargo.lock* ./
+RUN mkdir -p src/bin && \
+    echo "fn main() {}" > src/main.rs && \
+    echo "" > src/lib.rs && \
+    awk ' \
+      /^\[\[bin\]\]/ { if (in_bin) { t=(path!=""?path:(name!=""?"src/bin/" name ".rs":"")); if (t!="") print t }; in_bin=1; name=""; path=""; next } \
+      /^\[/ { if (in_bin) { t=(path!=""?path:(name!=""?"src/bin/" name ".rs":"")); if (t!="") print t }; in_bin=0 } \
+      in_bin && /^[[:space:]]*name[[:space:]]*=/ { gsub(/.*=[[:space:]]*"|".*/, "", $0); name=$0 } \
+      in_bin && /^[[:space:]]*path[[:space:]]*=/ { gsub(/.*=[[:space:]]*"|".*/, "", $0); path=$0 } \
+      END { if (in_bin) { t=(path!=""?path:(name!=""?"src/bin/" name ".rs":"")); if (t!="") print t } } \
+    ' Cargo.toml | while IFS= read -r target; do \
+      mkdir -p "$(dirname "$target")" && echo "fn main() {}" > "$target"; \
+    done && \
+    cargo build --release --features fuse && \
+    rm -rf src
+
+# Build real `planefs-gateway` and `planefs-mount` release binaries with FUSE3 support
+COPY apps/engine-rs/src ./src
+RUN find src -type f -name '*.rs' -exec touch {} + && \
+    cargo build --release --features fuse --bin planefs-gateway --bin planefs-mount && \
+    strip target/release/planefs-gateway target/release/planefs-mount
+
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates curl fuse3 && \
+    rm -rf /var/lib/apt/lists/* && \
+    sed -i 's/^#[[:space:]]*user_allow_other/user_allow_other/' /etc/fuse.conf && \
+    (grep -q '^user_allow_other' /etc/fuse.conf 2>/dev/null || echo 'user_allow_other' >> /etc/fuse.conf) && \
+    chmod 0644 /etc/fuse.conf && \
+    groupadd --system planefs && \
+    useradd --system --gid planefs --no-create-home --shell /usr/sbin/nologin planefs && \
+    if getent group fuse >/dev/null 2>&1; then usermod -aG fuse planefs; fi && \
+    mkdir -p /var/lib/planefs/wal /var/lib/planefs/cache /var/lib/planefs/tls /mnt/planefs && \
+    chown -R planefs:planefs /var/lib/planefs /mnt/planefs && \
+    chmod 0750 /var/lib/planefs/wal /var/lib/planefs/cache /var/lib/planefs/tls
+
+COPY --from=builder /usr/src/planefs-engine/target/release/planefs-gateway /usr/local/bin/planefs-gateway
+COPY --from=builder /usr/src/planefs-engine/target/release/planefs-mount /usr/local/bin/planefs-mount
+RUN chmod 0755 /usr/local/bin/planefs-gateway /usr/local/bin/planefs-mount
+
+ENV PLANEFS_GATEWAY_HOST=0.0.0.0 \
+    PLANEFS_GATEWAY_HEALTH_PORT=8090 \
+    PLANEFS_NFS_PORT=2049 \
+    PLANEFS_PORTMAP_PORT=111 \
+    PLANEFS_ISCSI_PORT=3260 \
+    PLANEFS_ENABLE_NFS=true \
+    PLANEFS_ENABLE_PORTMAP=false \
+    PLANEFS_ENABLE_ISCSI=false \
+    PLANEFS_ISCSI_WAL_DIR=/var/lib/planefs/wal \
+    PLANEFS_GATEWAY_CACHE_DIR=/var/lib/planefs/cache \
+    RUST_LOG=planefs_gateway=info,planefs_engine=info
+
+USER planefs
+
+# 2049/tcp: NFSv3 + RFC 9289 TLS
+# 111/tcp & 111/udp: optional RFC 1833 PORTMAP
+# 3260/tcp: iSCSI Target (RFC 7143)
+# 8090/tcp: Gateway /health & /metrics
+EXPOSE 2049/tcp 111/tcp 111/udp 3260/tcp 8090/tcp
+VOLUME ["/var/lib/planefs/wal", "/var/lib/planefs/cache"]
+
+HEALTHCHECK --interval=20s --timeout=5s --start-period=10s --retries=3 \
+  CMD curl -fsS http://127.0.0.1:8090/health || exit 1
+
+ENTRYPOINT ["/usr/local/bin/planefs-gateway"]

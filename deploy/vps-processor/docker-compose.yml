@@ -1,6 +1,12 @@
 # PlaneFS External VPS Processor + Free Cloudflare Tunnel (`cloudflared`)
 # Attach any cheap/free VPS, Raspberry Pi, or homelab to a Cloudflare Workers Free ($0/mo)
 # PlaneFS control plane with ZERO open firewall ports!
+#
+# Optional Protocol Gateway Profiles (bind ONLY to loopback, private LAN, Tailscale, or WireGuard!):
+#   docker compose --profile nfs up -d        # NFSv3 + RFC 9289 TLS (planefs-gateway)
+#   docker compose --profile iscsi up -d      # iSCSI Target (planefs-gateway)
+#   docker compose --profile smb up -d        # Hardened SMB 3.1.1 sidecar (planefs-smb)
+#   docker compose --profile gateway up -d    # All gateways (NFSv3 + iSCSI + SMB 3.1.1)
 
 services:
   planefs-engine:
@@ -65,8 +71,110 @@ services:
     networks:
       - planefs_edge
 
+  # ============================================================================
+  # SECURITY NOTICE FOR VPS PROTOCOL GATEWAYS (NFSv3 / iSCSI / SMB 3.1.1)
+  # ============================================================================
+  # NEVER expose raw SMB (445/1445), NFS (2049/111), or iSCSI (3260) on public
+  # 0.0.0.0 WAN interfaces! Always set PLANEFS_GATEWAY_BIND_IP in `.env` to:
+  #   - 127.0.0.1 (safe default — local loopback / SSH tunnel only)
+  #   - Your Tailscale IP (e.g., 100.x.y.z)
+  #   - Your WireGuard or private LAN IP (e.g., 10.x.y.z / 192.168.x.y)
+  # ============================================================================
+
+  # Optional: Rust Protocol Gateway — NFSv3 (+ RFC 9289 TLS) & iSCSI Target
+  # Start with: docker compose --profile nfs up -d   (or --profile iscsi / --profile gateway)
+  planefs-gateway:
+    image: ${PLANEFS_GATEWAY_IMAGE:-ghcr.io/planefs/planefs-gateway:latest}
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.gateway
+    profiles: ["nfs", "iscsi", "gateway"]
+    restart: unless-stopped
+    ports:
+      # Bound to loopback by default; set PLANEFS_GATEWAY_BIND_IP to LAN/Tailscale/WireGuard IP
+      - "${PLANEFS_GATEWAY_BIND_IP:-127.0.0.1}:${PLANEFS_NFS_PORT:-2049}:2049/tcp"
+      - "${PLANEFS_GATEWAY_BIND_IP:-127.0.0.1}:${PLANEFS_ISCSI_PORT:-3260}:3260/tcp"
+      # Optional RFC 1833 PORTMAP (uncomment only if PLANEFS_ENABLE_PORTMAP=true and host rpcbind is off):
+      # - "${PLANEFS_GATEWAY_BIND_IP:-127.0.0.1}:111:111/tcp"
+      # - "${PLANEFS_GATEWAY_BIND_IP:-127.0.0.1}:111:111/udp"
+    expose:
+      - "8090"
+    environment:
+      PLANEFS_API_URL: "${PLANEFS_API_URL:-}"
+      PLANEFS_ENGINE_URL: "${PLANEFS_ENGINE_URL:-http://planefs-engine:8080}"
+      PLANEFS_GATEWAY_TOKEN: "${PLANEFS_GATEWAY_TOKEN:-}"
+      PLANEFS_GATEWAY_HOST: "0.0.0.0"
+      PLANEFS_GATEWAY_HEALTH_PORT: "8090"
+      PLANEFS_ENABLE_NFS: "${PLANEFS_ENABLE_NFS:-true}"
+      PLANEFS_NFS_PORT: "2049"
+      PLANEFS_ENABLE_PORTMAP: "${PLANEFS_ENABLE_PORTMAP:-false}"
+      PLANEFS_PORTMAP_PORT: "111"
+      PLANEFS_ENABLE_ISCSI: "${PLANEFS_ENABLE_ISCSI:-false}"
+      PLANEFS_ISCSI_PORT: "3260"
+      PLANEFS_ISCSI_WAL_DIR: "/var/lib/planefs/wal"
+      PLANEFS_GATEWAY_CACHE_DIR: "/var/lib/planefs/cache"
+      PLANEFS_NFS_TLS_CERT: "${PLANEFS_NFS_TLS_CERT:-}"
+      PLANEFS_NFS_TLS_KEY: "${PLANEFS_NFS_TLS_KEY:-}"
+      RUST_LOG: "${RUST_LOG:-planefs_gateway=info,planefs_engine=info}"
+    volumes:
+      - planefs_iscsi_wal:/var/lib/planefs/wal
+      - planefs_gateway_cache:/var/lib/planefs/cache
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8090/health"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - planefs_edge
+
+  # Optional: Hardened Enterprise SMB 3.1.1 Sidecar (Samba 4.x + planefs-mount FUSE3)
+  # Start with: docker compose --profile smb up -d   (or --profile gateway)
+  planefs-smb:
+    image: ${PLANEFS_SMB_IMAGE:-ghcr.io/planefs/planefs-smb:latest}
+    build:
+      context: ../..
+      dockerfile: deploy/docker/smb/Dockerfile.smb
+    profiles: ["smb", "gateway"]
+    restart: unless-stopped
+    ports:
+      # Bound to loopback by default; set PLANEFS_GATEWAY_BIND_IP to LAN/Tailscale/WireGuard IP
+      - "${PLANEFS_GATEWAY_BIND_IP:-127.0.0.1}:${PLANEFS_SMB_PORT:-445}:445/tcp"
+      - "${PLANEFS_GATEWAY_BIND_IP:-127.0.0.1}:${PLANEFS_SMB_ALT_PORT:-1445}:1445/tcp"
+      # Optional SMB over QUIC (uncomment when PLANEFS_SMB_QUIC=1 with TLS cert/key and host kernel quic.ko):
+      # - "${PLANEFS_GATEWAY_BIND_IP:-127.0.0.1}:${PLANEFS_SMB_QUIC_PORT:-443}:443/udp"
+    devices:
+      - /dev/fuse:/dev/fuse
+    cap_add:
+      - SYS_ADMIN # Strictly scoped to mounting /dev/fuse via planefs-mount
+    security_opt:
+      - apparmor:unconfined # Required on Debian/Ubuntu hosts for in-container FUSE3 mounts
+    environment:
+      PLANEFS_API_URL: "${PLANEFS_API_URL:-}"
+      PLANEFS_ENGINE_URL: "${PLANEFS_ENGINE_URL:-http://planefs-engine:8080}"
+      PLANEFS_GATEWAY_TOKEN: "${PLANEFS_GATEWAY_TOKEN:-}"
+      PLANEFS_SMB_WORKGROUP: "${PLANEFS_SMB_WORKGROUP:-PLANEFS}"
+      PLANEFS_SMB_MIN_PROTOCOL: "${PLANEFS_SMB_MIN_PROTOCOL:-SMB3_00}"
+      PLANEFS_SMB_ENCRYPT: "${PLANEFS_SMB_ENCRYPT:-required}"
+      PLANEFS_SMB_PORTS: "${PLANEFS_SMB_PORTS:-445 1445}"
+      PLANEFS_SMB_VETO_FILES: "${PLANEFS_SMB_VETO_FILES:-/._*/.DS_Store/Thumbs.db/desktop.ini/}"
+      PLANEFS_SMB_SYNC_INTERVAL: "${PLANEFS_SMB_SYNC_INTERVAL:-15}"
+      PLANEFS_SMB_QUIC: "${PLANEFS_SMB_QUIC:-0}"
+      PLANEFS_SMB_STATIC_BUNDLE: "${PLANEFS_SMB_STATIC_BUNDLE:-}"
+    volumes:
+      - planefs_smb_cache:/var/cache/planefs-smb
+      - planefs_smb_state:/var/lib/samba
+    networks:
+      - planefs_edge
+
 volumes:
   bot_api_data:
+  planefs_iscsi_wal:
+  planefs_gateway_cache:
+  planefs_smb_cache:
+  planefs_smb_state:
 
 networks:
   planefs_edge:
