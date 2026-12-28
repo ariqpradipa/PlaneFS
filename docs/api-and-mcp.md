@@ -1,12 +1,13 @@
-# API, Streaming & MCP Server Reference
+# API, WebDAV, Streaming & MCP Server Reference
 
-PlaneFS exposes four cohesive interfaces on the same host with zero route collisions:
+PlaneFS exposes five cohesive HTTP(S) interfaces on the same host with zero route collisions:
 
 | Interface | Mount Path | Auth Mechanism |
 | :--- | :--- | :--- |
 | **S3-Compatible Data Plane** | `/` (path-style or virtual-hosted) | AWS SigV4 (`PFSA*` keys), Presigned URLs, Presigned POST, Bucket Policies |
+| **Native WebDAV Server (Class 2)** | `/_planefs/dav/*` | HTTP Basic (`pfs_dav_*` gateway creds or `PFSA*` S3 keys), Bearer `pfs_mgmt_*`/`pfs_mcp_*`, Session Cookie |
 | **Media Streaming Gateway** | `/_planefs/stream/:bucket/*` | Better Auth session cookie, `pfs_mgmt_*` token, or HMAC `?token=` stream token |
-| **Management REST API** | `/_planefs/api/v1/*` | Better Auth session cookie, Bearer CLI token, or `pfs_mgmt_*` API key |
+| **Management & Gateway REST API** | `/_planefs/api/v1/*` | Better Auth session cookie, Bearer CLI token, or `pfs_mgmt_*` API key |
 | **Streamable HTTP MCP Server** | `/_planefs/mcp` | Scoped `pfs_mcp_*` Bearer token (`Authorization: Bearer pfs_mcp_...`) |
 
 ---
@@ -34,7 +35,26 @@ Supported S3 features include:
 
 ---
 
-## 2. Media Streaming Gateway (`/_planefs/stream/*`)
+## 2. Native WebDAV Server (`/_planefs/dav/*`)
+
+Runs natively across **all 4 deployment modes** (including **Cloudflare Workers Free `$0/mo`**) with zero VPS requirement.
+
+- **Methods Supported:** `OPTIONS`, `GET`, `HEAD`, `PUT`, `DELETE`, `PROPFIND`, `PROPPATCH`, `MKCOL`, `COPY`, `MOVE`, `LOCK`, `UNLOCK` (read-only credentials expose `DAV: 1` and `OPTIONS, GET, HEAD, PROPFIND`).
+- **Standards:** RFC 4918 Class 2 locking (`webdav_locks` table across D1/SQLite/PostgreSQL), RFC 4331 quotas (`quota-available-bytes`, `quota-used-bytes`), RFC 5397 (`current-user-principal`), RFC 8144 (`Prefer: return=minimal`), Win32 live properties, and Windows MiniRedir root `OPTIONS /` / `PROPFIND /` hooks.
+- **Security:** Rejects HTTP Basic Auth over non-loopback plain HTTP with `426 Upgrade Required`; enforces live Better Auth ban checks (`401`), IPv4/IPv6 CIDR allowlists (`403`), and bucket/prefix sandboxing.
+- **Streaming & Size Limits:** Unlimited movie playback via `HTTP 206` (`16 MiB` open-range sliding window on Cloudflare Free without VPS); `100 MiB` single-`PUT` cap on Cloudflare Free/Pro edge vs unlimited streaming `PUT` on Self-Hosted Docker.
+
+```bash
+# Test WebDAV discovery and bucket listing with a scoped pfs_dav_* credential
+curl -i -u "pfs_dav_YOUR_USER:YOUR_SECRET" -X PROPFIND -H "Depth: 1" \
+  https://storage.example.com/_planefs/dav/media-vault/
+```
+
+See [`docs/protocols.md`](protocols.md#2-webdav-_planefsdav--rfc-4918-class-2--rfc-4331) for macOS Finder, Windows Explorer, Linux `davfs2`, Infuse/VLC/Kodi, Obsidian/Joplin/Zotero, and Cloudflare WAF configuration.
+
+---
+
+## 3. Media Streaming Gateway (`/_planefs/stream/*`)
 
 Generate a short-lived HMAC-signed playback URL via `POST /_planefs/api/v1/objects/stream-url` (or MCP tool `planefs_create_stream_url`):
 
@@ -49,7 +69,7 @@ Returned stream URLs work directly in `<video>`, `<audio>`, `<img>`, `<iframe sr
 
 ---
 
-## 3. Management REST API & OpenAPI 3.1
+## 4. Management & Multi-Protocol Gateway REST API (`/api/v1/*`)
 
 Discover the live machine-readable OpenAPI 3.1 schema at:
 
@@ -61,15 +81,38 @@ curl -s https://storage.example.com/_planefs/api/v1/openapi.json | jq .
 
 | Scope Tier | Capabilities | Boundary Enforcement |
 | :--- | :--- | :--- |
-| **`instance_admin`** | Full instance control: manage users/roles/bans, all workspaces, Telegram bot pools & channels, processor nodes, global settings, KEK rotation, GC/DR snapshots, audit verification, and storage operations. | Requires active Super Admin user (`role === "admin"`). |
-| **`workspace_admin`** | Scoped strictly to a single pinned Organization workspace: manage workspace buckets, objects, members, roles, invitations, workspace S3 keys, audit logs, and member tokens. | Token-pinned `organizationId` cannot be overridden via `x-planefs-workspace` header; fails closed if user loses org admin/owner role. |
-| **`member`** | Day-to-day storage automation: list/upload/read/copy/delete objects, create presigned & streaming URLs, verify integrity. Supports optional `allowedBuckets`, `allowedPrefixes`, fine-grained `permissions`, and `readOnly: true`. | Strictly restricted to authorized workspace and optional bucket/prefix sandbox. |
+| **`instance_admin`** | Full instance control: manage users/roles/bans, all workspaces, Telegram bot pools & channels, processor nodes, daemon gateway `sync-bundle`, global settings, KEK rotation, GC/DR snapshots, audit verification, and storage operations. | Requires active Super Admin user (`role === "admin"`). |
+| **`workspace_admin`** | Scoped strictly to a single pinned Organization workspace: manage workspace buckets, objects, members, roles, invitations, workspace S3 keys, multi-protocol gateway credentials/exports/LUNs, audit logs, and member tokens. | Token-pinned `organizationId` cannot be overridden via `x-planefs-workspace` header; fails closed if user loses org admin/owner role. |
+| **`member`** | Day-to-day storage automation: list/upload/read/copy/delete objects, create presigned & streaming URLs, verify integrity, inspect gateway protocol summary. Supports optional `allowedBuckets`, `allowedPrefixes`, fine-grained `permissions`, and `readOnly: true`. | Strictly restricted to authorized workspace and optional bucket/prefix sandbox. |
 
-> **Live Revocation:** Every Management API and MCP request re-checks the backing user's live ban status, instance role, and organization membership in the database—banning or demoting a user invalidates active tokens immediately.
+> **Live Revocation:** Every Management API, WebDAV, Gateway Sync, and MCP request re-checks the backing user's live ban status, instance role, and organization membership in the database—banning or demoting a user invalidates active tokens and gateway credentials immediately.
+
+### Multi-Protocol Gateway REST Endpoints (`/_planefs/api/v1/gateways/*`)
+
+| Method & Path | Minimum Tier / Permission | Description |
+| :--- | :--- | :--- |
+| `GET /_planefs/api/v1/gateways/summary` | `member` (`gateway:read`) | Deployment-profile-aware availability matrix (`fuse`, `webdav`, `nfs`, `smb`, `iscsi`) and scoped counts of credentials, NFS exports, iSCSI LUNs, and CoW snapshots. |
+| `GET /_planefs/api/v1/gateways/credentials` | `workspace_admin` (`gateway:read`) | List scoped credentials (`?kind=webdav\|smb\|iscsi_chap\|nfs_mtls&includeRevoked=true`). Never exposes wrapped secrets or NT hashes. |
+| `POST /_planefs/api/v1/gateways/credentials` | `workspace_admin` (`gateway:manage`) | Create a credential (`webdav`, `smb`, `iscsi_chap`, `nfs_mtls`). Returns one-time secret(s) once; persists only `pfk2`-wrapped verifier / NT hash / Mutual CHAP JSON (or SHA-256 fingerprint for `nfs_mtls`). |
+| `PATCH /_planefs/api/v1/gateways/credentials/:id` | `workspace_admin` (`gateway:manage`) | Update credential `label`, `enabled`, `readOnly`, or `allowedCidrs`. |
+| `DELETE /_planefs/api/v1/gateways/credentials/:id` | `workspace_admin` (`gateway:manage`) | Soft-revoke a gateway credential immediately (stripped from daemon `sync-bundle` and WebDAV auth). |
+| `GET /_planefs/api/v1/gateways/sync-bundle` | `instance_admin` (`gateway:read`) | Daemon sync bundle consumed by `planefs-smb` and `planefs-gateway` containing live-ban-filtered decrypted SMB NT hashes, NFS mTLS clients, NFS exports, and iSCSI LUNs + Mutual CHAP secrets. |
+| `GET /_planefs/api/v1/gateways/nfs/exports` | `workspace_admin` (`gateway:read`) | List scoped NFS exports. |
+| `POST /_planefs/api/v1/gateways/nfs/exports` | `workspace_admin` (`gateway:manage`) | Create an NFS export bound to an authorized bucket/prefix (`squashMode`, `requireTls`, `portmapCompat`, `allowedCidrs`). |
+| `PATCH /_planefs/api/v1/gateways/nfs/exports/:id` | `workspace_admin` (`gateway:manage`) | Update an NFS export. |
+| `DELETE /_planefs/api/v1/gateways/nfs/exports/:id` | `workspace_admin` (`gateway:manage`) | Delete an NFS export. |
+| `GET /_planefs/api/v1/gateways/iscsi/luns` | `workspace_admin` (`gateway:read`) | List scoped iSCSI LUNs, active single-writer leases, and WAL telemetry. |
+| `POST /_planefs/api/v1/gateways/iscsi/luns` | `workspace_admin` (`gateway:manage`) | Create an iSCSI LUN (`>= 16 MiB`, auto-generates RFC 7143 IQN, enforces `walRequired` on RW LUNs, IQN & CIDR allowlists). |
+| `PATCH /_planefs/api/v1/gateways/iscsi/luns/:id` | `workspace_admin` (`gateway:manage`) | Update iSCSI LUN geometry, ACLs, or status. |
+| `DELETE /_planefs/api/v1/gateways/iscsi/luns/:id` | `workspace_admin` (`gateway:manage`) | Delete an iSCSI LUN and cascade-delete its snapshots. |
+| `GET /_planefs/api/v1/gateways/iscsi/luns/:id/snapshots` | `workspace_admin` (`gateway:read`) | List O(1) CoW snapshots for a LUN. |
+| `POST /_planefs/api/v1/gateways/iscsi/luns/:id/snapshots` | `workspace_admin` (`gateway:manage`) | Create an O(1) CoW snapshot and atomically increment `generation` (`N -> N+1`). |
+| `DELETE /_planefs/api/v1/gateways/iscsi/luns/:id/snapshots/:snapId` | `workspace_admin` (`gateway:manage`) | Delete an iSCSI snapshot. |
+| `POST /_planefs/api/v1/gateways/iscsi/luns/:id/lease` | `workspace_admin` (`gateway:manage`) | `acquire`, `renew`, or `release` an exclusive single-writer RW lease (`409 Conflict` on contention) and report WAL telemetry. |
 
 ---
 
-## 4. Scoped Streamable HTTP MCP Server (`/_planefs/mcp`)
+## 5. Scoped Streamable HTTP MCP Server (`/_planefs/mcp`)
 
 PlaneFS ships a native **Model Context Protocol (MCP)** server using Streamable HTTP JSON-RPC 2.0 at `/_planefs/mcp`. Tools advertised by `tools/list` and enforced by `tools/call` dynamically match the caller's token tier and sandbox.
 
@@ -90,6 +133,17 @@ PlaneFS ships a native **Model Context Protocol (MCP)** server using Streamable 
 
 ### Scoped Tool Matrix
 
-- **Member Tools (`member`+):** `planefs_whoami`, `planefs_list_buckets`, `planefs_list_objects`, `planefs_get_object_info`, `planefs_upload_object`, `planefs_read_object`, `planefs_copy_object`, `planefs_create_folder`, `planefs_update_object_metadata`, `planefs_delete_objects`, `planefs_create_presigned_url`, `planefs_create_stream_url`, `planefs_verify_object_integrity`.
-- **Workspace Admin Tools (`workspace_admin`+):** `planefs_get_workspace`, `planefs_create_bucket`, `planefs_update_bucket`, `planefs_delete_bucket`, `planefs_list_workspace_members`, `planefs_manage_workspace_member`, `planefs_list_s3_keys`, `planefs_create_s3_key`, `planefs_revoke_s3_key`, `planefs_list_tokens`, `planefs_create_token`, `planefs_revoke_token`, `planefs_list_audit_logs`.
+- **Member Tools (`member`+):** `planefs_whoami`, `planefs_list_buckets`, `planefs_list_objects`, `planefs_get_object_info`, `planefs_upload_object`, `planefs_read_object`, `planefs_copy_object`, `planefs_create_folder`, `planefs_update_object_metadata`, `planefs_delete_objects`, `planefs_create_presigned_url`, `planefs_create_stream_url`, `planefs_verify_object_integrity`, `planefs_get_gateway_summary`.
+- **Workspace Admin Tools (`workspace_admin`+):** `planefs_get_workspace`, `planefs_create_bucket`, `planefs_update_bucket`, `planefs_delete_bucket`, `planefs_list_workspace_members`, `planefs_manage_workspace_member`, `planefs_list_s3_keys`, `planefs_create_s3_key`, `planefs_revoke_s3_key`, `planefs_list_tokens`, `planefs_create_token`, `planefs_revoke_token`, `planefs_list_audit_logs`, `planefs_list_gateway_credentials`, `planefs_create_gateway_credential`, `planefs_revoke_gateway_credential`, `planefs_manage_nfs_exports`, `planefs_manage_iscsi_luns`.
 - **Instance Admin Tools (`instance_admin` only):** `planefs_get_system_status`, `planefs_update_system_settings`, `planefs_list_users`, `planefs_manage_user`, `planefs_list_workspaces`, `planefs_create_workspace`, `planefs_manage_quotas`, `planefs_list_telegram_pools`, `planefs_manage_telegram_pool`, `planefs_manage_processor_nodes`, `planefs_run_maintenance`.
+
+### Multi-Protocol Gateway MCP Tools
+
+| MCP Tool | Min Tier | Purpose |
+| :--- | :--- | :--- |
+| **`planefs_get_gateway_summary`** | `member` | Inspect deployment-profile availability for FUSE, WebDAV, NFS, SMB3, and iSCSI plus scoped resource counts. |
+| **`planefs_list_gateway_credentials`** | `workspace_admin` | List scoped `webdav`, `smb`, `iscsi_chap`, and `nfs_mtls` credentials (secrets never returned). |
+| **`planefs_create_gateway_credential`** | `workspace_admin` | Mint a scoped WebDAV, SMB3 (NT hash), iSCSI Mutual CHAP, or NFS mTLS credential bound to an authorized bucket/prefix and optional CIDRs. |
+| **`planefs_revoke_gateway_credential`** | `workspace_admin` | Immediately revoke a gateway credential (stripped from WebDAV auth and daemon sync bundles). |
+| **`planefs_manage_nfs_exports`** | `workspace_admin` | `list`, `create`, `update`, or `delete` workspace-scoped NFS exports (`exportPath`, `squashMode`, `requireTls`, `portmapCompat`, `allowedCidrs`). |
+| **`planefs_manage_iscsi_luns`** | `workspace_admin` | `list`, `create`, `update`, `delete`, `snapshot`, `list_snapshots`, or `delete_snapshot` on workspace-scoped iSCSI block LUNs (including O(1) CoW snapshots). |

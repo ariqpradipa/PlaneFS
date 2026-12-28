@@ -1,6 +1,17 @@
-# PlaneFS — Self-Hosted Docker Stack
+# PlaneFS — Self-Hosted Docker Stack (All 6 Protocols)
 
-Run the entire PlaneFS control plane, S3 API, Admin Console, and high-throughput Rust `planefs-engine` (with `ffmpeg` thumbnails & Reed-Solomon erasure coding) on any Linux server, NAS, or VPS.
+Run the entire PlaneFS control plane, S3 API, **native WebDAV (`/_planefs/dav/*`)**, Admin Console, high-throughput Rust `planefs-engine` (with `ffmpeg` thumbnails & Reed-Solomon erasure coding), and optional **NFSv3+TLS**, **SMB 3.1.1**, and **iSCSI** gateways on any Linux server, NAS, or VPS with zero Cloudflare dependency.
+
+## Supported Protocols on Self-Hosted Docker
+
+| Protocol | Availability | How to Enable |
+| :--- | :--- | :--- |
+| **S3 API / Media Stream / MCP** | **Native Out of the Box** | Included in base `docker compose up -d` (`:9000`). |
+| **WebDAV (`/_planefs/dav/*`)** | **Native Out of the Box** | Included in base stack (`:9000/_planefs/dav/`) with **unlimited streaming PUT** & playback! |
+| **FUSE (`planefs mount`)** | **Client-Side Native** | Run `planefs login` + `planefs mount <bucket> <dir>` from Linux, macOS, or Windows. |
+| **NFSv3 + RFC 9289 TLS (`:2049`)** | **Native (Opt-In Profile)** | `docker compose --profile nfs up -d` (`planefs-gateway`). |
+| **SMB 3.1.1 (`:445` / `:1445`)** | **Native (Opt-In Profile)** | `docker compose --profile smb up -d` (`planefs-smb`, requires `/dev/fuse`). |
+| **iSCSI Block Target (`:3260`)** | **Native (Opt-In Profile)** | `docker compose --profile iscsi up -d` (`planefs-gateway` + local NVMe/SSD WAL). |
 
 ## Quickstart (SQLite + Local LRU Cache + Rust Engine)
 
@@ -20,6 +31,43 @@ docker compose up -d --build
 # 3. Open the Admin Console & First-Run Setup Wizard
 open http://localhost:9000/_planefs/
 ```
+
+### Instant WebDAV & Local FUSE Quickstarts
+
+```bash
+# WebDAV (macOS Finder ⌘K, Windows Explorer over HTTPS, Infuse, VLC, Obsidian, davfs2):
+#   https://your-domain.example.com/_planefs/dav/<bucket>/
+#   (Local loopback testing: http://localhost:9000/_planefs/dav/<bucket>/)
+
+# Client-side FUSE / zero-kext macOS loopback mount:
+planefs login --url http://localhost:9000
+planefs mount media-vault ~/mnt/media
+```
+
+## Optional Multi-Protocol Gateway Profiles (NFSv3+TLS, SMB 3.1.1 & iSCSI)
+
+> [!CAUTION]
+> **Security & Durability Check Before Enabling Gateways:**
+> 1. **`PLANEFS_GATEWAY_BIND_IP`:** Defaults safely to `127.0.0.1`. Set it to your **private LAN**, **Tailscale (`100.x.y.z`)**, or **WireGuard (`10.x.y.z`)** IP in `.env` — **NEVER expose raw NFS (`2049`/`111`), SMB (`445`/`1445`), or iSCSI (`3260`) on public `0.0.0.0` WAN!**
+> 2. **Mandatory Local NVMe/SSD WAL for iSCSI:** Every Read-Write iSCSI LUN strictly requires persistent local NVMe/SSD storage mounted at `/var/lib/planefs/wal` (`planefs_iscsi_wal` volume) so `fdatasync` completes in `< 1 ms` and prevents 30s/60s initiator timeouts. Never back `planefs_iscsi_wal` with `tmpfs` or network storage!
+
+Set `PLANEFS_GATEWAY_BIND_IP` and `PLANEFS_GATEWAY_TOKEN` (minted in **Console -> Access & Keys** or **Gateways**) in `.env`, then launch the profiles you want:
+
+```bash
+# NFSv3 + RFC 9289 TLS (set PLANEFS_NFS_TLS_CERT / PLANEFS_NFS_TLS_KEY for TLS/mTLS)
+docker compose --profile nfs up -d
+
+# Hardened Enterprise SMB 3.1.1 (Windows 11 24H2 signing/encryption, macOS/iOS 18+ vfs_fruit)
+docker compose --profile smb up -d
+
+# iSCSI Block Target (set PLANEFS_ENABLE_ISCSI=true in .env; uses persistent NVMe volume planefs_iscsi_wal)
+docker compose --profile iscsi up -d
+
+# All Protocol Gateways together (NFSv3+TLS + SMB 3.1.1 + iSCSI)
+docker compose --profile gateway up -d
+```
+
+See **[`docs/protocols.md`](../../docs/protocols.md)** for full mount commands (Linux, macOS, Windows, iOS 18+, Proxmox, Kubernetes), TLS/mTLS & Mutual CHAP setup, and the iSCSI Workload Safety Matrix.
 
 ## Optional Production Profiles
 
@@ -56,9 +104,9 @@ bun apps/cli/src/index.ts export-meta --url https://old.example.com --out backup
 bun apps/cli/src/index.ts import-meta --url https://new.example.com --in backup.json
 ```
 
-## Reverse Proxy (Virtual-Hosted S3 Buckets)
+## Reverse Proxy (Virtual-Hosted S3 & WebDAV)
 
-Point both `storage.example.com` and `*.storage.example.com` to port `9000`, forwarding `Host`, `X-Forwarded-Proto`, and `X-Forwarded-For`, and disable proxy request buffering (`proxy_request_buffering off;` in Nginx) for streaming S3 uploads.
+Point both `storage.example.com` and `*.storage.example.com` to port `9000`, forwarding `Host`, `X-Forwarded-Proto`, and `X-Forwarded-For`, and disable proxy request buffering (`proxy_request_buffering off;` in Nginx) for streaming S3 and unlimited WebDAV `PUT` uploads.
 
 ---
 

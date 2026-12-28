@@ -2,21 +2,21 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.svg" />
-    <img alt="PlaneFS — S3-Compatible Object Storage for Telegram" src="assets/logo-dark.svg" height="68" />
+    <img alt="PlaneFS — Multi-Protocol Object, File & Block Storage for Telegram" src="assets/logo-dark.svg" height="68" />
   </picture>
 </p>
 
 <p align="left">
   <a href="LICENSE"><img alt="License: GPL-3.0" src="https://img.shields.io/badge/License-GPLv3-0284c7.svg?style=flat-square" /></a>
   <img alt="TypeScript + Rust" src="https://img.shields.io/badge/Stack-Hono%20TS%20%2B%20Rust-0ea5e9.svg?style=flat-square" />
-  <img alt="S3 Compatible" src="https://img.shields.io/badge/Protocol-S3%20SigV4%20%2B%20MCP-0369a1.svg?style=flat-square" />
+  <img alt="Multi-Protocol" src="https://img.shields.io/badge/Protocols-S3%20%7C%20WebDAV%20%7C%20FUSE%20%7C%20NFS%20%7C%20SMB3%20%7C%20iSCSI-0369a1.svg?style=flat-square" />
   <img alt="Post-Quantum Ready" src="https://img.shields.io/badge/Crypto-ML--KEM--768%20%2B%20PFENC1-10b981.svg?style=flat-square" />
   <img alt="Deployment" src="https://img.shields.io/badge/Deploy-Cloudflare%20Free%2FPaid%20%7C%20Docker-18181b.svg?style=flat-square" />
 </p>
 
-# PlaneFS — Enterprise S3-Compatible Object Storage for Telegram
+# PlaneFS — Enterprise Multi-Protocol Object, File & Block Storage for Telegram
 
-**PlaneFS** is an open-source, **multi-user, multi-tenant, S3-compatible** object storage platform that uses your own **Telegram private channels** as the authoritative durable storage tier. Built from a **single unified codebase**, it runs identically on **Cloudflare Workers (Free & Paid)**, **Cloudflare Free + External VPS Processor (`cloudflared`)**, and **Self-Hosted Docker**, powered by **Hono TypeScript**, **Better Auth**, **NIST Post-Quantum Cryptography (`ML-KEM-768` + `ML-DSA-65`)**, an optional **Rust (`planefs-engine`)** streaming processor, a **Scoped Streamable HTTP MCP Server**, and a **100% shadcn/ui (Base UI)** management console.
+**PlaneFS** is an open-source, **multi-user, multi-tenant, S3-compatible** and **multi-protocol** storage platform (**S3, WebDAV, FUSE, NFSv3+TLS, SMB 3.1.1, and iSCSI**) that uses your own **Telegram private channels** as the authoritative durable storage tier. Built from a **single unified codebase**, it runs identically on **Cloudflare Workers (Free & Paid)**, **Cloudflare Free + External VPS Processor (`cloudflared`)**, and **Self-Hosted Docker**, powered by **Hono TypeScript**, **Better Auth**, **NIST Post-Quantum Cryptography (`ML-KEM-768` + `ML-DSA-65`)**, optional **Rust (`planefs-engine`, `planefs-gateway`, `planefs-mount`)** & **hardened SMB 3.1.1 (`planefs-smb`)** daemons, a **Scoped Streamable HTTP MCP Server**, and a **100% shadcn/ui (Base UI)** management console.
 
 > [!IMPORTANT]
 > **Independent Project — Not Affiliated with Telegram:** PlaneFS is an independent, community open-source project and is **not affiliated with, endorsed by, sponsored by, or officially connected to Telegram FZ-LLC or Telegram Messenger Inc.** Use strictly at your own risk—see the [Disclaimer & Risk Notice](#disclaimer--use-at-your-own-risk) below.
@@ -32,7 +32,10 @@
 ![PlaneFS Virtualized S3 Object Explorer](assets/screenshots/object-browser.png)
 
 <details>
-<summary><strong>More Console Screenshots (Scoped MCP Server & Split-Panel Authentication)</strong></summary>
+<summary><strong>More Console Screenshots (Protocol Gateways, Scoped MCP Server & Split-Panel Authentication)</strong></summary>
+
+#### Multi-Protocol Gateways (FUSE, WebDAV, NFSv3+TLS, SMB 3.1.1 & iSCSI Block LUNs)
+![PlaneFS Multi-Protocol Gateways Console](assets/screenshots/protocol-gateways.png)
 
 #### Access Keys, Three-Tier Scoped MCP Server & Management API
 ![PlaneFS Access Keys and Scoped MCP Server](assets/screenshots/access-mcp.png)
@@ -44,6 +47,21 @@
 
 ---
 
+## Multi-Protocol Support × Deployment Mode Matrix
+
+| Protocol | 1. Cloudflare Free Only ($0/mo) | 2. Cloudflare Free + VPS Processor | 3. Cloudflare Paid Pro ($5/mo+) | 4. Self-Hosted Docker / VPS |
+| :--- | :--- | :--- | :--- | :--- |
+| **S3 API / Media Stream / MCP** | **Native** *(HTTPS `443`)* | **Native** *(512 MiB–2 GiB chunks)* | **Native** *(Rust Container + KV + Micro-R2)* | **Native** *(unlimited streaming)* |
+| **WebDAV (`/_planefs/dav/*`)** | **Native** *(HTTPS; 100 MiB edge PUT cap, unlimited 4K movie playback)* | **Native** *(accelerated reads via VPS engine)* | **Native** *(100 MiB edge PUT cap, Container + Micro-R2 reads)* | **Native** *(unlimited streaming PUT & playback)* |
+| **FUSE (`planefs mount`)** | **Client-Side Native** *(HTTPS; Linux FUSE3, macOS zero-kext loopback, WinFsp)* | **Client-Side Native** *(accelerated reads via VPS engine)* | **Client-Side Native** *(accelerated reads via Container)* | **Client-Side Native** *(direct LAN/HTTPS)* |
+| **NFSv3 + RFC 9289 TLS (`:2049`)** | Requires VPS / LAN `planefs-gateway` | **Native on VPS** *(`--profile nfs`)* | Requires VPS / LAN sidecar *(not in CF Containers)* | **Native** *(`--profile nfs`)* |
+| **SMB 3.1.1 (`planefs-smb`, `:445`)** | Requires VPS / LAN `planefs-smb` | **Native on VPS** *(`--profile smb`)* | Requires VPS / LAN sidecar *(not in CF Containers)* | **Native** *(`--profile smb`)* |
+| **iSCSI Block Target (`:3260`)** | Requires VPS / Docker + local NVMe WAL | **Native on VPS** *(`--profile iscsi` + NVMe WAL)* | Requires VPS / LAN sidecar *(not in CF Containers)* | **Native** *(`--profile iscsi` + NVMe WAL)* |
+
+Read the complete protocol setup, client mount commands, security rules, and iSCSI workload safety guide in **[`docs/protocols.md`](docs/protocols.md)**.
+
+---
+
 ## Key Capabilities
 
 - **Full S3-Compatible Data Plane (Tier 1–3):**
@@ -51,6 +69,12 @@
   - **2025/2026 AWS SDK Default Checksums:** Native support for `STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER`, `STREAMING-UNSIGNED-PAYLOAD-TRAILER`, `CRC32`, `CRC32C`, `CRC64NVME`, `SHA1`, `SHA256`, `Content-MD5`, and algebraic `FULL_OBJECT`/`COMPOSITE` multipart checksum combination (`aws-cli`, `@aws-sdk/client-s3` v3, `boto3`, `rclone`, `restic`, `minio-mc`, `Cyberduck`, `Immich`, `Nextcloud`, `s3fs-fuse`).
   - **Multi-GB Sharding & O(1) Zero-Copy Operations:** Automatic chunk sharding for 10 GiB+ multipart uploads; zero-copy `CompleteMultipartUpload`, `CopyObject`, and `UploadPartCopy` (with byte ranges) with zero bytes re-uploaded to Telegram.
   - Bucket Versioning + DeleteMarkers, CORS, Tagging, Lifecycle rules, JSON Bucket Policies, Object Lock (WORM), Conditional Writes (`If-None-Match` / `If-Match`), `HEAD ?partNumber=N`, `416 Content-Range`, `304 Not Modified`, and Telegram `FloodWait` -> S3 `503 SlowDown`.
+- **Native Multi-Protocol Access (WebDAV, FUSE, NFSv3+TLS, SMB 3.1.1 & iSCSI):**
+  - **WebDAV (`/_planefs/dav/*`):** RFC 4918 Class 2 locking (`webdav_locks`), RFC 4331 quotas, `pfs_dav_*` + `PFSA*` + Bearer auth, Windows Explorer MiniRedir support, macOS Finder, Linux `davfs2`, Infuse/VLC/Kodi, Obsidian/Joplin/Zotero — works natively even on **Cloudflare Free ($0/mo)** with a 16 MiB open-range streaming window!
+  - **FUSE (`planefs mount`):** Client-side Rust daemon over HTTPS (works on all 4 modes!) with Linux FUSE3 + `FUSE_PASSTHROUGH`, zero-kext Apple Silicon macOS NFSv3 loopback, Windows WinFsp, sparse crash-recoverable WAL, and dual-cursor MP4 `moov` media prefetching.
+  - **NFSv3 + RFC 9289 TLS (`planefs-gateway`):** Single-port TCP `2049`, 46-byte HMAC-SHA256-128 stateless filehandles, `UNSTABLE -> COMMIT3`, `NFS3ERR_JUKEBOX` on `FloodWait`, TLS 1.3 / mTLS (`xprtsec=mtls`), and opt-in `PORTMAP :111`.
+  - **SMB 3.1.1 (`planefs-smb`):** Hardened Samba 4.x over FUSE3 with zero-plaintext `pfk2`-wrapped NT hash sync, instant Better Auth ban disconnection, Windows 11 24H2 mandatory signing/encryption, macOS `vfs_fruit`, iOS 18+ `fruit:nfs_aces = no`, alt TCP `1445`, and optional SMB over QUIC (UDP `443`).
+  - **iSCSI Block Storage (`planefs-gateway`):** Pure-Rust RFC 7143 + SBC-4 target with `64 KiB` virtual blocks mapped 1:1 to `PFENC1` frames, mandatory persistent local NVMe/SSD WAL (`fdatasync < 1 ms`), `UNMAP`/TRIM reclamation, O(1) CoW snapshots, Mutual CHAP, and exclusive single-writer fencing (`0x0207`).
 - **High-Speed Universal Media Streaming (S3 + `/_planefs/stream/*`):**
   - Arbitrary timestamp scrubbing (`HTTP 206 Partial Content`, `Accept-Ranges: bytes`, `If-Range`) across multi-chunk encrypted objects with partial-frame decryption and 3-chunk concurrent lookahead prefetch.
   - Cloudflare Workers Free open-range windowing (prevents memory/subrequest exhaustion on `Range: bytes=0-`), HLS/DASH playlist token rewriting, universal MIME detection (video, audio, images/RAW/HEIC, PDF, 3D models, fonts), and interactive Console media & image viewers.
@@ -60,55 +84,56 @@
   - **L2 Opt-In Micro-R2:** **Disabled by default** (zero credit card needed on Cloudflare Free); when opted in, strictly capped (`< 8 GiB`, inside R2's free tier) for ephemeral 24h staging & hot cache only.
   - **L3 Authoritative Telegram Channels:** Weighted multi-bot pools, SQLite Durable Object FloodWait coordination (`BotCoordinatorDO`), primary + replica failover, optional cross-channel Reed-Solomon `RS(k, m)` erasure coding, and signed DR manifest snapshots.
 - **Secure by Default & Post-Quantum Ready (`PFENC1` + NIST FIPS 203/204):**
-  - **Hybrid PQC Key Wrapping (`pfk2`):** `ML-KEM-768` + `AES-256-GCM` via `HKDF-SHA-512` wraps every Tenant TKEK, Object DEK, Telegram Bot Token, and S3 Secret Key.
+  - **Hybrid PQC Key Wrapping (`pfk2`):** `ML-KEM-768` + `AES-256-GCM` via `HKDF-SHA-512` wraps every Tenant TKEK, Object DEK, Telegram Bot Token, S3 Secret Key, WebDAV verifier, SMB NT hash, and iSCSI Mutual CHAP secret.
   - **Seekable AEAD Frames (`PFENC1`):** Fixed 64 KiB `AES-256-GCM` frames with context-bound AAD for O(1)-memory random-access decryption and instant zero-reupload KEK rotation.
   - **Tamper-Evident Audit Chain:** SHA-256 hash-chained audit logs and DR manifests signed with `ML-DSA-65`, plus fail-closed secret checks, CSRF origin enforcement, and SSRF guards.
 - **Multi-User & Multi-Tenant Auth (`Better Auth`):**
-  - Atomic first-user Super Admin bootstrap, 4 registration modes (`invite_only`, `closed`, `open` + Cloudflare Turnstile, `sso_only`), Organizations, Teams, Passkeys, 2FA TOTP, OAuth/OIDC (Telegram, GitHub, Google, Cloudflare Access), RFC 8628 CLI Device Flow (`planefs login`), and instant live ban/role revocation across sessions, S3 keys, and MCP tokens.
+  - Atomic first-user Super Admin bootstrap, 4 registration modes (`invite_only`, `closed`, `open` + Cloudflare Turnstile, `sso_only`), Organizations, Teams, Passkeys, 2FA TOTP, OAuth/OIDC (Telegram, GitHub, Google, Cloudflare Access), RFC 8628 CLI Device Flow (`planefs login`), and instant live ban/role revocation across sessions, S3 keys, WebDAV, SMB3, and MCP tokens.
 - **Management REST API & Scoped Streamable HTTP MCP Server:**
-  - Machine-readable OpenAPI 3.1 discovery (`/_planefs/api/v1/openapi.json`) and native Streamable HTTP MCP server (`/_planefs/mcp`) with strict zero-trust three-tier RBAC (**Instance Admin**, **Workspace Admin**, **Member / Read-Only**) and per-bucket/prefix sandboxing.
+  - Machine-readable OpenAPI 3.1 discovery (`/_planefs/api/v1/openapi.json`) and native Streamable HTTP MCP server (`/_planefs/mcp`) with strict zero-trust three-tier RBAC (**Instance Admin**, **Workspace Admin**, **Member / Read-Only**) and per-bucket/prefix sandboxing, including 6 dedicated multi-protocol gateway tools.
 - **100% shadcn/ui (Base UI) Console:**
-  - ESLint-enforced zero raw HTML controls, keyboard command palette (`⌘K`), virtualized object explorer, resumable multipart upload queue, Telegram Chunk Map inspector, and 6-client S3 config generator.
+  - ESLint-enforced zero raw HTML controls, keyboard command palette (`⌘K`), virtualized object explorer, resumable multipart upload queue, Telegram Chunk Map inspector, Multi-Protocol Gateway manager, and 6-client S3 config generator.
 
 ---
 
 ## Architecture
 
 ```text
-  S3 Clients (aws-cli, rclone, restic, apps)      AI Agents / Scripts         Web Operators
-                     │                                     │                         │
-                     ▼                                     ▼                         ▼
-         ┌───────────────────────────────────────────────────────────────────────────────────┐
-         │   PlaneFS Unified Edge / Server Core (@planefs/core — Hono TypeScript)            │
-         │   • S3 Data Plane (/*)               • Scoped MCP Server (/_planefs/mcp)          │
-         │   • Media Gateway (/_planefs/stream) • Management API + OpenAPI (/_planefs/api)   │
-         │   • Better Auth + 3-Tier RBAC        • 100% shadcn/ui Console (/_planefs/*)       │
-         │   • PFENC1 Seekable AEAD + ML-KEM-768 / ML-DSA-65 Post-Quantum Cryptography       │
-         └──────────────────────────┬───────────────────────────────────┬────────────────────┘
-                                    │                                   │ (Optional High-Throughput)
-                       Metadata & L0/L1/L2 Cache             ┌──────────▼────────────────────┐
-               ┌────────────────────┴────────────────┐       │ planefs-engine (Rust Sidecar) │
-               │ D1 / SQLite / Postgres + BotDO      │       │ • Single-subrequest assembly  │
-               │ Optional Bounded Micro-R2 (< 8 GiB) │       │ • 1 KiB partial-frame seek    │
-               └────────────────────┬────────────────┘       │ • RS(k,m) erasure & FFmpeg    │
-                                    │                        └──────────┬────────────────────┘
-                                    └─────────────────┬─────────────────┘
-                                                      ▼
-                            Telegram Private Channels (Authoritative Encrypted Chunks)
+  S3 Clients / WebDAV / Media Players    Client-Side FUSE (All 4 Modes)    AI Agents & Web Operators
+  (aws, rclone, Finder, Explorer, VLC)   (planefs mount -> HTTPS)          (MCP / Console / CLI)
+                   │                                  │                               │
+                   ▼                                  ▼                               ▼
+       ┌──────────────────────────────────────────────────────────────────────────────────────────┐
+       │   PlaneFS Unified Edge / Server Core (@planefs/core — Hono TypeScript)                   │
+       │   • S3 Data Plane (/*)                   • Native WebDAV Class 2 (/_planefs/dav/*)       │
+       │   • Media Gateway (/_planefs/stream/*)   • Scoped MCP Server (/_planefs/mcp)             │
+       │   • Management + Gateway API (/api/v1)   • 100% shadcn/ui Console (/_planefs/*)          │
+       │   • Better Auth + 3-Tier RBAC            • PFENC1 Seekable AEAD + ML-KEM-768 / ML-DSA-65 │
+       └──────────────────────────┬───────────────────────────────────┬───────────────────────────┘
+                                  │                                   │ (Optional VPS / Docker Sidecars)
+                     Metadata & L0/L1/L2 Cache             ┌──────────▼─────────────────────────┐
+             ┌────────────────────┴────────────────┐       │ planefs-engine   (Rust Streaming)  │
+             │ D1 / SQLite / Postgres + BotDO      │       │ planefs-gateway  (NFSv3+TLS, iSCSI)│
+             │ Optional Bounded Micro-R2 (< 8 GiB) │       │ planefs-smb      (SMB 3.1.1+FUSE3) │
+             └────────────────────┬────────────────┘       └──────────┬─────────────────────────┘
+                                  │                                   │
+                                  └─────────────────┬─────────────────┘
+                                                    ▼
+                          Telegram Private Channels (Authoritative Encrypted Chunks)
 ```
 
-Read the full deep dive in [`docs/architecture.md`](docs/architecture.md) and [`docs/api-and-mcp.md`](docs/api-and-mcp.md).
+Read the full deep dive in [`docs/architecture.md`](docs/architecture.md), [`docs/protocols.md`](docs/protocols.md), and [`docs/api-and-mcp.md`](docs/api-and-mcp.md).
 
 ---
 
 ## 4 Deployment Methods (100% Portable Metadata Across All 4)
 
-| Deployment Method | Monthly Cost | Storage Backend | Processor & Features | Guide |
+| Deployment Method | Monthly Cost | Storage Backend | Processor & Protocols | Guide |
 | :--- | :--- | :--- | :--- | :--- |
-| **1. Cloudflare Free Only** | **$0/mo** *(no card)* | Telegram (16 MiB Bot API) + D1 + SQLite DO + Queues + Workflows | Zero-R2 default (opt-in `< 8 GiB` Micro-R2 template also included) | [`deploy/cloudflare-free`](deploy/cloudflare-free/README.md) / [`deploy/cloudflare-free-r2`](deploy/cloudflare-free-r2/README.md) |
-| **2. Cloudflare Free + VPS Processor** | **$0 CF + VPS** | Telegram (512 MiB–2 GiB chunks) + D1 + SQLite DO | Rust `planefs-engine` on your VPS via free `cloudflared` tunnel (zero open ports, 1-subrequest reads, FFmpeg thumbnails) | [`deploy/cloudflare-free`](deploy/cloudflare-free/README.md) + [`deploy/vps-processor`](deploy/vps-processor/README.md) |
-| **3. Cloudflare Paid (Pro)** | **$5/mo+** | Telegram + D1 + KV + Bounded Micro-R2 + Containers | 100% Cloudflare-managed scale-to-zero Rust `planefs-engine` Container | [`deploy/cloudflare-paid`](deploy/cloudflare-paid/README.md) |
-| **4. Self-Hosted Docker (VPS)** | **Your VPS** | Telegram + SQLite (WAL) or PostgreSQL + Local Disk LRU | Zero Cloudflare dependency; single container or full Compose + Rust sidecar + optional Local Bot API | [`deploy/docker`](deploy/docker/README.md) |
+| **1. Cloudflare Free Only** | **$0/mo** *(no card)* | Telegram (16 MiB Bot API) + D1 + SQLite DO + Queues + Workflows | Zero-R2 default (+ opt-in `< 8 GiB` Micro-R2). Native **S3, WebDAV, Stream, MCP** + client-side **FUSE** | [`deploy/cloudflare-free`](deploy/cloudflare-free/README.md) / [`deploy/cloudflare-free-r2`](deploy/cloudflare-free-r2/README.md) |
+| **2. Cloudflare Free + VPS Processor** | **$0 CF + VPS** | Telegram (512 MiB–2 GiB chunks) + D1 + SQLite DO | Rust `planefs-engine` via free `cloudflared` tunnel + opt-in LAN/VPN **NFSv3+TLS, SMB 3.1.1, iSCSI** | [`deploy/cloudflare-free`](deploy/cloudflare-free/README.md) + [`deploy/vps-processor`](deploy/vps-processor/README.md) |
+| **3. Cloudflare Paid (Pro)** | **$5/mo+** | Telegram + D1 + KV + Bounded Micro-R2 + Containers | Managed scale-to-zero Rust `planefs-engine` Container. Native **S3, WebDAV, Stream, MCP** + fast **FUSE** *(optional VPS/LAN sidecar for NFS/SMB/iSCSI)* | [`deploy/cloudflare-paid`](deploy/cloudflare-paid/README.md) |
+| **4. Self-Hosted Docker (VPS)** | **Your VPS** | Telegram + SQLite (WAL) or PostgreSQL + Local Disk LRU | Zero Cloudflare dependency; all 6 protocols (**S3, WebDAV, FUSE, NFSv3+TLS, SMB 3.1.1, iSCSI**) + optional Local Bot API | [`deploy/docker`](deploy/docker/README.md) |
 
 ### One-Click Cloudflare Deploy
 
@@ -134,11 +159,28 @@ BETTER_AUTH_URL=http://localhost:9000
 S3_BASE_DOMAINS=localhost:9000
 EOF
 
+# Core stack (S3 + WebDAV + Media Stream + MCP + Console + Rust engine)
 docker compose up -d --build
+
+# Optional: also launch NFSv3+TLS, SMB 3.1.1 & iSCSI gateways (set PLANEFS_GATEWAY_BIND_IP to LAN/VPN IP first!)
+# docker compose --profile gateway up -d --build
+
 # Open Console & First-Run Setup Wizard: http://localhost:9000/_planefs/
+# Native WebDAV Endpoint:                http://localhost:9000/_planefs/dav/
 ```
 
-### Option B: Local Development (Instant Memory-Transport Demo)
+### Option B: Mount Locally via FUSE or WebDAV (Works on Cloudflare Free Too!)
+
+```bash
+# Client-side FUSE / zero-kext macOS loopback mount over HTTPS
+planefs login --url https://your-planefs-domain.example.com
+planefs mount media-vault ~/mnt/media
+
+# Or connect directly from macOS Finder (⌘K), Windows Explorer, Infuse, VLC, or Obsidian via WebDAV:
+#   https://your-planefs-domain.example.com/_planefs/dav/media-vault/
+```
+
+### Option C: Local Development (Instant Memory-Transport Demo)
 
 ```bash
 # Install dependencies & build the Console SPA
@@ -150,6 +192,7 @@ PLANEFS_TRANSPORT_MODE=memory pnpm dev:server
 
 # Console UI:   http://localhost:9000/_planefs/
 # S3 Endpoint:  http://localhost:9000/
+# WebDAV:       http://localhost:9000/_planefs/dav/
 # MCP Server:   http://localhost:9000/_planefs/mcp
 # OpenAPI 3.1:  http://localhost:9000/_planefs/api/v1/openapi.json
 ```
@@ -182,8 +225,9 @@ RUSTFLAGS="-D warnings" pnpm verify:all
 
 ## Documentation & Community
 
+- **Multi-Protocol Storage Guide (WebDAV, FUSE, NFSv3+TLS, SMB 3.1.1 & iSCSI):** [`docs/protocols.md`](docs/protocols.md)
 - **Architecture & Storage Pipeline:** [`docs/architecture.md`](docs/architecture.md)
-- **S3 API, Streaming Gateway, Management REST API & MCP:** [`docs/api-and-mcp.md`](docs/api-and-mcp.md)
+- **S3 API, WebDAV, Streaming Gateway, Management REST API & MCP:** [`docs/api-and-mcp.md`](docs/api-and-mcp.md)
 - **Contributing Guide:** [`CONTRIBUTING.md`](CONTRIBUTING.md)
 - **Security Policy & Vulnerability Reporting:** [`SECURITY.md`](SECURITY.md)
 - **Code of Conduct:** [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md)

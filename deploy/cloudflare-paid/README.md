@@ -8,6 +8,23 @@ Enterprise-grade Cloudflare Workers Paid deployment combining **zero-egress Tele
 - **Elevated Runtime Limits:** `cpu_ms: 300000` (5 min) and `subrequests: 10000` for massive S3 multipart streams and multi-chunk assemblies.
 - **14-Day Queue Retention:** Durable background GC, cross-channel replication, and manifest DR snapshots (`1,209,600` seconds).
 
+## Supported Protocols on Cloudflare Paid Pro
+
+| Protocol | Support | Notes |
+| :--- | :--- | :--- |
+| **S3 API / Media Stream / MCP** | **Native (HTTPS)** | Full S3 SigV4, Media Streaming, and Scoped MCP with Rust Container assembly & `R2_MICRO`. |
+| **WebDAV (`/_planefs/dav/*`)** | **Native (HTTPS)** | RFC 4918 Class 2 + RFC 4331 quotas. Fast multi-chunk streaming reads via `planefs-engine` Container + `R2_MICRO`; Cloudflare Pro enforces a `100 MiB` edge single-PUT request body cap (use S3 multipart or `planefs mount` for multi-GB uploads). |
+| **FUSE (`planefs mount`)** | **Client-Side Native (HTTPS)** | Fast client-side mounts over HTTPS (Linux FUSE3, macOS Apple Silicon zero-kext loopback, Windows WinFsp) accelerated by the managed Rust Container & `R2_MICRO`. |
+| **NFSv3+TLS / SMB 3.1.1 / iSCSI** | **Optional VPS / LAN Sidecar Only** | **Do NOT run NFS, SMB3, or iSCSI inside Cloudflare Containers** — see warning below. |
+
+> [!WARNING]
+> **Do NOT run NFSv3 (`:2049`), SMB 3.1.1 (`:445`), or iSCSI (`:3260`) inside Cloudflare Containers:**
+> 1. Cloudflare Containers do not publish raw TCP `:2049`, `:445`, or `:3260` on the edge.
+> 2. Cloudflare Containers **wipe ephemeral local disks on sleep / scale-to-zero**, which would destroy an iSCSI Write-Ahead Log (WAL) and FUSE/SMB write-back caches.
+> 3. Heavy NAS/block traffic through Containers incurs metered Container egress charges.
+>
+> Instead, keep this Cloudflare Paid Worker as your global control plane and optionally run `planefs-gateway` / `planefs-smb` on a private LAN server or VPS using [`deploy/vps-processor`](../vps-processor/README.md) pointing `PLANEFS_API_URL` at your Cloudflare Worker HTTPS URL. See [`docs/protocols.md`](../../docs/protocols.md) for details.
+
 ## Deployment Steps
 
 ```bash

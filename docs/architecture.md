@@ -1,6 +1,6 @@
 # PlaneFS Architecture
 
-PlaneFS runs a **single unified TypeScript core (`@planefs/core`)** identically across **Cloudflare Workers (`workerd`)** and **Self-Hosted Docker (`Bun`)**, with an optional native **Rust processor (`planefs-engine`)** for heavy streaming, cross-channel erasure coding, and media thumbnails.
+PlaneFS runs a **single unified TypeScript core (`@planefs/core`)** identically across **Cloudflare Workers (`workerd`)** and **Self-Hosted Docker (`Bun`)**, complemented by optional native **Rust daemons (`planefs-engine`, `planefs-gateway`, `planefs-mount`)** and a **hardened SMB 3.1.1 sidecar (`planefs-smb`)** for high-throughput streaming, cross-channel erasure coding, media thumbnails, and native OS file/block mounts.
 
 ---
 
@@ -13,9 +13,11 @@ Incoming HTTP(S) Request
   ├── Virtual-hosted S3 subdomain (*.storage.example.com) ──▶ S3 Data Plane (SigV4)
   ├── /_planefs/healthz                                   ──▶ Liveness / Readiness Probe
   ├── /_planefs/api/auth/*                                ──▶ Better Auth (OIDC, Passkeys, 2FA, Device Flow)
-  ├── /_planefs/api/v1/*                                  ──▶ Management REST API + OpenAPI 3.1
+  ├── /_planefs/api/v1/*                                  ──▶ Management & Gateway Control API + OpenAPI 3.1
   ├── /_planefs/stream/:bucket/*                          ──▶ High-Speed Media Streaming Gateway
   ├── /_planefs/mcp                                       ──▶ Scoped Streamable HTTP MCP Server
+  ├── /_planefs/dav/*                                     ──▶ Native WebDAV Server (RFC 4918 Class 2 + RFC 4331)
+  ├── OPTIONS / & PROPFIND / (unauth non-S3, no CORS)     ──▶ Windows MiniRedir WebDAV Discovery Hooks
   ├── /_planefs/*                                         ──▶ 100% shadcn/ui (Base UI) Console SPA
   ├── /favicon.ico, /apple-touch-icon.png (browser, unauth)──▶ Console Icon Assets
   ├── / (browser navigation, unauthenticated)             ──▶ 302 Redirect -> /_planefs/
@@ -40,7 +42,7 @@ PlaneFS strictly keeps **Telegram private channels** as the authoritative durabl
 ## 3. Multi-GB Sharding & O(1) Zero-Copy Operations
 
 - **Automatic Chunk Sharding:** Large uploads (including 10 GiB+ files) are split into encrypted Telegram chunks (`16 MiB` default on Bot API; up to `512 MiB–2 GiB` with `planefs-engine` + Local Bot API) tracked in `object_chunks` using D1-safe batched writes.
-- **Zero-Copy `CompleteMultipartUpload`, `CopyObject`, & `UploadPartCopy`:** Operations compose chunk pointer ranges inside the metadata database without re-uploading a single byte to Telegram.
+- **Zero-Copy `CompleteMultipartUpload`, `CopyObject`, & `UploadPartCopy`:** Operations compose chunk pointer ranges inside the metadata database without re-uploading a single byte to Telegram (also leveraged by WebDAV `COPY` / `MOVE`).
 - **Deduplication & Garbage Collection:** Tenant-isolated HMAC chunk hashes (`computeTenantDedupHash`) enable safe per-tenant deduplication with reference-counted deferred GC via Cloudflare Queues/Cron or self-hosted interval sweepers.
 
 ---
@@ -57,18 +59,19 @@ MASTER_ENCRYPTION_KEY (256-bit Root KEK)
         │                                        └── Frame i: 64 KiB plaintext + 16 B GCM tag
         │                                            AAD = "PFENC1|tenant|bucket|object|chunk|frame|isFinal"
         ├── Encrypted Telegram Bot Tokens & S3 Secret Access Keys
+        ├── Encrypted Gateway Secret Material (WebDAV SHA-256 Verifiers, SMB3 NT Hashes, iSCSI Mutual CHAP)
         └── [ML-DSA-65 (FIPS 204)] ──▶ Tamper-Evident Hash-Chained Audit Log & DR Manifest Signatures
 ```
 
-Because every 64 KiB frame is independently authenticated with a deterministic XOR nonce, PlaneFS can seek directly to any arbitrary byte offset (e.g., jumping to minute `42:15` of an encrypted 4K movie) and decrypt only the overlapping frames in O(1) memory.
+Because every 64 KiB frame is independently authenticated with a deterministic XOR nonce, PlaneFS can seek directly to any arbitrary byte offset (e.g., jumping to minute `42:15` of an encrypted 4K movie, or mapping 1:1 to a `64 KiB` iSCSI virtual block) and decrypt only the overlapping frames in O(1) memory.
 
 ---
 
 ## 5. Media Streaming & Range Seeking
 
-- Both the S3 Data Plane (`GET /:bucket/:key`) and dedicated Media Streaming Gateway (`GET /_planefs/stream/:bucket/:key`) support:
+- The S3 Data Plane (`GET /:bucket/:key`), dedicated Media Streaming Gateway (`GET /_planefs/stream/:bucket/:key`), and Native WebDAV server (`GET /_planefs/dav/:bucket/*`) all support:
   - Exact `HTTP 206 Partial Content`, `Accept-Ranges: bytes`, `If-Range`, `If-None-Match` (`304 Not Modified`), and `416 Range Not Satisfiable` (`Content-Range: bytes */total`).
-  - **Cloudflare Workers Free Open-Range Windowing:** Automatically clamps open-ended player requests (`Range: bytes=0-`) into safe 8 MiB windows so Workers Free never exceeds memory or subrequest caps during continuous scrubbing.
+  - **Cloudflare Workers Free Open-Range Windowing:** Automatically clamps open-ended player requests (`Range: bytes=0-`) into safe sliding windows (`8 MiB` on S3/Stream, `16 MiB` on WebDAV) so Workers Free never exceeds memory or subrequest caps during continuous scrubbing.
   - **Concurrent Lookahead Prefetch:** Streams multi-chunk objects with 3-chunk lookahead pipelining and partial-frame `PFENC1` seek decryption.
   - **HLS/DASH Playlist Rewriting:** Automatically appends short-lived HMAC playback tokens (`?token=...`) to relative `.m3u8` / `.mpd` segment references so media players (VLC, MPV, Safari, `hls.js`) play private encrypted streams seamlessly.
 
@@ -83,3 +86,16 @@ Because every 64 KiB frame is independently authenticated with a deterministic X
 - Cross-channel **Reed-Solomon `RS(k, m)`** erasure coding.
 - Hardware/FFmpeg video, audio, and image thumbnail extraction.
 - Stateless **Better Auth JWKS EdDSA (Ed25519)** JWT verification with zero shared static secrets.
+
+---
+
+## 7. Multi-Protocol Access Plane (`/_planefs/dav/*`, `planefs-mount`, `planefs-gateway`, `planefs-smb`)
+
+PlaneFS extends its object storage core into native OS file and block access across all deployment models (see [`docs/protocols.md`](protocols.md) for the complete deployment matrix and client setup):
+
+| Component | Runtime & Location | Protocols | Architecture Highlights |
+| :--- | :--- | :--- | :--- |
+| **`/_planefs/dav/*`** (`packages/core/src/webdav/`) | Inside `@planefs/core` (**All 4 modes** incl. CF Free `$0/mo`) | WebDAV (RFC 4918 Class 2 + RFC 4331) | Portable `webdav_locks` table (D1/SQLite/PG), `pfs_dav_*` (`pfk2`-wrapped verifier) + `PFSA*` + Bearer auth, HTTPS `426` enforcement, 16 MiB CF Free sliding window, Windows MiniRedir root hooks. |
+| **`planefs-mount`** (`apps/engine-rs/src/bin/planefs_mount.rs`) | **Client-side** Rust binary (**All 4 modes** over HTTPS) | FUSE3 / Zero-Kext NFSv3 Loopback / WinFsp | Shared `PlaneFsVfs` with sparse write-back CRC32C WAL (`PFWAL001`), dual-cursor MP4 `moov` prefetcher, Linux `FUSE_PASSTHROUGH` & `FOPEN_KEEP_CACHE`, zero-kext Apple Silicon loopback. Zero server secrets on client. |
+| **`planefs-gateway`** (`apps/engine-rs/src/bin/planefs_gateway.rs`) | **VPS / Docker** sidecar (`--profile nfs` / `iscsi` / `gateway`) | NFSv3 + RFC 9289 TLS (`:2049`), opt-in `PORTMAP` (`:111`), iSCSI RFC 7143 (`:3260`) | Single-port NFSv3+MOUNTv3 with 46-byte HMAC-SHA256-128 filehandles, `NFS3ERR_JUKEBOX` backpressure, and TLS 1.3/mTLS; iSCSI with 64 KiB 1:1 `PFENC1` log-structured CoW slabs, mandatory local NVMe WAL (`PFBLKWL1`), `UNMAP`, O(1) CoW snapshots, Mutual CHAP, and single-writer fencing (`0x0207`). |
+| **`planefs-smb`** (`deploy/docker/smb/`) | **VPS / Docker** sidecar (`--profile smb` / `gateway`) | SMB 3.1.1 (`:445` / `:1445`, opt-in QUIC UDP `443`) | Hardened Samba 4.x over `planefs-mount` FUSE3. `sync-smb.py` polls `/_planefs/api/v1/gateways/sync-bundle`, injects `pfk2`-unwrapped NT hashes via `pdbedit --set-nt-hash` (zero plaintext), enforces Windows 11 24H2 signing/encryption & macOS/iOS 18+ `vfs_fruit` (`fruit:nfs_aces = no`), and immediately disconnects banned/revoked users via `smbcontrol close-share`. |
