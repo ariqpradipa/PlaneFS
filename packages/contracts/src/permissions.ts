@@ -1,0 +1,54 @@
+import { createAccessControl } from "better-auth/plugins/access";
+import { adminAc, defaultStatements, ownerAc } from "better-auth/plugins/organization/access";
+
+export const telefsStatement = {
+  ...defaultStatements,
+  bucket: ["create", "read", "delete", "policy"],
+  object: ["read", "write", "delete", "presign"],
+  s3Key: ["create", "list", "revoke"],
+  telegramPool: ["read", "manage"],
+  quota: ["read", "manage"],
+  processorNode: ["read", "manage"],
+} as const;
+
+export const ac = createAccessControl(telefsStatement);
+
+export const owner = ac.newRole({
+  ...ownerAc.statements,
+  bucket: ["create", "read", "delete", "policy"],
+  object: ["read", "write", "delete", "presign"],
+  s3Key: ["create", "list", "revoke"],
+  telegramPool: ["read", "manage"],
+  quota: ["read", "manage"],
+  processorNode: ["read", "manage"],
+});
+
+export const admin = ac.newRole({
+  ...adminAc.statements,
+  bucket: ["create", "read", "delete", "policy"],
+  object: ["read", "write", "delete", "presign"],
+  s3Key: ["create", "list", "revoke"],
+  telegramPool: ["read"],
+  quota: ["read"],
+  processorNode: ["read"],
+});
+
+export const uploader = ac.newRole({
+  bucket: ["read"],
+  object: ["read", "write", "presign"],
+  s3Key: ["list"],
+});
+
+export const readonly = ac.newRole({
+  bucket: ["read"],
+  object: ["read", "presign"],
+});
+
+export const telefsRoles = {
+  owner,
+  admin,
+  uploader,
+  readonly,
+} as const;
+
+export type TelefsOrgRole = keyof typeof telefsRoles;

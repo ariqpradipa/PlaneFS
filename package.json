@@ -1,0 +1,33 @@
+{
+  "name": "telefs-monorepo",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "packageManager": "pnpm@11.9.0",
+  "scripts": {
+    "dev:server": "pnpm --filter @telefs/server dev",
+    "dev:web": "pnpm --filter @telefs/web dev",
+    "dev:worker": "pnpm --filter @telefs/worker dev",
+    "build:web": "pnpm --filter @telefs/web build",
+    "build:worker": "pnpm --filter @telefs/worker build:dry",
+    "build:engine": "cargo build --manifest-path apps/engine-rs/Cargo.toml",
+    "typecheck": "pnpm -r typecheck",
+    "lint": "pnpm --filter @telefs/web lint",
+    "test": "bun test tests/",
+    "test:rust": "cargo test --manifest-path apps/engine-rs/Cargo.toml",
+    "verify:all": "pnpm typecheck && pnpm lint && pnpm build:web && pnpm build:worker && pnpm test && pnpm test:rust"
+  },
+  "devDependencies": {
+    "@aws-sdk/client-s3": "^3.1197.0",
+    "@aws-sdk/lib-storage": "^3.1197.0",
+    "@aws-sdk/s3-request-presigner": "^3.1197.0",
+    "@telefs/contracts": "workspace:*",
+    "@telefs/core": "workspace:*",
+    "@types/bun": "^1.5.0",
+    "@types/node": "^26.6.12",
+    "drizzle-kit": "^0.31.11",
+    "drizzle-orm": "^0.45.4",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2"
+  }
+}
