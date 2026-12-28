@@ -24,6 +24,7 @@ import {
 } from "../crypto/hash.js";
 import * as schema from "../db/schema.sqlite.js";
 import { S3DomainError, type TelefsStorageEngine } from "../storage/engine.js";
+import { TelegramFloodWaitError } from "../telegram/types.js";
 import { decodeAwsChunkedPayload, stripAwsChunkedEncoding } from "./aws-chunked.js";
 import { evaluateBucketPolicy, evaluateReadConditionals, parseHttpRangeHeader } from "./conditionals.js";
 import { parseSigV4Request, verifySigV4Request } from "./sigv4.js";
@@ -1482,7 +1483,7 @@ export function createS3Handler(opts: S3GatewayOptions) {
           return new Response(null, { status: 200, headers: h });
         }
 
-        const read = await opts.engine.readObjectData({
+        const read = await opts.engine.readObjectStream({
           bucket,
           version,
           range: rangeRes.kind === "range" ? { start: rangeRes.start, endInclusive: rangeRes.endInclusive } : null,
@@ -1491,12 +1492,12 @@ export function createS3Handler(opts: S3GatewayOptions) {
           sseCustomerKeyMd5: sseC ? (sseC.md5 || (await md5Base64(sseC.key))) : null,
         });
 
-        h.set("content-length", String(read.body.length));
+        h.set("content-length", String(read.contentLength));
         if (read.contentRange) {
           h.set("content-range", `bytes ${read.contentRange.start}-${read.contentRange.end}/${read.contentRange.total}`);
-          return new Response(read.body.slice().buffer as ArrayBuffer, { status: 206, headers: h });
+          return new Response(read.stream, { status: 206, headers: h });
         }
-        return new Response(read.body.slice().buffer as ArrayBuffer, { status: 200, headers: h });
+        return new Response(read.stream, { status: 200, headers: h });
       }
 
       // 9. DeleteObject: DELETE /{bucket}/{key}
@@ -1528,6 +1529,13 @@ export function createS3Handler(opts: S3GatewayOptions) {
           key: key ?? undefined,
           extra: err.extra,
           retryAfter: err.retryAfter,
+        });
+      }
+      if (err instanceof TelegramFloodWaitError) {
+        return errorResp("SlowDown", err.message, 503, {
+          bucket: bucketName ?? undefined,
+          key: key ?? undefined,
+          retryAfter: err.retryAfterSeconds,
         });
       }
       console.error("[TeleFS S3 Error]", err);

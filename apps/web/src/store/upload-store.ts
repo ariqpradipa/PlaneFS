@@ -47,6 +47,10 @@ function unregisterXhr(taskId: string, xhr: XMLHttpRequest) {
   activeXhrs.get(taskId)?.delete(xhr);
 }
 
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
 function putBlobWithProgress(
   taskId: string,
   url: string,
@@ -78,12 +82,21 @@ function putBlobWithProgress(
         onProgress(body.size);
         resolve({ etag });
       } else {
-        reject(new Error(`Upload failed with HTTP ${xhr.status}`));
+        const retryAfter = Number(xhr.getResponseHeader("Retry-After") || "0");
+        const err = new Error(`Upload failed with HTTP ${xhr.status}`) as Error & {
+          status?: number;
+          retryAfterSec?: number;
+        };
+        err.status = xhr.status;
+        if (retryAfter > 0) err.retryAfterSec = retryAfter;
+        reject(err);
       }
     };
     xhr.onerror = () => {
       unregisterXhr(taskId, xhr);
-      reject(new Error("Network error during upload"));
+      const err = new Error("Network error during upload") as Error & { status?: number };
+      err.status = 0;
+      reject(err);
     };
     xhr.onabort = () => {
       unregisterXhr(taskId, xhr);
@@ -144,23 +157,15 @@ async function runUploadTask(taskId: string, onAnyComplete?: () => void) {
       return;
     }
 
-    // Multipart resumable upload
+    // Multipart resumable upload with rolling lazy presign batches (safe for multi-hour 10 GB+ browser uploads!)
     const partSize = init.partSize || 16 * 1024 * 1024;
     const totalParts = Math.max(1, Math.ceil(task.size / partSize));
     const concurrency = Math.max(1, Math.min(4, init.concurrency || 3));
+    const PRESIGN_BATCH_SIZE = 20;
     patchTask({ mode: "multipart", uploadId: init.uploadId, totalParts, completedParts: 0 });
-
-    const partNumbers = Array.from({ length: totalParts }, (_, i) => i + 1);
-    const { urls } = await api.presignUploadParts({
-      bucket: task.bucket,
-      key: task.key,
-      uploadId: init.uploadId,
-      partNumbers,
-    });
 
     const partProgress = new Map<number, number>();
     const uploadedParts: Array<{ partNumber: number; etag: string }> = [];
-    let cursor = 0;
     let completedCount = 0;
 
     const updateAggregate = () => {
@@ -176,28 +181,60 @@ async function runUploadTask(taskId: string, onAnyComplete?: () => void) {
       });
     };
 
-    const worker = async () => {
-      while (cursor < partNumbers.length) {
-        if (getTask()?.status === "aborted") return;
-        const partNumber = partNumbers[cursor++]!;
-        const start = (partNumber - 1) * partSize;
-        const end = Math.min(task.size, start + partSize);
-        const slice = task.file.slice(start, end);
-        const url = urls[partNumber];
-        if (!url) throw new Error(`Missing presigned URL for part ${partNumber}`);
+    for (let batchStart = 1; batchStart <= totalParts; batchStart += PRESIGN_BATCH_SIZE) {
+      if (getTask()?.status === "aborted") return;
+      const batchEnd = Math.min(totalParts, batchStart + PRESIGN_BATCH_SIZE - 1);
+      const batchNumbers = Array.from({ length: batchEnd - batchStart + 1 }, (_, i) => batchStart + i);
+      const { urls } = await api.presignUploadParts({
+        bucket: task.bucket,
+        key: task.key,
+        uploadId: init.uploadId,
+        partNumbers: batchNumbers,
+      });
 
-        const res = await putBlobWithProgress(taskId, url, slice, undefined, (loaded) => {
-          partProgress.set(partNumber, loaded);
-          updateAggregate();
-        });
-        partProgress.set(partNumber, slice.size);
-        completedCount++;
-        uploadedParts.push({ partNumber, etag: res.etag });
-        updateAggregate();
-      }
-    };
+      let cursor = 0;
+      const worker = async () => {
+        while (cursor < batchNumbers.length) {
+          if (getTask()?.status === "aborted") return;
+          const partNumber = batchNumbers[cursor++]!;
+          const start = (partNumber - 1) * partSize;
+          const end = Math.min(task.size, start + partSize);
+          const slice = task.file.slice(start, end);
+          const url = urls[partNumber];
+          if (!url) throw new Error(`Missing presigned URL for part ${partNumber}`);
 
-    await Promise.all(Array.from({ length: Math.min(concurrency, totalParts) }, () => worker()));
+          let lastErr: unknown;
+          for (let attempt = 0; attempt < 4; attempt++) {
+            if (getTask()?.status === "aborted") return;
+            try {
+              const res = await putBlobWithProgress(taskId, url, slice, undefined, (loaded) => {
+                partProgress.set(partNumber, loaded);
+                updateAggregate();
+              });
+              partProgress.set(partNumber, slice.size);
+              completedCount++;
+              uploadedParts.push({ partNumber, etag: res.etag });
+              updateAggregate();
+              lastErr = null;
+              break;
+            } catch (err) {
+              lastErr = err;
+              const typed = err as Error & { status?: number; retryAfterSec?: number };
+              if (typed.message === "__ABORTED__" || getTask()?.status === "aborted") throw err;
+              const retryable = typed.status === 0 || typed.status === 429 || typed.status === 503 || typed.status === 502 || typed.status === 504;
+              if (!retryable || attempt === 3) throw err;
+              const delayMs = typed.retryAfterSec
+                ? Math.min(30_000, typed.retryAfterSec * 1000)
+                : Math.min(15_000, 1000 * 2 ** attempt);
+              await sleepMs(delayMs);
+            }
+          }
+          if (lastErr) throw lastErr;
+        }
+      };
+
+      await Promise.all(Array.from({ length: Math.min(concurrency, batchNumbers.length) }, () => worker()));
+    }
 
     if (getTask()?.status === "aborted") return;
 

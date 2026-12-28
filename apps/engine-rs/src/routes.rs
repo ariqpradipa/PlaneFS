@@ -10,14 +10,19 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use base64::Engine as _;
 use bytes::Bytes;
+use futures_core::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll};
 use std::time::Instant;
+use tokio::sync::mpsc;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
 
 use crate::auth::{require_auth, JwksVerifier};
+use crate::crypto::{decrypt_chunk_range_tfenc1, TfencContext};
 use crate::erasure::{encode_stripe, reconstruct_stripe};
 use crate::telegram::{EngineMode, TelegramEngine, TelegramError};
 
@@ -63,6 +68,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/v1/chunks/{chat_id}/{message_id}",
             get(download_chunk).delete(delete_chunk),
         )
+        .route("/v1/stream-object", post(stream_object))
         .route("/v1/bots/test", post(test_bot))
         .route("/v1/erasure/encode", post(erasure_encode))
         .route("/v1/erasure/reconstruct", post(erasure_reconstruct))
@@ -91,6 +97,7 @@ async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         "capabilities": {
             "mtproto_ready": true,
             "range_seek": true,
+            "multi_chunk_stream": true,
             "reed_solomon": true,
             "thumbnails": true,
             "ffmpeg_available": state.ffmpeg_available,
@@ -564,6 +571,198 @@ fn crc32(data: &[u8]) -> u32 {
 
 fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|v| v.to_str().ok())
+}
+
+#[derive(Debug, Deserialize)]
+struct StreamReplicaSpec {
+    bot_token: String,
+    chat_id: String,
+    message_id: i64,
+    #[serde(default)]
+    file_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StreamChunkSpec {
+    replicas: Vec<StreamReplicaSpec>,
+    cipher_spec: String,
+    #[serde(default)]
+    dek_b64: Option<String>,
+    #[serde(default)]
+    tenant_id: String,
+    #[serde(default)]
+    bucket_id: String,
+    #[serde(default)]
+    object_id: String,
+    #[serde(default)]
+    chunk_index: u32,
+    slice_start: usize,
+    slice_end_inclusive: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct StreamObjectRequest {
+    chunks: Vec<StreamChunkSpec>,
+}
+
+struct MpscByteStream {
+    rx: mpsc::Receiver<Result<Bytes, std::io::Error>>,
+}
+
+impl Stream for MpscByteStream {
+    type Item = Result<Bytes, std::io::Error>;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Self::Item>> {
+        self.rx.poll_recv(cx)
+    }
+}
+
+/// Streams arbitrarily many Telegram chunks (e.g. a 10+ GB multi-chunk object) in ONE single HTTP
+/// response with bounded O(1) memory (2-chunk backpressure channel) and on-the-fly TFENC1 decryption.
+async fn stream_object(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<StreamObjectRequest>,
+) -> Response {
+    let total_len: usize = req
+        .chunks
+        .iter()
+        .map(|c| {
+            if c.slice_end_inclusive >= c.slice_start {
+                c.slice_end_inclusive - c.slice_start + 1
+            } else {
+                0
+            }
+        })
+        .sum();
+
+    // Validate DEK base64 before committing HTTP 200 streaming response headers
+    for c in &req.chunks {
+        if c.replicas.is_empty() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "Every chunk must specify at least one Telegram replica" })),
+            )
+                .into_response();
+        }
+        if c.cipher_spec == "TFENC1-AES256GCM" {
+            let valid_dek = c
+                .dek_b64
+                .as_deref()
+                .and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok())
+                .map(|b| b.len() == 32)
+                .unwrap_or(false);
+            if !valid_dek {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "Invalid or missing 32-byte base64 dek_b64 for TFENC1 chunk" })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(2);
+    let telegram = state.telegram.clone();
+    let chunks = req.chunks;
+
+    tokio::spawn(async move {
+        for chunk in chunks {
+            if chunk.slice_end_inclusive < chunk.slice_start {
+                continue;
+            }
+            let mut downloaded: Option<Bytes> = None;
+            let mut last_err: Option<String> = None;
+            for rep in &chunk.replicas {
+                match telegram
+                    .download_chunk(
+                        &rep.bot_token,
+                        &rep.chat_id,
+                        rep.message_id,
+                        rep.file_id.as_deref(),
+                        None,
+                    )
+                    .await
+                {
+                    Ok(res) => {
+                        downloaded = Some(res.bytes);
+                        break;
+                    }
+                    Err(err) => {
+                        last_err = Some(format!("{err:?}"));
+                    }
+                }
+            }
+
+            let Some(raw_bytes) = downloaded else {
+                let _ = tx
+                    .send(Err(std::io::Error::other(
+                        last_err.unwrap_or_else(|| "All Telegram chunk replicas failed".to_string()),
+                    )))
+                    .await;
+                return;
+            };
+
+            let plaintext: Result<Vec<u8>, std::io::Error> =
+                if chunk.cipher_spec == "TFENC1-AES256GCM" {
+                    let dek_vec = match chunk
+                        .dek_b64
+                        .as_deref()
+                        .and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok())
+                    {
+                        Some(v) if v.len() == 32 => v,
+                        _ => {
+                            let _ = tx
+                                .send(Err(std::io::Error::other("Invalid TFENC1 DEK")))
+                                .await;
+                            return;
+                        }
+                    };
+                    let mut dek = [0u8; 32];
+                    dek.copy_from_slice(&dek_vec);
+                    let ctx = TfencContext {
+                        tenant_id: chunk.tenant_id,
+                        bucket_id: chunk.bucket_id,
+                        object_id: chunk.object_id,
+                        chunk_index: chunk.chunk_index,
+                    };
+                    decrypt_chunk_range_tfenc1(
+                        &dek,
+                        &raw_bytes,
+                        &ctx,
+                        chunk.slice_start,
+                        Some(chunk.slice_end_inclusive),
+                    )
+                    .map_err(|e| std::io::Error::other(e.to_string()))
+                } else {
+                    let end_excl = (chunk.slice_end_inclusive + 1).min(raw_bytes.len());
+                    let start = chunk.slice_start.min(end_excl);
+                    Ok(raw_bytes[start..end_excl].to_vec())
+                };
+
+            match plaintext {
+                Ok(bytes) => {
+                    if tx.send(Ok(Bytes::from(bytes))).await.is_err() {
+                        // Client disconnected cleanly
+                        return;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e)).await;
+                    return;
+                }
+            }
+        }
+    });
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::CONTENT_LENGTH, total_len)
+        .body(Body::from_stream(MpscByteStream { rx }))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 fn telegram_error_response(err: TelegramError) -> Response {

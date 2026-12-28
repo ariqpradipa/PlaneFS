@@ -135,6 +135,40 @@ export class RustEngineTransport implements TelegramTransport {
     return new Uint8Array(await resp.arrayBuffer());
   }
 
+  /**
+   * Streams an arbitrary number of Telegram chunks (e.g., 10 GB+ objects) in ONE single HTTP
+   * subrequest to `telefs-engine` with bounded O(1) memory and on-the-fly TFENC1 decryption.
+   * Critical for Cloudflare Free + External VPS Processor deployments (1 Worker subrequest!).
+   */
+  async streamObject(chunks: Array<{
+    replicas: Array<{ bot_token: string; chat_id: string; message_id: number; file_id?: string }>;
+    cipher_spec: string;
+    dek_b64?: string;
+    tenant_id: string;
+    bucket_id: string;
+    object_id: string;
+    chunk_index: number;
+    slice_start: number;
+    slice_end_inclusive: number;
+  }>): Promise<ReadableStream<Uint8Array>> {
+    const headers = await this.buildHeaders({
+      "content-type": "application/json",
+    });
+    const resp = await this.fetcher(`${this.baseUrl}/v1/stream-object`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ chunks }),
+    });
+    if (resp.status === 429) {
+      const retryAfter = Number(resp.headers.get("retry-after") || "5");
+      throw new TelegramFloodWaitError(retryAfter);
+    }
+    if (!resp.ok || !resp.body) {
+      throw new Error(`telefs-engine stream-object failed (${resp.status}): ${await resp.text()}`);
+    }
+    return resp.body as ReadableStream<Uint8Array>;
+  }
+
   async deleteMessage(params: {
     bot: DecryptedBot;
     channel: StorageChannelInfo;

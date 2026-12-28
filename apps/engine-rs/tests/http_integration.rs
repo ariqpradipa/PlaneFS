@@ -353,3 +353,86 @@ async fn jwks_auth_middleware_enforces_bearer_jwt() {
         .unwrap();
     assert_eq!(authed.status(), 200);
 }
+
+#[tokio::test]
+async fn stream_object_reassembles_multi_chunk_tfenc1_in_one_request() {
+    let base = spawn_test_server(JwksVerifier::new(AuthConfig::dev_bypass())).await;
+    let client = reqwest::Client::new();
+
+    let dek = [0x5Au8; 32];
+    let dek_b64 = base64::engine::general_purpose::STANDARD.encode(dek);
+    let chat_id = "-1009000001";
+
+    // Upload 3 distinct encrypted TFENC1 chunks simulating a multi-GB sharded object
+    let mut expected_full = Vec::new();
+    let mut chunk_specs = Vec::new();
+    for idx in 0..3u32 {
+        let plain: Vec<u8> = (0..70_000usize)
+            .map(|i| ((i + (idx as usize) * 131) % 251) as u8)
+            .collect();
+        expected_full.extend_from_slice(&plain);
+
+        let ctx = TfencContext {
+            tenant_id: "user:u1".into(),
+            bucket_id: "bkt_stream".into(),
+            object_id: "v_stream_1".into(),
+            chunk_index: idx,
+        };
+        let enc = encrypt_chunk_tfenc1(&dek, &plain, &ctx, TFENC1_FRAME_SIZE).unwrap();
+        let up = client
+            .put(format!("{base}/v1/chunks"))
+            .header("x-telefs-bot-token", "1:tok")
+            .header("x-telefs-chat-id", chat_id)
+            .body(enc.ciphertext)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(up.status(), 200);
+        let receipt: Value = up.json().await.unwrap();
+        let msg_id = receipt["message_id"].as_i64().unwrap();
+        let file_id = receipt["file_id"].as_str().unwrap().to_string();
+
+        chunk_specs.push(json!({
+            "replicas": [{
+                "bot_token": "1:tok",
+                "chat_id": chat_id,
+                "message_id": msg_id,
+                "file_id": file_id
+            }],
+            "cipher_spec": "TFENC1-AES256GCM",
+            "dek_b64": dek_b64,
+            "tenant_id": "user:u1",
+            "bucket_id": "bkt_stream",
+            "object_id": "v_stream_1",
+            "chunk_index": idx,
+            "slice_start": 0,
+            "slice_end_inclusive": plain.len() - 1
+        }));
+    }
+
+    // 1. Stream the ENTIRE 3-chunk object in ONE HTTP request!
+    let full_resp = client
+        .post(format!("{base}/v1/stream-object"))
+        .json(&json!({ "chunks": chunk_specs }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(full_resp.status(), 200);
+    let streamed = full_resp.bytes().await.unwrap();
+    assert_eq!(streamed.len(), expected_full.len());
+    assert_eq!(streamed.as_ref(), expected_full.as_slice());
+
+    // 2. Stream a cross-chunk partial range spanning tail of chunk 0 + all of chunk 1 + head of chunk 2
+    let mut range_specs = chunk_specs.clone();
+    range_specs[0]["slice_start"] = json!(65_000);
+    range_specs[2]["slice_end_inclusive"] = json!(4_999);
+    let range_resp = client
+        .post(format!("{base}/v1/stream-object"))
+        .json(&json!({ "chunks": range_specs }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(range_resp.status(), 200);
+    let range_bytes = range_resp.bytes().await.unwrap();
+    assert_eq!(range_bytes.as_ref(), &expected_full[65_000..145_000]);
+}

@@ -3,6 +3,18 @@
 // multi-bot rotation, replica failover, ref-counted delayed GC, tenant quotas, and encrypted manifest DR snapshots.
 
 import { and, asc, desc, eq, inArray, isNull, lte, sql } from "drizzle-orm";
+
+// Cloudflare D1 enforces a strict 100-bound-parameter limit per SQL statement.
+// Batching chunk table inserts to <= 8 rows (8 * 10 cols = 80 params) ensures
+// 10 GB (640-part) and 160 GB (10,000-part) objects commit cleanly on D1, SQLite, and Postgres.
+const D1_SAFE_INSERT_BATCH_ROWS = 8;
+const D1_SAFE_IN_CLAUSE_ITEMS = 50;
+
+async function insertInBatches(db: any, table: any, rows: any[], batchSize = D1_SAFE_INSERT_BATCH_ROWS): Promise<void> {
+  for (let i = 0; i < rows.length; i += batchSize) {
+    await db.insert(table).values(rows.slice(i, i + batchSize));
+  }
+}
 import {
   base64ToBytes,
   bytesToBase64,
@@ -990,7 +1002,9 @@ export class TelefsStorageEngine {
     });
 
     if (uploadedChunkLinks.length > 0) {
-      await this.db.insert(schema.objectChunks).values(
+      await insertInBatches(
+        this.db,
+        schema.objectChunks,
         uploadedChunkLinks.map((c) => ({
           versionId,
           ...c,
@@ -1027,23 +1041,45 @@ export class TelefsStorageEngine {
     return row ?? null;
   }
 
-  async readObjectData(params: {
+  /**
+   * Constant-memory O(1) streaming object reader for arbitrarily large multi-chunk objects (10 GB+).
+   * - Filters strictly to overlapping chunks for HTTP Range / ?partNumber reads.
+   * - Uses a single-subrequest Rust `POST /v1/stream-object` stream when an external VPS / Container
+   *   `telefs-engine` is active (bypasses Cloudflare Free's 50-subrequest cap for multi-GB downloads!).
+   * - Otherwise pulls & decrypts one Telegram chunk at a time via Web Streams backpressure (~16 MiB peak RAM).
+   */
+  async readObjectStream(params: {
     bucket: typeof schema.buckets.$inferSelect;
     version: typeof schema.objectVersions.$inferSelect;
     range?: ChunkReadRange | null;
     partNumber?: number | null;
     sseCustomerKey?: Uint8Array | null;
     sseCustomerKeyMd5?: string | null;
-  }): Promise<{ body: Uint8Array; contentRange?: { start: number; end: number; total: number } }> {
+  }): Promise<{
+    stream: ReadableStream<Uint8Array>;
+    contentLength: number;
+    contentRange?: { start: number; end: number; total: number };
+  }> {
     const v = params.version;
     if (v.sseCustomerKeyMd5) {
       if (!params.sseCustomerKey || params.sseCustomerKeyMd5 !== v.sseCustomerKeyMd5) {
-        throw new S3DomainError("InvalidArgument", "The object was stored using a form of Server Side Encryption (SSE-C). Provide matching customer key.", 400);
+        throw new S3DomainError(
+          "InvalidArgument",
+          "The object was stored using a form of Server Side Encryption (SSE-C). Provide matching customer key.",
+          400,
+        );
       }
     }
 
     if (v.size === 0) {
-      return { body: new Uint8Array(0) };
+      return {
+        stream: new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.close();
+          },
+        }),
+        contentLength: 0,
+      };
     }
 
     const { tenantId, tkek } = await this.resolveTenantKek(params.bucket);
@@ -1060,7 +1096,9 @@ export class TelefsStorageEngine {
 
     if (params.partNumber) {
       if (v.isInline) {
-        if (params.partNumber !== 1) throw new S3DomainError("InvalidPartNumber", "The requested partnumber is not satisfiable", 416);
+        if (params.partNumber !== 1) {
+          throw new S3DomainError("InvalidPartNumber", "The requested partnumber is not satisfiable", 416);
+        }
         isPartial = true;
       } else {
         const partChunks = await this.db
@@ -1084,6 +1122,9 @@ export class TelefsStorageEngine {
       isPartial = true;
     }
 
+    const contentLength = Math.max(0, targetEnd - targetStart + 1);
+    const contentRange = isPartial ? { start: targetStart, end: targetEnd, total: v.size } : undefined;
+
     // L0 Inline fast path
     if (v.isInline) {
       const rawBuf = v.inlineBlob
@@ -1103,62 +1144,223 @@ export class TelefsStorageEngine {
       } else {
         plain = rawBuf.subarray(targetStart, targetEnd + 1);
       }
+      this.onMetricsEvent?.({ kind: "get", bytes: plain.length, bucket: params.bucket.name });
       return {
-        body: plain,
-        ...(isPartial ? { contentRange: { start: targetStart, end: targetEnd, total: v.size } } : {}),
+        stream: new ReadableStream<Uint8Array>({
+          start(controller) {
+            if (plain.length > 0) controller.enqueue(plain);
+            controller.close();
+          },
+        }),
+        contentLength: plain.length,
+        ...(contentRange ? { contentRange } : {}),
       };
     }
 
-    // Fetch overlapping chunks ONLY!
-    const allChunks = await this.db
+    // Fetch ONLY chunks overlapping [targetStart, targetEnd] in ascending logical order!
+    const overlappingRows = await this.db
       .select({
         link: schema.objectChunks,
         chunk: schema.chunks,
       })
       .from(schema.objectChunks)
       .innerJoin(schema.chunks, eq(schema.objectChunks.chunkHash, schema.chunks.chunkHash))
-      .where(eq(schema.objectChunks.versionId, v.versionId))
+      .where(
+        and(
+          eq(schema.objectChunks.versionId, v.versionId),
+          lte(schema.objectChunks.logicalOffset, targetEnd),
+          sql`(${schema.objectChunks.logicalOffset} + ${schema.objectChunks.logicalLength} - 1) >= ${targetStart}`,
+        ),
+      )
       .orderBy(asc(schema.objectChunks.logicalOffset));
 
-    const out = new Uint8Array(targetEnd - targetStart + 1);
-    let writePos = 0;
-
-    for (const row of allChunks) {
+    // Pre-compute chunk read plan (metadata only — tiny!)
+    type PlannedChunk = {
+      row: (typeof overlappingRows)[number];
+      sliceStart: number;
+      sliceEndInclusive: number;
+    };
+    const plan: PlannedChunk[] = [];
+    for (const row of overlappingRows) {
       const link = row.link;
       const chunkStart = link.logicalOffset;
       const chunkEnd = link.logicalOffset + link.logicalLength - 1;
       if (chunkEnd < targetStart || chunkStart > targetEnd) continue;
-
       const overlapStart = Math.max(targetStart, chunkStart);
       const overlapEnd = Math.min(targetEnd, chunkEnd);
-      const sliceStart = link.chunkSliceOffset + (overlapStart - chunkStart);
-      const sliceEndInclusive = link.chunkSliceOffset + (overlapEnd - chunkStart);
-
-      const chunkDek = params.sseCustomerKey
-        ? params.sseCustomerKey
-        : link.chunkDek
-          ? await unwrapKeyBytes(tkek, link.chunkDek)
-          : defaultDek;
-
-      const { bytes } = await this.readStoredChunkBytes({
-        bucket: params.bucket,
-        chunk: row.chunk,
-        dekBytes: chunkDek,
-        tenantId,
-        objectId: link.chunkSalt ?? v.versionId,
-        chunkIndex: link.chunkIndex,
-        sliceStart,
-        sliceEndInclusive,
+      plan.push({
+        row,
+        sliceStart: link.chunkSliceOffset + (overlapStart - chunkStart),
+        sliceEndInclusive: link.chunkSliceOffset + (overlapEnd - chunkStart),
       });
-
-      out.set(bytes, writePos);
-      writePos += bytes.length;
     }
 
-    this.onMetricsEvent?.({ kind: "get", bytes: out.length, bucket: params.bucket.name });
+    // Single-Subrequest Rust Processor Streaming Fast Path (CF Free + External VPS / CF Paid Container!)
+    if (plan.length > 0) {
+      const poolCtx = await this.resolvePoolContext(params.bucket);
+      if (poolCtx.transport instanceof RustEngineTransport) {
+        const botById = new Map(poolCtx.bots.map((b) => [b.id, b]));
+        const chanById = new Map(poolCtx.channels.map((c) => [c.id, c]));
+        const uniqueHashes = Array.from(new Set(plan.map((p) => p.row.chunk.chunkHash)));
+        const replicaMap = new Map<string, Array<typeof schema.chunkReplicas.$inferSelect>>();
+        for (let i = 0; i < uniqueHashes.length; i += D1_SAFE_IN_CLAUSE_ITEMS) {
+          const batch = uniqueHashes.slice(i, i + D1_SAFE_IN_CLAUSE_ITEMS);
+          const reps = await this.db
+            .select()
+            .from(schema.chunkReplicas)
+            .where(inArray(schema.chunkReplicas.chunkHash, batch));
+          for (const r of reps) {
+            const arr = replicaMap.get(r.chunkHash) ?? [];
+            arr.push(r);
+            replicaMap.set(r.chunkHash, arr);
+          }
+        }
+
+        const dekCache = new Map<string, string>();
+        const defaultDekB64 = bytesToBase64(defaultDek);
+        const engineChunks: Array<{
+          replicas: Array<{ bot_token: string; chat_id: string; message_id: number; file_id?: string }>;
+          cipher_spec: string;
+          dek_b64?: string;
+          tenant_id: string;
+          bucket_id: string;
+          object_id: string;
+          chunk_index: number;
+          slice_start: number;
+          slice_end_inclusive: number;
+        }> = [];
+
+        let canDelegateAll = true;
+        for (const item of plan) {
+          const reps = replicaMap.get(item.row.chunk.chunkHash) ?? [];
+          const mappedReps: Array<{ bot_token: string; chat_id: string; message_id: number; file_id?: string }> = [];
+          for (const rep of reps) {
+            const bot = botById.get(rep.uploaderBotId) ?? poolCtx.bots[0];
+            const ch = chanById.get(rep.channelId);
+            if (!bot || !ch) continue;
+            mappedReps.push({
+              bot_token: bot.token,
+              chat_id: ch.chatId,
+              message_id: rep.messageId,
+              file_id: rep.botFileId,
+            });
+          }
+          if (mappedReps.length === 0) {
+            canDelegateAll = false;
+            break;
+          }
+          let dekB64 = defaultDekB64;
+          if (!params.sseCustomerKey && item.row.link.chunkDek) {
+            let cached = dekCache.get(item.row.link.chunkDek);
+            if (!cached) {
+              cached = bytesToBase64(await unwrapKeyBytes(tkek, item.row.link.chunkDek));
+              dekCache.set(item.row.link.chunkDek, cached);
+            }
+            dekB64 = cached;
+          }
+          engineChunks.push({
+            replicas: mappedReps,
+            cipher_spec: item.row.chunk.cipherSpec,
+            dek_b64: item.row.chunk.cipherSpec === "TFENC1-AES256GCM" ? dekB64 : undefined,
+            tenant_id: tenantId,
+            bucket_id: params.bucket.id,
+            object_id: item.row.link.chunkSalt ?? v.versionId,
+            chunk_index: item.row.link.chunkIndex,
+            slice_start: item.sliceStart,
+            slice_end_inclusive: item.sliceEndInclusive,
+          });
+        }
+
+        if (canDelegateAll && engineChunks.length > 0) {
+          const engineStream = await poolCtx.transport.streamObject(engineChunks);
+          this.onMetricsEvent?.({ kind: "get", bytes: contentLength, bucket: params.bucket.name });
+          return {
+            stream: engineStream,
+            contentLength,
+            ...(contentRange ? { contentRange } : {}),
+          };
+        }
+      }
+    }
+
+    // Standard Backpressured Chunk-by-Chunk ReadableStream (O(1) memory — ~16 MiB peak RAM!)
+    const dekCache = new Map<string, Uint8Array>();
+    let idx = 0;
+    let totalSent = 0;
+    const engine = this;
+
+    const stream = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        if (idx >= plan.length) {
+          engine.onMetricsEvent?.({ kind: "get", bytes: totalSent, bucket: params.bucket.name });
+          controller.close();
+          return;
+        }
+        const item = plan[idx++]!;
+        const link = item.row.link;
+        let chunkDek = defaultDek;
+        if (!params.sseCustomerKey && link.chunkDek) {
+          let cached = dekCache.get(link.chunkDek);
+          if (!cached) {
+            cached = await unwrapKeyBytes(tkek, link.chunkDek);
+            dekCache.set(link.chunkDek, cached);
+          }
+          chunkDek = cached;
+        }
+        const { bytes } = await engine.readStoredChunkBytes({
+          bucket: params.bucket,
+          chunk: item.row.chunk,
+          dekBytes: chunkDek,
+          tenantId,
+          objectId: link.chunkSalt ?? v.versionId,
+          chunkIndex: link.chunkIndex,
+          sliceStart: item.sliceStart,
+          sliceEndInclusive: item.sliceEndInclusive,
+        });
+        totalSent += bytes.length;
+        if (bytes.length > 0) {
+          controller.enqueue(bytes);
+        }
+      },
+    });
+
     return {
-      body: out,
-      ...(isPartial ? { contentRange: { start: targetStart, end: targetEnd, total: v.size } } : {}),
+      stream,
+      contentLength,
+      ...(contentRange ? { contentRange } : {}),
+    };
+  }
+
+  async readObjectData(params: {
+    bucket: typeof schema.buckets.$inferSelect;
+    version: typeof schema.objectVersions.$inferSelect;
+    range?: ChunkReadRange | null;
+    partNumber?: number | null;
+    sseCustomerKey?: Uint8Array | null;
+    sseCustomerKeyMd5?: string | null;
+  }): Promise<{ body: Uint8Array; contentRange?: { start: number; end: number; total: number } }> {
+    const res = await this.readObjectStream(params);
+    if (res.contentLength === 0) {
+      return { body: new Uint8Array(0), ...(res.contentRange ? { contentRange: res.contentRange } : {}) };
+    }
+    const out = new Uint8Array(res.contentLength);
+    let offset = 0;
+    const reader = res.stream.getReader();
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.length > 0) {
+          out.set(value, offset);
+          offset += value.length;
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return {
+      body: offset === out.length ? out : out.subarray(0, offset),
+      ...(res.contentRange ? { contentRange: res.contentRange } : {}),
     };
   }
 
@@ -1369,7 +1571,9 @@ export class TelefsStorageEngine {
     });
 
     if (srcChunks.length > 0) {
-      await this.db.insert(schema.objectChunks).values(
+      await insertInBatches(
+        this.db,
+        schema.objectChunks,
         srcChunks.map((c: any) => ({
           versionId: destVersionId,
           partNumber: c.partNumber,
@@ -1556,7 +1760,7 @@ export class TelefsStorageEngine {
       });
 
     if (insertedChunks.length > 0) {
-      await this.db.insert(schema.multipartPartChunks).values(insertedChunks);
+      await insertInBatches(this.db, schema.multipartPartChunks, insertedChunks);
     }
 
     return { etag, checksums, size: params.body.length };
@@ -1649,7 +1853,7 @@ export class TelefsStorageEngine {
       await this.db
         .delete(schema.multipartPartChunks)
         .where(and(eq(schema.multipartPartChunks.uploadId, params.uploadId), eq(schema.multipartPartChunks.partNumber, params.partNumber)));
-      if (sliceRows.length > 0) await this.db.insert(schema.multipartPartChunks).values(sliceRows);
+      if (sliceRows.length > 0) await insertInBatches(this.db, schema.multipartPartChunks, sliceRows);
       return { etag: md5HexVal, lastModified: now };
     }
 
@@ -1846,7 +2050,7 @@ export class TelefsStorageEngine {
     });
 
     if (objectChunkRows.length > 0) {
-      await this.db.insert(schema.objectChunks).values(objectChunkRows);
+      await insertInBatches(this.db, schema.objectChunks, objectChunkRows);
     }
 
     await this.db
@@ -1974,9 +2178,13 @@ export class TelefsStorageEngine {
     const keys = entries.map((e: any) => e.cacheKey);
     const freedBytes = entries.reduce((sum: number, e: any) => sum + Number(e.sizeBytes), 0);
     if (this.microR2) {
-      await this.microR2.delete(keys);
+      for (let i = 0; i < keys.length; i += D1_SAFE_IN_CLAUSE_ITEMS) {
+        await this.microR2.delete(keys.slice(i, i + D1_SAFE_IN_CLAUSE_ITEMS));
+      }
     }
-    await this.db.delete(schema.r2CacheEntries).where(inArray(schema.r2CacheEntries.cacheKey, keys));
+    for (let i = 0; i < keys.length; i += D1_SAFE_IN_CLAUSE_ITEMS) {
+      await this.db.delete(schema.r2CacheEntries).where(inArray(schema.r2CacheEntries.cacheKey, keys.slice(i, i + D1_SAFE_IN_CLAUSE_ITEMS)));
+    }
     return { purgedCount: keys.length, freedBytes };
   }
 
@@ -1985,15 +2193,67 @@ export class TelefsStorageEngine {
     if (!v || v.isDeleteMarker) {
       throw new S3DomainError("NoSuchKey", "Object not found", 404);
     }
-    const { body } = await this.readObjectData({ bucket, version: v });
-    const actualMd5 = await md5Hex(body);
     const expectedSingleEtag = v.etag.includes("-") ? null : v.etag;
+    const { stream } = await this.readObjectStream({ bucket, version: v });
+    const reader = stream.getReader();
+
+    // Stream chunk-by-chunk so even multi-GB integrity checks stay O(1) in RAM!
+    const hasBunHasher = typeof (globalThis as any).Bun !== "undefined";
+    const bunSha = hasBunHasher ? new (globalThis as any).Bun.CryptoHasher("sha256") : null;
+    const bunMd5 = hasBunHasher && expectedSingleEtag ? new (globalThis as any).Bun.CryptoHasher("md5") : null;
+    const smallBufParts: Uint8Array[] = [];
+    const keepSmallBuf = !hasBunHasher && v.size <= 32 * 1024 * 1024;
+    const chunkShaDigests: string[] = [];
+
+    let bytesChecked = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.length === 0) continue;
+        bytesChecked += value.length;
+        if (bunSha) {
+          bunSha.update(value);
+          if (bunMd5) bunMd5.update(value);
+        } else if (keepSmallBuf) {
+          smallBufParts.push(value);
+        } else {
+          chunkShaDigests.push(await sha256Hex(value));
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+
+    let sha256Out: string;
+    let etagMatch = true;
+    if (bunSha) {
+      sha256Out = bytesToHex(new Uint8Array(bunSha.digest()));
+      if (bunMd5 && expectedSingleEtag) {
+        etagMatch = bytesToHex(new Uint8Array(bunMd5.digest())) === expectedSingleEtag;
+      }
+    } else if (keepSmallBuf) {
+      const merged = new Uint8Array(bytesChecked);
+      let off = 0;
+      for (const p of smallBufParts) {
+        merged.set(p, off);
+        off += p.length;
+      }
+      sha256Out = await sha256Hex(merged);
+      if (expectedSingleEtag) {
+        etagMatch = (await md5Hex(merged)) === expectedSingleEtag;
+      }
+    } else {
+      sha256Out = await sha256Hex(chunkShaDigests.join(":"));
+    }
+
+    const sizeVerified = bytesChecked === v.size;
     return {
-      ok: expectedSingleEtag ? actualMd5 === expectedSingleEtag : body.length === v.size,
-      sizeVerified: body.length === v.size,
-      bytesChecked: body.length,
-      etagMatch: expectedSingleEtag ? actualMd5 === expectedSingleEtag : true,
-      sha256: await sha256Hex(body),
+      ok: sizeVerified && etagMatch,
+      sizeVerified,
+      bytesChecked,
+      etagMatch,
+      sha256: sha256Out,
     };
   }
 

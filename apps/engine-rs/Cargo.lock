@@ -1422,6 +1422,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "bytes",
+ "futures-core",
  "hex",
  "jsonwebtoken",
  "rand 0.8.8",

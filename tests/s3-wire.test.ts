@@ -446,6 +446,60 @@ describe("Full S3 Protocol Compatibility Suite (@aws-sdk/client-s3 v3 2025/2026 
     ).rejects.toThrow();
   });
 
+  it("shards large multi-chunk objects with D1-safe batching and streams full, ranged, and partNumber downloads accurately", async () => {
+    // 64 KiB per chunk (transport.maxChunkBytes in test suite) -> 8 MiB creates 128 distinct Telegram chunks
+    // (128 * 10 = 1,280 SQL bind vars -> exercises 16 D1-safe batched inserts of 8 rows!)
+    const chunkSize = transport.maxChunkBytes;
+    const totalSize = 8 * 1024 * 1024;
+    const expectedChunks = Math.ceil(totalSize / chunkSize);
+    const bigPayload = new Uint8Array(totalSize);
+    for (let i = 0; i < totalSize; i++) bigPayload[i] = (i * 31 + (i >> 8)) & 0xff;
+    const expectedSha = await sha256Hex(bigPayload);
+
+    const beforeUploads = transport.uploadCount;
+    await s3.send(
+      new PutObjectCommand({
+        Bucket: "alpha-bucket",
+        Key: "sharded/128-chunks.bin",
+        Body: bigPayload,
+      }),
+    );
+    expect(transport.uploadCount - beforeUploads).toBe(expectedChunks);
+
+    // 1. Streaming full GET reassembles all 128 chunks bit-for-bit
+    const fullRes = await s3.send(new GetObjectCommand({ Bucket: "alpha-bucket", Key: "sharded/128-chunks.bin" }));
+    const fullBytes = await fullRes.Body!.transformToByteArray();
+    expect(fullBytes.length).toBe(totalSize);
+    expect(await sha256Hex(fullBytes)).toBe(expectedSha);
+
+    // 2. Arbitrary Range spanning exactly 4 chunks (chunks 10..13) without touching the other 124 chunks!
+    const rangeStart = 10 * chunkSize + 777;
+    const rangeEnd = 13 * chunkSize + 1234;
+    const beforeDownloads = transport.downloadCount;
+    const rangeRes = await s3.send(
+      new GetObjectCommand({
+        Bucket: "alpha-bucket",
+        Key: "sharded/128-chunks.bin",
+        Range: `bytes=${rangeStart}-${rangeEnd}`,
+      }),
+    );
+    const rangeBytes = await rangeRes.Body!.transformToByteArray();
+    expect(rangeBytes).toEqual(bigPayload.subarray(rangeStart, rangeEnd + 1));
+    // Only 4 overlapping chunks touched out of 128!
+    expect(transport.downloadCount - beforeDownloads).toBe(4);
+
+    // 3. Part-number read on multipart object (big/archive.tar has 2 parts)
+    const part2Res = await s3.send(
+      new GetObjectCommand({
+        Bucket: "alpha-bucket",
+        Key: "big/archive.tar",
+        PartNumber: 2,
+      }),
+    );
+    const part2Bytes = await part2Res.Body!.transformToByteArray();
+    expect(part2Bytes.length).toBe(100 * 1024);
+  });
+
   it("maps Telegram FloodWait cleanly to S3 503 SlowDown + Retry-After header", async () => {
     await s3.send(new CreateBucketCommand({ Bucket: "flood-bucket" }));
     transport.injectedFloodWaitSeconds = 7;
@@ -458,6 +512,11 @@ describe("Full S3 Protocol Compatibility Suite (@aws-sdk/client-s3 v3 2025/2026 
     expect(resp.status).toBe(503);
     expect(resp.headers.get("retry-after")).toBe("7");
     expect(await resp.text()).toContain("<Code>SlowDown</Code>");
+
+    // Follow-up request while all bots are cooling down MUST ALSO return 503 SlowDown (never 500)!
+    const resp2 = await fetch(putUrl, { method: "PUT", body: randomBytes(32 * 1024) });
+    expect(resp2.status).toBe(503);
+    expect(Number(resp2.headers.get("retry-after") || "0")).toBeGreaterThanOrEqual(1);
 
     // Clean up empty bucket deletion
     await s3.send(new DeleteBucketCommand({ Bucket: "flood-bucket" }));
