@@ -98,6 +98,191 @@ export const updateQuotaSchema = z.object({
   maxDailyEgressBytes: z.number().int().min(0),
 });
 
+// ============================================================================
+// Enterprise Scoped Access Tiers, Permissions, Management API & MCP Contracts
+// ============================================================================
+
+export const accessTierSchema = z.enum(["instance_admin", "workspace_admin", "member"]);
+export type AccessTier = z.infer<typeof accessTierSchema>;
+
+export const ALL_SCOPE_PERMISSIONS = [
+  "system:read",
+  "system:write",
+  "users:read",
+  "users:manage",
+  "workspaces:read",
+  "workspaces:manage",
+  "workspaces:members",
+  "buckets:read",
+  "buckets:write",
+  "buckets:delete",
+  "buckets:policy",
+  "objects:read",
+  "objects:write",
+  "objects:delete",
+  "objects:presign",
+  "objects:stream",
+  "s3keys:read",
+  "s3keys:manage",
+  "telegram:read",
+  "telegram:manage",
+  "infra:read",
+  "infra:manage",
+  "audit:read",
+  "security:manage",
+  "mcp:manage",
+] as const;
+
+export const scopePermissionSchema = z.enum(ALL_SCOPE_PERMISSIONS);
+export type TelefsScopePermission = z.infer<typeof scopePermissionSchema>;
+
+export const READ_ONLY_PERMISSIONS: readonly TelefsScopePermission[] = [
+  "system:read",
+  "users:read",
+  "workspaces:read",
+  "buckets:read",
+  "objects:read",
+  "objects:presign",
+  "objects:stream",
+  "s3keys:read",
+  "telegram:read",
+  "infra:read",
+  "audit:read",
+];
+
+export const MEMBER_MAX_PERMISSIONS: readonly TelefsScopePermission[] = [
+  "workspaces:read",
+  "buckets:read",
+  "objects:read",
+  "objects:write",
+  "objects:delete",
+  "objects:presign",
+  "objects:stream",
+  "s3keys:read",
+  "s3keys:manage",
+];
+
+export const WORKSPACE_ADMIN_MAX_PERMISSIONS: readonly TelefsScopePermission[] = [
+  ...MEMBER_MAX_PERMISSIONS,
+  "workspaces:members",
+  "buckets:write",
+  "buckets:delete",
+  "buckets:policy",
+  "audit:read",
+  "mcp:manage",
+];
+
+export const INSTANCE_ADMIN_MAX_PERMISSIONS: readonly TelefsScopePermission[] = [...ALL_SCOPE_PERMISSIONS];
+
+export const TIER_MAX_PERMISSIONS: Record<AccessTier, readonly TelefsScopePermission[]> = {
+  instance_admin: INSTANCE_ADMIN_MAX_PERMISSIONS,
+  workspace_admin: WORKSPACE_ADMIN_MAX_PERMISSIONS,
+  member: MEMBER_MAX_PERMISSIONS,
+};
+
+export const scopedTokenPolicySchema = z.object({
+  kind: z.enum(["mcp", "api"]).default("mcp"),
+  tier: accessTierSchema,
+  organizationId: z.string().min(1).nullable().optional(),
+  allowedBuckets: z.array(z.string().min(1).max(63)).max(64).optional(),
+  allowedPrefixes: z.array(z.string().min(1).max(256)).max(64).optional(),
+  permissions: z.array(scopePermissionSchema).min(1),
+  readOnly: z.boolean().default(false),
+});
+export type ScopedTokenPolicy = z.infer<typeof scopedTokenPolicySchema>;
+
+export const createScopedTokenSchema = z.object({
+  name: z.string().min(1).max(120),
+  kind: z.enum(["mcp", "api"]).default("mcp"),
+  tier: accessTierSchema.default("member"),
+  organizationId: z.string().min(1).nullable().optional(),
+  allowedBuckets: z.array(z.string().min(1).max(63)).max(64).optional(),
+  allowedPrefixes: z.array(z.string().min(1).max(256)).max(64).optional(),
+  permissions: z.array(scopePermissionSchema).optional(),
+  readOnly: z.boolean().default(false),
+  expiresInSeconds: z.number().int().min(60).max(365 * 24 * 60 * 60).nullable().optional(),
+});
+export type CreateScopedTokenInput = z.infer<typeof createScopedTokenSchema>;
+
+export interface ScopedTokenDTO {
+  id: string;
+  name: string;
+  prefix: string;
+  start: string;
+  kind: "mcp" | "api";
+  tier: AccessTier;
+  organizationId: string | null;
+  allowedBuckets: string[];
+  allowedPrefixes: string[];
+  permissions: TelefsScopePermission[];
+  readOnly: boolean;
+  enabled: boolean;
+  ownerUserId: string;
+  expiresAt: string | null;
+  lastUsedAt: string | null;
+  createdAt: string;
+}
+
+export interface WhoAmIDTO {
+  userId: string;
+  email: string;
+  name: string;
+  instanceRole: "admin" | "user";
+  effectiveTier: AccessTier;
+  activeOrganizationId: string | null;
+  activeOrganizationRole: string | null;
+  authMethod: "session" | "api_key" | "mcp_token";
+  tokenId: string | null;
+  readOnly: boolean;
+  allowedBuckets: string[] | null;
+  allowedPrefixes: string[] | null;
+  permissions: TelefsScopePermission[];
+  workspaces: Array<{
+    id: string;
+    name: string;
+    slug: string;
+    role: string;
+  }>;
+}
+
+export interface WorkspaceSummaryDTO {
+  id: string;
+  name: string;
+  slug: string;
+  logo: string | null;
+  myRole: string | null;
+  memberCount: number;
+  bucketCount: number;
+  usedTelegramBytes: number;
+  maxTelegramBytes: number;
+  createdAt: string;
+}
+
+export interface WorkspaceMemberDTO {
+  id: string;
+  userId: string;
+  email: string;
+  name: string;
+  role: string;
+  banned: boolean;
+  createdAt: string;
+}
+
+export interface AdminUserDTO {
+  id: string;
+  name: string;
+  email: string;
+  role: string;
+  banned: boolean;
+  banReason: string | null;
+  emailVerified: boolean;
+  twoFactorEnabled: boolean;
+  workspaceCount: number;
+  bucketCount: number;
+  usedTelegramBytes: number;
+  createdAt: string;
+}
+
 export interface SystemStatusDTO {
   initialized: boolean;
   deploymentProfile: DeploymentProfile;

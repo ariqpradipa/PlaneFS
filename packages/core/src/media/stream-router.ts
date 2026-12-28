@@ -28,6 +28,11 @@ import {
   rewriteHlsPlaylistWithToken,
   verifyStreamToken,
 } from "./mime.js";
+import {
+  extractScopedApiKeyFromRequest,
+  resolveAuthorizedBucket,
+  resolveRequestPrincipal,
+} from "../auth/rbac.js";
 import { RustEngineTransport } from "../telegram/engine-client.js";
 
 export interface MediaStreamRouterDeps {
@@ -130,52 +135,27 @@ export function createMediaStreamRouter(deps: MediaStreamRouterDeps) {
       authorized = true;
     }
 
-    const userCanReadBucket = async (userId: string, role: string): Promise<boolean> => {
-      if (role === "admin" || bucket.ownerUserId === userId) return true;
-      if (bucket.ownerType === "organization" && bucket.ownerOrgId) {
-        const [m] = await db
-          .select()
-          .from(schema.member)
-          .where(and(eq(schema.member.organizationId, bucket.ownerOrgId), eq(schema.member.userId, userId)))
-          .limit(1);
-        return Boolean(m);
-      }
-      return false;
-    };
-
-    // (2) Direct REST Management API Key (`x-api-key: tfs_mgmt_...`)
+    // (2) Scoped API / MCP Token (`x-api-key` or `Authorization: Bearer tfs_mcp_...` / `tfs_mgmt_...`)
+    //     OR Better Auth session cookie / CLI Bearer — strictly enforced via zero-trust RBAC!
     if (!authorized) {
-      const rawApiKey = req.headers.get("x-api-key");
-      if (rawApiKey) {
-        try {
-          const verified = await (deps.auth.api as any).verifyApiKey({ body: { key: rawApiKey } });
-          if (verified?.valid && verified?.key?.referenceId) {
-            const [u] = await db
-              .select()
-              .from(schema.user)
-              .where(eq(schema.user.id, verified.key.referenceId))
-              .limit(1);
-            if (u && !u.banned && (await userCanReadBucket(u.id, u.role ?? "user"))) {
-              authorized = true;
-            }
-          }
-        } catch {
-          // fall through
+      const hasScopedKey = Boolean(extractScopedApiKeyFromRequest(req));
+      const principal = await resolveRequestPrincipal({
+        req,
+        db,
+        auth: deps.auth,
+        disableCookieCache: hasScopedKey,
+      });
+      if (principal) {
+        const authz = await resolveAuthorizedBucket({
+          db,
+          principal,
+          bucketName: bucket.name,
+          requiredPermission: "objects:read",
+          objectKey: key,
+        });
+        if (authz.ok) {
+          authorized = true;
         }
-      }
-    }
-
-    // (3) Better Auth session cookie OR `Authorization: Bearer <token>`
-    if (!authorized) {
-      try {
-        const session = await deps.auth.api.getSession({ headers: req.headers });
-        if (session?.user && !(session.user as any).banned) {
-          if (await userCanReadBucket(session.user.id, (session.user as any).role ?? "user")) {
-            authorized = true;
-          }
-        }
-      } catch {
-        // fall through to public bucket policy
       }
     }
 

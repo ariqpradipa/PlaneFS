@@ -8,6 +8,7 @@ import { createManagementApi } from "./api/management.js";
 import { type BetterAuthSecondaryStorage, createTelefsAuth } from "./auth/create-auth.js";
 import { normalizeMasterKey } from "./crypto/tfenc.js";
 import * as sqliteSchema from "./db/schema.sqlite.js";
+import { createTelefsMcpRouter } from "./mcp/server.js";
 import { createMediaStreamRouter } from "./media/stream-router.js";
 import { createS3Handler } from "./s3/router.js";
 import { appendSignedAuditLog, applyHttpSecurityHeaders, isTrustedCsrfOrigin } from "./security/hardening.js";
@@ -161,6 +162,17 @@ export function createTelefsApp(opts: TelefsAppOptions) {
     deploymentProfile: opts.deploymentProfile,
   });
 
+  const mcpRouter = createTelefsMcpRouter({
+    db: opts.db,
+    auth,
+    engine,
+    masterEncryptionKey: opts.masterEncryptionKey,
+    baseURL: opts.baseURL,
+    s3Region: opts.s3Region ?? "us-east-1",
+    deploymentProfile: opts.deploymentProfile,
+    capabilities: opts.capabilities,
+  });
+
   const app = new Hono();
 
   // Global Defense-in-Depth HTTP Security Headers (HSTS, CSP, nosniff, X-Frame-Options, Referrer-Policy, no-store on API)
@@ -234,6 +246,9 @@ export function createTelefsApp(opts: TelefsAppOptions) {
 
   // 2.5 High-Speed Media Streaming Gateway (/_telefs/stream/:bucket/* — Video, Audio, HLS, DASH, VLC/MPV)
   app.route("/_telefs/stream", mediaStreamRouter);
+
+  // 2.6 Enterprise Scoped Streamable HTTP MCP Server (/_telefs/mcp)
+  app.route("/_telefs/mcp", mcpRouter);
 
   // 3. Console SPA (/_telefs & /_telefs/*)
   app.get("/_telefs", async (c) => {

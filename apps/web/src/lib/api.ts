@@ -1,9 +1,16 @@
 import type {
+  AccessTier,
+  AdminUserDTO,
   ObjectDetailDTO,
   OverviewMetricsDTO,
   RegistrationMode,
   S3KeyScopeRule,
+  ScopedTokenDTO,
   SystemStatusDTO,
+  TelefsScopePermission,
+  WhoAmIDTO,
+  WorkspaceMemberDTO,
+  WorkspaceSummaryDTO,
 } from "@telefs/contracts";
 
 const API_BASE = "/_telefs/api/v1";
@@ -263,7 +270,52 @@ export type InitiateUploadResponseDTO =
 
 export const api = {
   // System & Setup
+  getWhoAmI: () => request<WhoAmIDTO>("/whoami"),
   getSystemStatus: () => request<SystemStatusDTO>("/system/status"),
+
+  // Scoped MCP & Management API Tokens
+  listScopedTokens: (params?: { kind?: "mcp" | "api"; organizationId?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.kind) qs.set("kind", params.kind);
+    if (params?.organizationId) qs.set("organizationId", params.organizationId);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request<{ tokens: ScopedTokenDTO[] }>(`/tokens${suffix}`);
+  },
+  createScopedToken: (payload: {
+    name: string;
+    kind: "mcp" | "api";
+    tier: AccessTier;
+    organizationId?: string | null;
+    allowedBuckets?: string[];
+    allowedPrefixes?: string[];
+    permissions?: TelefsScopePermission[];
+    readOnly?: boolean;
+    expiresInSeconds?: number | null;
+  }) =>
+    request<{
+      token: ScopedTokenDTO;
+      secret: string;
+      mcpConfig?: { mcpUrl: string; mcpServers: Record<string, unknown> };
+    }>("/tokens", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateScopedToken: (id: string, enabled: boolean) =>
+    request<{ ok: boolean }>(`/tokens/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ enabled }),
+    }),
+  revokeScopedToken: (id: string) =>
+    request<{ ok: boolean }>(`/tokens/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+
+  // Workspaces & Admin Users (Management API)
+  listWorkspaces: () => request<{ workspaces: WorkspaceSummaryDTO[] }>("/workspaces"),
+  listWorkspaceMembers: (orgId: string) =>
+    request<{ members: WorkspaceMemberDTO[]; invitations: unknown[] }>(`/workspaces/${encodeURIComponent(orgId)}/members`),
+  listAdminUsers: (search?: string) =>
+    request<{ users: AdminUserDTO[] }>(`/admin/users${search ? `?search=${encodeURIComponent(search)}` : ""}`),
   completeSetup: (payload: {
     registrationMode: RegistrationMode;
     botTokens?: string[];

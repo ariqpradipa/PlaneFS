@@ -1,12 +1,14 @@
 import * as React from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import type { S3KeyScopeRule, SystemStatusDTO } from "@telefs/contracts";
+import type { AccessTier, S3KeyScopeRule, ScopedTokenDTO, SystemStatusDTO } from "@telefs/contracts";
 import {
   AlertTriangleIcon,
+  BotIcon,
   CopyIcon,
   KeyRoundIcon,
   PlusIcon,
   RefreshCwIcon,
+  ShieldCheckIcon,
   TerminalIcon,
   Trash2Icon,
 } from "lucide-react";
@@ -64,7 +66,6 @@ import {
 } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api, type CreatedS3KeyDTO, type S3AccessKeyDTO } from "@/lib/api";
-import { authClient } from "@/lib/auth-client";
 import { copyToClipboard, formatDate, formatRelativeTime } from "@/lib/format";
 import { buildS3Snippets } from "@/lib/snippets";
 
@@ -88,18 +89,14 @@ export function AccessView({ status, activeOrganizationId }: AccessViewProps) {
     queryFn: () => api.listBuckets(),
   });
 
-  const mgmtKeysQuery = useQuery({
-    queryKey: ["mgmt-api-keys"],
-    queryFn: async () => {
-      const res = await authClient.apiKey.list();
-      if (res.error) throw new Error(res.error.message || "Failed to list API keys");
-      const raw = res.data as unknown;
-      if (Array.isArray(raw)) return raw;
-      if (raw && typeof raw === "object" && "apiKeys" in raw && Array.isArray((raw as { apiKeys: unknown[] }).apiKeys)) {
-        return (raw as { apiKeys: unknown[] }).apiKeys;
-      }
-      return [];
-    },
+  const whoAmIQuery = useQuery({
+    queryKey: ["whoami", activeOrganizationId ?? "personal"],
+    queryFn: () => api.getWhoAmI(),
+  });
+
+  const scopedTokensQuery = useQuery({
+    queryKey: ["scoped-tokens", activeOrganizationId ?? "personal"],
+    queryFn: () => api.listScopedTokens(),
   });
 
   // Create S3 Key state
@@ -115,13 +112,23 @@ export function AccessView({ status, activeOrganizationId }: AccessViewProps) {
   const [revealedS3, setRevealedS3] = React.useState<CreatedS3KeyDTO | null>(null);
   const [revokeS3Target, setRevokeS3Target] = React.useState<S3AccessKeyDTO | null>(null);
 
-  // Create Management API Key state
-  const [createMgmtOpen, setCreateMgmtOpen] = React.useState(false);
-  const [mgmtName, setMgmtName] = React.useState("");
-  const [mgmtExpiryDays, setMgmtExpiryDays] = React.useState("90");
-  const [creatingMgmt, setCreatingMgmt] = React.useState(false);
-  const [revealedMgmtKey, setRevealedMgmtKey] = React.useState<string | null>(null);
-  const [deleteMgmtId, setDeleteMgmtId] = React.useState<string | null>(null);
+  // Create Scoped MCP / Management API Token state
+  const [createTokenOpen, setCreateTokenOpen] = React.useState(false);
+  const [tokenName, setTokenName] = React.useState("");
+  const [tokenKind, setTokenKind] = React.useState<"mcp" | "api">("mcp");
+  const [tokenTier, setTokenTier] = React.useState<AccessTier>("member");
+  const [tokenOrgId, setTokenOrgId] = React.useState<string>(activeOrganizationId ?? "");
+  const [tokenReadOnly, setTokenReadOnly] = React.useState(false);
+  const [tokenBucketsInput, setTokenBucketsInput] = React.useState("");
+  const [tokenPrefixesInput, setTokenPrefixesInput] = React.useState("");
+  const [tokenExpiryDays, setTokenExpiryDays] = React.useState("90");
+  const [creatingToken, setCreatingToken] = React.useState(false);
+  const [revealedToken, setRevealedToken] = React.useState<{
+    token: ScopedTokenDTO;
+    secret: string;
+    mcpConfig?: { mcpUrl: string; mcpServers: Record<string, unknown> };
+  } | null>(null);
+  const [revokeTokenTarget, setRevokeTokenTarget] = React.useState<ScopedTokenDTO | null>(null);
 
   // Snippet generator controls
   const [snippetBucket, setSnippetBucket] = React.useState("");
@@ -129,15 +136,15 @@ export function AccessView({ status, activeOrganizationId }: AccessViewProps) {
 
   const s3Keys = React.useMemo(() => s3KeysQuery.data?.keys ?? [], [s3KeysQuery.data]);
   const buckets = React.useMemo(() => bucketsQuery.data?.buckets ?? [], [bucketsQuery.data]);
-  const mgmtKeys = (mgmtKeysQuery.data ?? []) as Array<{
-    id: string;
-    name?: string | null;
-    prefix?: string | null;
-    start?: string | null;
-    enabled?: boolean;
-    expiresAt?: string | Date | null;
-    createdAt?: string | Date | null;
-  }>;
+  const scopedTokens = React.useMemo(() => scopedTokensQuery.data?.tokens ?? [], [scopedTokensQuery.data]);
+  const whoAmI = whoAmIQuery.data;
+  const adminWorkspaces = React.useMemo(
+    () =>
+      (whoAmI?.workspaces ?? []).filter(
+        (w) => whoAmI?.instanceRole === "admin" || w.role === "owner" || w.role === "admin"
+      ),
+    [whoAmI]
+  );
 
   const snippets = React.useMemo(
     () =>
@@ -208,44 +215,65 @@ export function AccessView({ status, activeOrganizationId }: AccessViewProps) {
     }
   };
 
-  const handleCreateMgmtKey = async (e: React.FormEvent) => {
+  const handleCreateScopedToken = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!mgmtName.trim()) return;
-    setCreatingMgmt(true);
+    if (!tokenName.trim()) return;
+    setCreatingToken(true);
     try {
-      const days = Number(mgmtExpiryDays);
-      const res = await authClient.apiKey.create({
-        name: mgmtName.trim(),
-        expiresIn: Number.isFinite(days) && days > 0 ? days * 24 * 60 * 60 : undefined,
+      const days = Number(tokenExpiryDays);
+      const allowedBuckets = tokenBucketsInput
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const allowedPrefixes = tokenPrefixesInput
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const resolvedOrg =
+        tokenTier === "instance_admin"
+          ? null
+          : tokenOrgId.trim() || (tokenTier === "workspace_admin" ? (activeOrganizationId ?? adminWorkspaces[0]?.id ?? null) : null);
+
+      const created = await api.createScopedToken({
+        name: tokenName.trim(),
+        kind: tokenKind,
+        tier: tokenTier,
+        organizationId: resolvedOrg,
+        allowedBuckets: allowedBuckets.length > 0 ? allowedBuckets : undefined,
+        allowedPrefixes: allowedPrefixes.length > 0 ? allowedPrefixes : undefined,
+        readOnly: tokenReadOnly,
+        expiresInSeconds: Number.isFinite(days) && days > 0 ? days * 24 * 60 * 60 : null,
       });
-      if (res.error) {
-        toast.error(res.error.message || "Failed to create API key");
-        return;
-      }
-      setRevealedMgmtKey(res.data?.key ?? null);
-      setMgmtName("");
-      await queryClient.invalidateQueries({ queryKey: ["mgmt-api-keys"] });
-      toast.success("Management REST API key created");
+      setRevealedToken(created);
+      setTokenName("");
+      await queryClient.invalidateQueries({ queryKey: ["scoped-tokens"] });
+      toast.success(tokenKind === "mcp" ? "Scoped MCP token created" : "Scoped Management API key created");
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to create API key");
+      toast.error(err instanceof Error ? err.message : "Failed to create token");
     } finally {
-      setCreatingMgmt(false);
+      setCreatingToken(false);
     }
   };
 
-  const handleDeleteMgmtKey = async () => {
-    if (!deleteMgmtId) return;
+  const handleToggleScopedToken = async (tok: ScopedTokenDTO, enabled: boolean) => {
     try {
-      const res = await authClient.apiKey.delete({ keyId: deleteMgmtId });
-      if (res.error) {
-        toast.error(res.error.message || "Failed to delete API key");
-        return;
-      }
-      setDeleteMgmtId(null);
-      await queryClient.invalidateQueries({ queryKey: ["mgmt-api-keys"] });
-      toast.success("REST API key deleted");
+      await api.updateScopedToken(tok.id, enabled);
+      await queryClient.invalidateQueries({ queryKey: ["scoped-tokens"] });
+      toast.success(`Token ${enabled ? "enabled" : "disabled"}`);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Delete failed");
+      toast.error(err instanceof Error ? err.message : "Failed to update token");
+    }
+  };
+
+  const handleRevokeScopedToken = async () => {
+    if (!revokeTokenTarget) return;
+    try {
+      await api.revokeScopedToken(revokeTokenTarget.id);
+      setRevokeTokenTarget(null);
+      await queryClient.invalidateQueries({ queryKey: ["scoped-tokens"] });
+      toast.success("Token revoked");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Revoke failed");
     }
   };
 
@@ -253,9 +281,9 @@ export function AccessView({ status, activeOrganizationId }: AccessViewProps) {
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl font-semibold tracking-tight">Access Keys &amp; S3 Client Snippets</h1>
+          <h1 className="text-xl font-semibold tracking-tight">Access Keys, MCP &amp; API Tokens</h1>
           <p className="text-sm text-muted-foreground">
-            Mint scoped AWS SigV4 keys, Better Auth Management REST API keys, and copy-ready client configurations.
+            Mint scoped AWS SigV4 keys, role-scoped Streamable HTTP MCP tokens, and Management REST API tokens.
           </p>
         </div>
         <Button
@@ -263,7 +291,7 @@ export function AccessView({ status, activeOrganizationId }: AccessViewProps) {
           size="sm"
           onClick={() => {
             void s3KeysQuery.refetch();
-            void mgmtKeysQuery.refetch();
+            void scopedTokensQuery.refetch();
           }}
         >
           <RefreshCwIcon className="size-3.5" />
@@ -274,7 +302,7 @@ export function AccessView({ status, activeOrganizationId }: AccessViewProps) {
       <Tabs defaultValue="s3">
         <TabsList>
           <TabsTrigger value="s3">S3 Access Keys ({s3Keys.length})</TabsTrigger>
-          <TabsTrigger value="mgmt">Management API Keys ({mgmtKeys.length})</TabsTrigger>
+          <TabsTrigger value="mgmt">MCP &amp; Management API ({scopedTokens.length})</TabsTrigger>
           <TabsTrigger value="snippets">S3 Client Snippets (6)</TabsTrigger>
         </TabsList>
 
@@ -398,22 +426,23 @@ export function AccessView({ status, activeOrganizationId }: AccessViewProps) {
           )}
         </TabsContent>
 
-        {/* MANAGEMENT REST API KEYS TAB */}
+        {/* SCOPED MCP & MANAGEMENT API TOKENS TAB */}
         <TabsContent value="mgmt" className="mt-4 space-y-4">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="text-xs text-muted-foreground">
-              Authenticate automated scripts against <span className="font-mono">/_telefs/api/v1/*</span> via{" "}
-              <span className="font-mono">x-api-key</span> header (powered by Better Auth).
+              Connect AI agents to <span className="font-mono">/_telefs/mcp</span> (Streamable HTTP MCP) or scripts to{" "}
+              <span className="font-mono">/_telefs/api/v1/*</span> with strict three-tier RBAC scoping.
             </div>
             <Button
               size="sm"
               onClick={() => {
-                setRevealedMgmtKey(null);
-                setCreateMgmtOpen(true);
+                setRevealedToken(null);
+                setTokenOrgId(activeOrganizationId ?? adminWorkspaces[0]?.id ?? "");
+                setCreateTokenOpen(true);
               }}
             >
               <PlusIcon className="size-4" />
-              Create REST API Key
+              Create MCP / API Token
             </Button>
           </div>
 
@@ -421,45 +450,74 @@ export function AccessView({ status, activeOrganizationId }: AccessViewProps) {
             <Table>
               <TableHeader>
                 <TableRow>
-                  <TableHead>Name</TableHead>
-                  <TableHead>Prefix</TableHead>
-                  <TableHead>Status</TableHead>
+                  <TableHead>Token &amp; Type</TableHead>
+                  <TableHead>Tier &amp; Scope</TableHead>
+                  <TableHead>Sandbox</TableHead>
                   <TableHead>Expires</TableHead>
-                  <TableHead>Created</TableHead>
-                  <TableHead className="text-right">Delete</TableHead>
+                  <TableHead>Enabled</TableHead>
+                  <TableHead className="text-right">Revoke</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {mgmtKeys.length === 0 ? (
+                {scopedTokens.length === 0 ? (
                   <TableRow>
                     <TableCell colSpan={6} className="py-8 text-center text-xs text-muted-foreground">
-                      No Management REST API keys created yet.
+                      No scoped MCP or Management API tokens created yet.
                     </TableCell>
                   </TableRow>
                 ) : (
-                  mgmtKeys.map((mk) => (
-                    <TableRow key={mk.id}>
-                      <TableCell className="font-medium">{mk.name || "Untitled Key"}</TableCell>
-                      <TableCell className="font-mono text-xs text-muted-foreground">
-                        {mk.start || mk.prefix || "tfs_mgmt_"}••••
+                  scopedTokens.map((tok) => (
+                    <TableRow key={tok.id}>
+                      <TableCell>
+                        <div className="flex items-center gap-2">
+                          <span className="font-medium">{tok.name}</span>
+                          <Badge variant={tok.kind === "mcp" ? "default" : "secondary"} className="text-[10px]">
+                            {tok.kind === "mcp" ? "MCP" : "API"}
+                          </Badge>
+                        </div>
+                        <div className="font-mono text-xs text-muted-foreground">
+                          {tok.start || tok.prefix}••••
+                        </div>
                       </TableCell>
                       <TableCell>
-                        <Badge variant={mk.enabled === false ? "destructive" : "secondary"} className="text-[11px]">
-                          {mk.enabled === false ? "Disabled" : "Active"}
-                        </Badge>
+                        <div className="flex flex-wrap items-center gap-1">
+                          <Badge
+                            variant={tok.tier === "instance_admin" ? "destructive" : tok.tier === "workspace_admin" ? "secondary" : "outline"}
+                            className="font-mono text-[10px]"
+                          >
+                            {tok.tier}
+                          </Badge>
+                          {tok.readOnly && (
+                            <Badge variant="outline" className="text-[10px]">
+                              read-only
+                            </Badge>
+                          )}
+                          {tok.organizationId && (
+                            <Badge variant="outline" className="font-mono text-[10px]">
+                              ws:{tok.organizationId.slice(0, 10)}
+                            </Badge>
+                          )}
+                        </div>
+                      </TableCell>
+                      <TableCell className="font-mono text-[11px] text-muted-foreground">
+                        {tok.allowedBuckets.length > 0 ? `buckets:${tok.allowedBuckets.join(",")}` : "all-in-scope"}
+                        {tok.allowedPrefixes.length > 0 ? ` · prefix:${tok.allowedPrefixes.join(",")}` : ""}
                       </TableCell>
                       <TableCell className="text-xs text-muted-foreground tabular-nums">
-                        {mk.expiresAt ? formatDate(mk.expiresAt) : "Never"}
+                        {tok.expiresAt ? formatDate(tok.expiresAt) : "Never"}
                       </TableCell>
-                      <TableCell className="text-xs text-muted-foreground tabular-nums">
-                        {formatDate(mk.createdAt)}
+                      <TableCell>
+                        <Switch
+                          checked={tok.enabled}
+                          onCheckedChange={(v) => void handleToggleScopedToken(tok, v)}
+                        />
                       </TableCell>
                       <TableCell className="text-right">
                         <Button
                           variant="ghost"
                           size="icon-xs"
-                          onClick={() => setDeleteMgmtId(mk.id)}
-                          aria-label="Delete API key"
+                          onClick={() => setRevokeTokenTarget(tok)}
+                          aria-label="Revoke token"
                         >
                           <Trash2Icon className="size-3.5 text-destructive" />
                         </Button>
@@ -471,11 +529,31 @@ export function AccessView({ status, activeOrganizationId }: AccessViewProps) {
             </Table>
           </Card>
 
-          <CodeBlock
-            title="REST API Example (curl)"
-            language="bash"
-            code={`curl -s "${(status.s3Endpoint || window.location.origin).replace(/\/$/, "")}/_telefs/api/v1/overview" \\\n  -H "x-api-key: tfs_mgmt_YOUR_API_KEY" | jq .`}
-          />
+          <div className="grid gap-4 lg:grid-cols-2">
+            <CodeBlock
+              title="MCP Client Config (Claude / Cursor / VS Code / T3 Code)"
+              language="json"
+              code={JSON.stringify(
+                {
+                  mcpServers: {
+                    telefs: {
+                      url: `${(status.s3Endpoint || window.location.origin).replace(/\/$/, "")}/_telefs/mcp`,
+                      headers: {
+                        Authorization: "Bearer tfs_mcp_YOUR_SCOPED_TOKEN",
+                      },
+                    },
+                  },
+                },
+                null,
+                2
+              )}
+            />
+            <CodeBlock
+              title="Management REST API Example (curl)"
+              language="bash"
+              code={`curl -s "${(status.s3Endpoint || window.location.origin).replace(/\/$/, "")}/_telefs/api/v1/whoami" \\\n  -H "Authorization: Bearer tfs_mgmt_YOUR_SCOPED_TOKEN" | jq .\n\n# OpenAPI 3.1 discovery:\ncurl -s "${(status.s3Endpoint || window.location.origin).replace(/\/$/, "")}/_telefs/api/v1/openapi.json" | jq .`}
+            />
+          </div>
         </TabsContent>
 
         {/* 6-CLIENT S3 SNIPPETS TAB */}
@@ -702,59 +780,165 @@ export function AccessView({ status, activeOrganizationId }: AccessViewProps) {
         </DialogContent>
       </Dialog>
 
-      {/* Create Management REST API Key Dialog */}
-      <Dialog open={createMgmtOpen} onOpenChange={setCreateMgmtOpen}>
-        <DialogContent className="sm:max-w-md">
-          {revealedMgmtKey ? (
+      {/* Create Scoped MCP / Management API Token Dialog */}
+      <Dialog open={createTokenOpen} onOpenChange={setCreateTokenOpen}>
+        <DialogContent className="sm:max-w-lg">
+          {revealedToken ? (
             <>
               <DialogHeader>
-                <DialogTitle>Management API Key Created</DialogTitle>
-                <DialogDescription>Copy this token now; it is hashed server-side and shown only once.</DialogDescription>
+                <DialogTitle className="flex items-center gap-2">
+                  <ShieldCheckIcon className="size-4 text-emerald-500" />
+                  Scoped {revealedToken.token.kind === "mcp" ? "MCP" : "Management API"} Token Created
+                </DialogTitle>
+                <DialogDescription>
+                  Copy this secret now — it is SHA-256 hashed server-side and shown only once.
+                </DialogDescription>
               </DialogHeader>
-              <CodeBlock title="x-api-key header token" language="text" code={revealedMgmtKey} wrap />
+              <div className="space-y-3">
+                <CodeBlock title="Secret Bearer Token" language="text" code={revealedToken.secret} wrap />
+                {revealedToken.mcpConfig && (
+                  <CodeBlock
+                    title="Ready-to-Paste MCP Client Config"
+                    language="json"
+                    code={JSON.stringify({ mcpServers: revealedToken.mcpConfig.mcpServers }, null, 2)}
+                  />
+                )}
+              </div>
               <DialogFooter>
-                <Button onClick={() => setCreateMgmtOpen(false)}>Done</Button>
+                <Button onClick={() => setCreateTokenOpen(false)}>I Have Saved This Token</Button>
               </DialogFooter>
             </>
           ) : (
-            <form onSubmit={(e) => void handleCreateMgmtKey(e)}>
+            <form onSubmit={(e) => void handleCreateScopedToken(e)}>
               <DialogHeader>
-                <DialogTitle>Create Management REST API Key</DialogTitle>
+                <DialogTitle className="flex items-center gap-2">
+                  <BotIcon className="size-4 text-sky-500" />
+                  Create Scoped MCP or Management API Token
+                </DialogTitle>
                 <DialogDescription>
-                  Issue a rate-limited <span className="font-mono">tfs_mgmt_</span> token via Better Auth.
+                  Tokens are strictly clamped to your live role and re-validated on every request.
                 </DialogDescription>
               </DialogHeader>
               <FieldGroup className="my-4">
                 <Field>
-                  <FieldLabel htmlFor="mgmt-name">Key Name</FieldLabel>
+                  <FieldLabel htmlFor="tok-name">Token Name</FieldLabel>
                   <Input
-                    id="mgmt-name"
-                    placeholder="CI/CD Automation"
-                    value={mgmtName}
-                    onChange={(e) => setMgmtName(e.target.value)}
+                    id="tok-name"
+                    placeholder="Claude Code Workspace Agent"
+                    value={tokenName}
+                    onChange={(e) => setTokenName(e.target.value)}
                     required
                   />
                 </Field>
+
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <Field>
+                    <FieldLabel>Token Type</FieldLabel>
+                    <Select value={tokenKind} onValueChange={(v) => v && setTokenKind(v as "mcp" | "api")}>
+                      <SelectTrigger className="w-full">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="mcp">MCP Server Token (tfs_mcp_)</SelectItem>
+                        <SelectItem value="api">Management REST API (tfs_mgmt_)</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </Field>
+
+                  <Field>
+                    <FieldLabel>Access Tier</FieldLabel>
+                    <Select value={tokenTier} onValueChange={(v) => v && setTokenTier(v as AccessTier)}>
+                      <SelectTrigger className="w-full">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="member">Member (Files, Presign, Stream)</SelectItem>
+                        {(whoAmI?.instanceRole === "admin" || adminWorkspaces.length > 0) && (
+                          <SelectItem value="workspace_admin">Workspace Admin (Pinned Org)</SelectItem>
+                        )}
+                        {whoAmI?.instanceRole === "admin" && (
+                          <SelectItem value="instance_admin">Instance Admin (Full Control)</SelectItem>
+                        )}
+                      </SelectContent>
+                    </Select>
+                  </Field>
+                </div>
+
+                {tokenTier !== "instance_admin" && (whoAmI?.workspaces?.length ?? 0) > 0 && (
+                  <Field>
+                    <FieldLabel>Target Workspace Scope</FieldLabel>
+                    <Select value={tokenOrgId || "__personal__"} onValueChange={(v) => setTokenOrgId(v === "__personal__" ? "" : (v ?? ""))}>
+                      <SelectTrigger className="w-full">
+                        <SelectValue placeholder="Select workspace" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {tokenTier === "member" && <SelectItem value="__personal__">Personal Account / All Member Workspaces</SelectItem>}
+                        {(tokenTier === "workspace_admin" ? adminWorkspaces : (whoAmI?.workspaces ?? [])).map((ws) => (
+                          <SelectItem key={ws.id} value={ws.id}>
+                            {ws.name} ({ws.role})
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                    <FieldDescription>
+                      Workspace-pinned tokens can never access other workspaces or global admin endpoints.
+                    </FieldDescription>
+                  </Field>
+                )}
+
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <Field>
+                    <FieldLabel htmlFor="tok-buckets">Allowed Buckets (optional)</FieldLabel>
+                    <Input
+                      id="tok-buckets"
+                      className="font-mono text-xs"
+                      placeholder="media, uploads-*"
+                      value={tokenBucketsInput}
+                      onChange={(e) => setTokenBucketsInput(e.target.value)}
+                    />
+                  </Field>
+                  <Field>
+                    <FieldLabel htmlFor="tok-prefixes">Allowed Prefixes (optional)</FieldLabel>
+                    <Input
+                      id="tok-prefixes"
+                      className="font-mono text-xs"
+                      placeholder="public/, uploads/"
+                      value={tokenPrefixesInput}
+                      onChange={(e) => setTokenPrefixesInput(e.target.value)}
+                    />
+                  </Field>
+                </div>
+
+                <div className="flex items-center justify-between rounded-lg border p-3">
+                  <div>
+                    <div className="text-sm font-medium">Strict Read-Only Mode</div>
+                    <div className="text-xs text-muted-foreground">
+                      Hides and blocks all write, upload, delete, and admin mutation tools.
+                    </div>
+                  </div>
+                  <Switch checked={tokenReadOnly} onCheckedChange={setTokenReadOnly} />
+                </div>
+
                 <Field>
-                  <FieldLabel htmlFor="mgmt-days">Expiration (Days)</FieldLabel>
+                  <FieldLabel htmlFor="tok-days">Expiration (Days)</FieldLabel>
                   <Input
-                    id="mgmt-days"
+                    id="tok-days"
                     type="number"
                     min={0}
-                    max={3650}
-                    value={mgmtExpiryDays}
-                    onChange={(e) => setMgmtExpiryDays(e.target.value)}
+                    max={365}
+                    value={tokenExpiryDays}
+                    onChange={(e) => setTokenExpiryDays(e.target.value)}
                   />
-                  <FieldDescription>Set to 0 for a non-expiring key.</FieldDescription>
+                  <FieldDescription>Set to 0 for a non-expiring token (maximum 365 days if expiring).</FieldDescription>
                 </Field>
               </FieldGroup>
               <DialogFooter>
-                <Button type="button" variant="outline" onClick={() => setCreateMgmtOpen(false)}>
+                <Button type="button" variant="outline" onClick={() => setCreateTokenOpen(false)}>
                   Cancel
                 </Button>
-                <Button type="submit" disabled={creatingMgmt || !mgmtName.trim()}>
-                  {creatingMgmt && <Spinner className="size-4" />}
-                  Create API Key
+                <Button type="submit" disabled={creatingToken || !tokenName.trim()}>
+                  {creatingToken && <Spinner className="size-4" />}
+                  Mint Scoped Token
                 </Button>
               </DialogFooter>
             </form>
@@ -781,19 +965,19 @@ export function AccessView({ status, activeOrganizationId }: AccessViewProps) {
         </AlertDialogContent>
       </AlertDialog>
 
-      {/* Delete Management Key AlertDialog */}
-      <AlertDialog open={Boolean(deleteMgmtId)} onOpenChange={(o) => !o && setDeleteMgmtId(null)}>
+      {/* Revoke Scoped MCP / API Token AlertDialog */}
+      <AlertDialog open={Boolean(revokeTokenTarget)} onOpenChange={(o) => !o && setRevokeTokenTarget(null)}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Delete Management API Key?</AlertDialogTitle>
+            <AlertDialogTitle>Revoke Token &quot;{revokeTokenTarget?.name}&quot;?</AlertDialogTitle>
             <AlertDialogDescription>
-              This permanently revokes the REST API key immediately.
+              This permanently revokes the {revokeTokenTarget?.kind === "mcp" ? "MCP" : "REST API"} token immediately.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction variant="destructive" onClick={() => void handleDeleteMgmtKey()}>
-              Delete Key
+            <AlertDialogAction variant="destructive" onClick={() => void handleRevokeScopedToken()}>
+              Revoke Token
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

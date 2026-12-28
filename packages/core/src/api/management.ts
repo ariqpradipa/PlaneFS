@@ -8,6 +8,7 @@ import {
   addTelegramChannelSchema,
   createBucketSchema,
   createS3KeySchema,
+  createScopedTokenSchema,
   type DeploymentProfile,
   type ObjectDetailDTO,
   type OverviewMetricsDTO,
@@ -18,7 +19,19 @@ import {
 import { and, asc, desc, eq, inArray, isNull, like, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import type { TelefsAuth } from "../auth/create-auth.js";
-import { createS3AccessKeyRecord, resolveS3Credential } from "../auth/s3-keys.js";
+import {
+  type BucketOperationPermission,
+  canManageWorkspace,
+  hasPermission,
+  isBucketAllowedByToken,
+  isInstanceAdmin,
+  isKeyPrefixAllowedByToken,
+  listAuthorizedBuckets,
+  type ResolvedPrincipal,
+  resolveAuthorizedBucket,
+  resolveRequestPrincipal,
+} from "../auth/rbac.js";
+import { createS3AccessKeyRecord } from "../auth/s3-keys.js";
 import { randomHex } from "../crypto/hash.js";
 import { getPqcPublicKeyFingerprints, PQC_SUITE_INFO } from "../crypto/pqc.js";
 import {
@@ -40,6 +53,29 @@ import { detectMediaKind, isHlsPlaylistKey, resolveStreamingContentType, signStr
 import { S3DomainError, type TelefsStorageEngine } from "../storage/engine.js";
 import { RustEngineTransport } from "../telegram/engine-client.js";
 import type { DecryptedBot, StorageChannelInfo } from "../telegram/types.js";
+import {
+  addOrInviteWorkspaceMember,
+  buildWhoAmIDto,
+  ControlPlaneError,
+  copyObjectZeroCopy,
+  createScopedToken,
+  createWorkspace,
+  getOrCreateTenantSignerKey,
+  getWorkspaceDetail,
+  listAdminUsers,
+  listScopedAuditLogs,
+  listScopedTokens,
+  listWorkspaceMembers,
+  listWorkspaces,
+  readObjectInline,
+  removeWorkspaceMember,
+  revokeScopedToken,
+  setAdminUserBanned,
+  setAdminUserRole,
+  setScopedTokenEnabled,
+  updateWorkspaceMemberRole,
+  uploadObjectInline,
+} from "./control-plane.js";
 
 export interface ManagementApiDeps {
   db: any;
@@ -53,68 +89,25 @@ export interface ManagementApiDeps {
   onEvent?: (event: { type: string; payload: Record<string, unknown> }) => void;
 }
 
-interface AuthPrincipal {
-  userId: string;
-  email: string;
-  name: string;
-  role: string;
-  activeOrganizationId: string | null;
-  activeTeamId: string | null;
-  impersonatedBy: string | null;
-  viaApiKey?: boolean;
-}
+type AuthPrincipal = ResolvedPrincipal;
 
 export function createManagementApi(deps: ManagementApiDeps) {
   const api = new Hono();
   const db = deps.db;
+  const cpDeps = {
+    db,
+    auth: deps.auth,
+    engine: deps.engine,
+    masterEncryptionKey: deps.masterEncryptionKey,
+    baseURL: deps.baseURL,
+  };
 
   async function requireAuth(req: Request, disableCookieCache = false): Promise<AuthPrincipal | null> {
-    // 1. Check Better Auth @better-auth/api-key REST Management header (`x-api-key`)
-    const rawApiKey = req.headers.get("x-api-key");
-    if (rawApiKey) {
-      try {
-        const verified = await (deps.auth.api as any).verifyApiKey({ body: { key: rawApiKey } });
-        if (verified?.valid && verified?.key?.referenceId) {
-          const [u] = await db.select().from(schema.user).where(eq(schema.user.id, verified.key.referenceId)).limit(1);
-          if (u && !u.banned) {
-            return {
-              userId: u.id,
-              email: u.email,
-              name: u.name,
-              role: u.role ?? "user",
-              activeOrganizationId: null,
-              activeTeamId: null,
-              impersonatedBy: null,
-              viaApiKey: true,
-            };
-          }
-        }
-      } catch {
-        // fall through to session
-      }
-      return null;
-    }
+    return await resolveRequestPrincipal({ req, db, auth: deps.auth, disableCookieCache });
+  }
 
-    // 2. Standard Better Auth session (cookie OR Bearer token from CLI!)
-    try {
-      const result = await deps.auth.api.getSession({
-        headers: req.headers,
-        ...(disableCookieCache ? { query: { disableCookieCache: true } } : {}),
-      });
-      if (!result?.user || !result?.session) return null;
-      if ((result.user as any).banned) return null;
-      return {
-        userId: result.user.id,
-        email: result.user.email,
-        name: result.user.name,
-        role: (result.user as any).role ?? "user",
-        activeOrganizationId: (result.session as any).activeOrganizationId ?? null,
-        activeTeamId: (result.session as any).activeTeamId ?? null,
-        impersonatedBy: (result.session as any).impersonatedBy ?? null,
-      };
-    } catch {
-      return null;
-    }
+  function requireAdminPerm(principal: AuthPrincipal | null, perm: Parameters<typeof hasPermission>[1]): principal is AuthPrincipal {
+    return Boolean(principal && isInstanceAdmin(principal) && hasPermission(principal, perm));
   }
 
   const masterKeyPromise = normalizeMasterKey(deps.masterEncryptionKey);
@@ -144,53 +137,232 @@ export function createManagementApi(deps: ManagementApiDeps) {
     }
   }
 
-  async function getOrCreateInternalSignerKey(principal: AuthPrincipal): Promise<{ accessKeyId: string; secretAccessKey: string }> {
-    const existing = await db
-      .select()
-      .from(schema.s3AccessKeys)
-      .where(
-        and(
-          eq(schema.s3AccessKeys.userId, principal.userId),
-          eq(schema.s3AccessKeys.label, "__telefs_console_signer__"),
-          isNull(schema.s3AccessKeys.revokedAt),
-        ),
-      )
-      .limit(1);
+  async function getOrCreateInternalSignerKey(
+    principal: AuthPrincipal,
+    bucket: typeof schema.buckets.$inferSelect,
+  ): Promise<{ accessKeyId: string; secretAccessKey: string }> {
+    return await getOrCreateTenantSignerKey(cpDeps, principal, bucket);
+  }
 
-    if (existing.length > 0) {
-      const resolved = await resolveS3Credential({
-        db,
-        masterEncryptionKey: deps.masterEncryptionKey,
-        accessKeyId: existing[0]!.accessKeyId,
-      });
-      if (resolved) return { accessKeyId: resolved.accessKeyId, secretAccessKey: resolved.secretAccessKey };
-    }
-
-    const created = await createS3AccessKeyRecord({
+  async function assertBucketAccess(
+    principal: AuthPrincipal,
+    bucketName: string,
+    requiredPermission: BucketOperationPermission = "buckets:read",
+    objectKey?: string,
+  ) {
+    const res = await resolveAuthorizedBucket({
       db,
-      masterEncryptionKey: deps.masterEncryptionKey,
-      userId: principal.userId,
-      ownerType: "user",
-      label: "__telefs_console_signer__",
-      scopes: [{ bucket: "*", prefix: "*", actions: ["read", "write", "delete", "list", "admin"] }],
+      principal,
+      bucketName,
+      requiredPermission,
+      objectKey,
     });
-    return { accessKeyId: created.accessKeyId, secretAccessKey: created.secretAccessKey };
+    if (!res.ok) {
+      if (res.status === 403) {
+        throw new ControlPlaneError(res.reason, 403, "FORBIDDEN");
+      }
+      return null;
+    }
+    return res.bucket;
   }
 
-  async function assertBucketAccess(principal: AuthPrincipal, bucketName: string) {
-    const [bucket] = await db.select().from(schema.buckets).where(eq(schema.buckets.name, bucketName)).limit(1);
-    if (!bucket) return null;
-    if (principal.role === "admin") return bucket;
-    if (bucket.ownerType === "organization" && bucket.ownerOrgId) {
-      const [m] = await db
-        .select()
-        .from(schema.member)
-        .where(and(eq(schema.member.organizationId, bucket.ownerOrgId), eq(schema.member.userId, principal.userId)))
-        .limit(1);
-      return m ? bucket : null;
+  // ==========================================================================
+  // 0. CALLER INTROSPECTION, OPENAPI DISCOVERY & SCOPED MCP/API TOKENS
+  // ==========================================================================
+  api.get("/whoami", async (c) => {
+    const principal = await requireAuth(c.req.raw, true);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    return c.json(buildWhoAmIDto(principal));
+  });
+
+  api.get("/openapi.json", (c) => {
+    const origin = new URL(c.req.url).origin;
+    return c.json({
+      openapi: "3.1.0",
+      info: {
+        title: "TeleFS Enterprise Management & MCP Control Plane API",
+        version: "0.1.0",
+        description:
+          "Zero-trust, three-tier RBAC (instance_admin, workspace_admin, member) Management REST API and Streamable HTTP MCP Server for TeleFS S3-compatible Telegram storage.",
+      },
+      servers: [{ url: `${origin}/_telefs/api/v1` }],
+      "x-telefs-mcp": {
+        endpoint: `${origin}/_telefs/mcp`,
+        protocolVersions: ["2025-03-26", "2024-11-05"],
+        authHeaders: ["Authorization: Bearer tfs_mcp_<token>", "x-api-key: tfs_mcp_<token>"],
+        tiers: ["instance_admin", "workspace_admin", "member"],
+      },
+      paths: {
+        "/whoami": { get: { summary: "Inspect authenticated identity, tier, workspace roles, and effective permissions" } },
+        "/system/status": { get: { summary: "System deployment status, capabilities, and PQC security posture" } },
+        "/overview": { get: { summary: "Storage metrics, bot pool health, R2 micro-cache ratio, and recent events" } },
+        "/tokens": { get: { summary: "List scoped MCP & Management API tokens" }, post: { summary: "Mint a scoped MCP or API token" } },
+        "/tokens/{id}": { patch: { summary: "Enable or disable a scoped token" }, delete: { summary: "Revoke a scoped token" } },
+        "/workspaces": { get: { summary: "List accessible workspaces" }, post: { summary: "Create a workspace" } },
+        "/workspaces/{orgId}": { get: { summary: "Get workspace details, buckets, and quota" } },
+        "/workspaces/{orgId}/members": { get: { summary: "List workspace members" }, post: { summary: "Add or invite workspace member" } },
+        "/workspaces/{orgId}/members/{memberId}": { patch: { summary: "Update member role" }, delete: { summary: "Remove workspace member" } },
+        "/workspaces/{orgId}/audit-logs": { get: { summary: "List workspace-scoped ML-DSA-65 signed audit logs" } },
+        "/buckets": { get: { summary: "List accessible buckets" }, post: { summary: "Create bucket" } },
+        "/buckets/{name}": { patch: { summary: "Update bucket settings/policy" }, delete: { summary: "Delete bucket" } },
+        "/buckets/{name}/objects": { get: { summary: "List objects/folders" }, delete: { summary: "Delete objects" } },
+        "/buckets/{name}/object-detail": { get: { summary: "Inspect object metadata & Telegram chunk map" } },
+        "/buckets/{name}/object-content": { get: { summary: "Read inline object content" }, put: { summary: "Upload inline object content" } },
+        "/buckets/{name}/object-copy": { post: { summary: "Zero-copy copy object" } },
+        "/buckets/{name}/object-verify": { post: { summary: "Verify object cryptographic integrity" } },
+        "/objects/presign": { post: { summary: "Create SigV4 presigned GET/PUT URL" } },
+        "/objects/stream-url": { post: { summary: "Create signed media stream, thumbnail & download URLs" } },
+        "/s3-keys": { get: { summary: "List S3 keys" }, post: { summary: "Create scoped S3 key" } },
+        "/admin/users": { get: { summary: "Instance Admin: list users" } },
+        "/admin/users/{id}/role": { patch: { summary: "Instance Admin: set user role" } },
+        "/admin/users/{id}/ban": { post: { summary: "Instance Admin: ban user with immediate key cascade" } },
+        "/admin/users/{id}/unban": { post: { summary: "Instance Admin: unban user" } },
+        "/admin/settings": { get: { summary: "Instance Admin: get global settings" }, patch: { summary: "Instance Admin: update global settings" } },
+        "/admin/quotas": { get: { summary: "Instance Admin: list tenant quotas" }, put: { summary: "Instance Admin: set tenant quota" } },
+        "/admin/processor-nodes": { get: { summary: "Instance Admin: list Rust processor nodes" }, post: { summary: "Instance Admin: add processor node" } },
+        "/admin/audit-logs": { get: { summary: "Instance Admin: list global signed audit logs" } },
+        "/admin/audit-logs/verify": { get: { summary: "Instance Admin: cryptographically verify ML-DSA-65 audit hash chain" } },
+        "/admin/rotate-kek": { post: { summary: "Instance Admin: rotate PQC ML-KEM-768 KEK" } },
+      },
+    });
+  });
+
+  api.get("/tokens", async (c) => {
+    const principal = await requireAuth(c.req.raw);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    const kindParam = c.req.query("kind");
+    const kind = kindParam === "mcp" || kindParam === "api" ? kindParam : undefined;
+    const orgId = c.req.query("organizationId") || undefined;
+    const tokens = await listScopedTokens(cpDeps, principal, { kind, organizationId: orgId });
+    return c.json({ tokens });
+  });
+
+  api.post("/tokens", async (c) => {
+    const principal = await requireAuth(c.req.raw, true);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    const parsed = createScopedTokenSchema.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.issues[0]?.message ?? "Invalid token payload" }, 400);
     }
-    return bucket.ownerUserId === principal.userId ? bucket : null;
-  }
+    const origin = new URL(c.req.url).origin;
+    const res = await createScopedToken(cpDeps, principal, parsed.data, origin);
+    return c.json(res, 201);
+  });
+
+  api.patch("/tokens/:id", async (c) => {
+    const principal = await requireAuth(c.req.raw, true);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    const body = (await c.req.json().catch(() => ({}))) as { enabled?: boolean };
+    if (typeof body.enabled !== "boolean") {
+      return c.json({ error: "Boolean 'enabled' field required" }, 400);
+    }
+    return c.json(await setScopedTokenEnabled(cpDeps, principal, c.req.param("id"), body.enabled));
+  });
+
+  api.delete("/tokens/:id", async (c) => {
+    const principal = await requireAuth(c.req.raw, true);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    return c.json(await revokeScopedToken(cpDeps, principal, c.req.param("id")));
+  });
+
+  // ==========================================================================
+  // 0.5 INSTANCE ADMIN USER MANAGEMENT & WORKSPACE MANAGEMENT REST ENDPOINTS
+  // ==========================================================================
+  api.get("/admin/users", async (c) => {
+    const principal = await requireAuth(c.req.raw, true);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    const users = await listAdminUsers(cpDeps, principal, c.req.query("search") ?? undefined);
+    return c.json({ users });
+  });
+
+  api.patch("/admin/users/:id/role", async (c) => {
+    const principal = await requireAuth(c.req.raw, true);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    const body = (await c.req.json().catch(() => ({}))) as { role?: string };
+    if (body.role !== "admin" && body.role !== "user") {
+      return c.json({ error: "Role must be 'admin' or 'user'" }, 400);
+    }
+    return c.json(await setAdminUserRole(cpDeps, principal, c.req.param("id"), body.role));
+  });
+
+  api.post("/admin/users/:id/ban", async (c) => {
+    const principal = await requireAuth(c.req.raw, true);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    const body = (await c.req.json().catch(() => ({}))) as { reason?: string };
+    return c.json(await setAdminUserBanned(cpDeps, principal, c.req.param("id"), true, body.reason));
+  });
+
+  api.post("/admin/users/:id/unban", async (c) => {
+    const principal = await requireAuth(c.req.raw, true);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    return c.json(await setAdminUserBanned(cpDeps, principal, c.req.param("id"), false));
+  });
+
+  api.get("/workspaces", async (c) => {
+    const principal = await requireAuth(c.req.raw);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    return c.json({ workspaces: await listWorkspaces(cpDeps, principal) });
+  });
+
+  api.post("/workspaces", async (c) => {
+    const principal = await requireAuth(c.req.raw, true);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    const body = (await c.req.json().catch(() => ({}))) as { name?: string; slug?: string };
+    if (!body.name?.trim()) return c.json({ error: "Workspace name is required" }, 400);
+    const ws = await createWorkspace(cpDeps, principal, { name: body.name, slug: body.slug });
+    return c.json(ws, 201);
+  });
+
+  api.get("/workspaces/:orgId", async (c) => {
+    const principal = await requireAuth(c.req.raw);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    return c.json(await getWorkspaceDetail(cpDeps, principal, c.req.param("orgId")));
+  });
+
+  api.get("/workspaces/:orgId/members", async (c) => {
+    const principal = await requireAuth(c.req.raw);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    return c.json(await listWorkspaceMembers(cpDeps, principal, c.req.param("orgId")));
+  });
+
+  api.post("/workspaces/:orgId/members", async (c) => {
+    const principal = await requireAuth(c.req.raw, true);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    const body = (await c.req.json().catch(() => ({}))) as { email?: string; role?: string };
+    if (!body.email?.trim()) return c.json({ error: "Member email is required" }, 400);
+    const res = await addOrInviteWorkspaceMember(cpDeps, principal, c.req.param("orgId"), {
+      email: body.email,
+      role: body.role || "uploader",
+    });
+    return c.json(res, 201);
+  });
+
+  api.patch("/workspaces/:orgId/members/:memberId", async (c) => {
+    const principal = await requireAuth(c.req.raw, true);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    const body = (await c.req.json().catch(() => ({}))) as { role?: string };
+    if (!body.role?.trim()) return c.json({ error: "Role is required" }, 400);
+    return c.json(
+      await updateWorkspaceMemberRole(cpDeps, principal, c.req.param("orgId"), c.req.param("memberId"), body.role),
+    );
+  });
+
+  api.delete("/workspaces/:orgId/members/:memberId", async (c) => {
+    const principal = await requireAuth(c.req.raw, true);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    return c.json(await removeWorkspaceMember(cpDeps, principal, c.req.param("orgId"), c.req.param("memberId")));
+  });
+
+  api.get("/workspaces/:orgId/audit-logs", async (c) => {
+    const principal = await requireAuth(c.req.raw);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    const limit = Math.min(200, Math.max(1, Number(c.req.query("limit") ?? "100")));
+    const logs = await listScopedAuditLogs(cpDeps, principal, {
+      organizationId: c.req.param("orgId"),
+      limit,
+    });
+    return c.json({ logs });
+  });
 
   // ==========================================================================
   // 1. PUBLIC SYSTEM STATUS (Drives First-Run Setup Wizard & Runtime Telemetry)
@@ -243,7 +415,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
   // ==========================================================================
   api.post("/setup/complete", async (c) => {
     const principal = await requireAuth(c.req.raw, true);
-    if (!principal || principal.role !== "admin") {
+    if (!requireAdminPerm(principal, "system:write")) {
       return c.json({ error: "Super Admin authentication required" }, 403);
     }
     const body = (await c.req.json().catch(() => ({}))) as {
@@ -434,12 +606,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
     if (!principal) return c.json({ error: "Unauthorized" }, 401);
 
     const settings = await deps.engine.getSystemSettings();
-    const visibleBuckets =
-      principal.role === "admin" && !principal.activeOrganizationId
-        ? await db.select().from(schema.buckets)
-        : principal.activeOrganizationId
-          ? await db.select().from(schema.buckets).where(eq(schema.buckets.ownerOrgId, principal.activeOrganizationId))
-          : await db.select().from(schema.buckets).where(and(eq(schema.buckets.ownerType, "user"), eq(schema.buckets.ownerUserId, principal.userId)));
+    const visibleBuckets = await listAuthorizedBuckets(db, principal);
 
     const bucketIds = visibleBuckets.map((b: any) => b.id);
     const objStats =
@@ -492,8 +659,22 @@ export function createManagementApi(deps: ManagementApiDeps) {
       };
     });
 
-    const nodeRows = await db.select().from(schema.processorNodes);
-    const auditRows = await db.select().from(schema.auditLogs).orderBy(desc(schema.auditLogs.createdAt)).limit(15);
+    const nodeRows = isInstanceAdmin(principal) ? await db.select().from(schema.processorNodes) : [];
+    const auditRows = isInstanceAdmin(principal)
+      ? await db.select().from(schema.auditLogs).orderBy(desc(schema.auditLogs.createdAt)).limit(15)
+      : principal.activeOrganizationId && canManageWorkspace(principal, principal.activeOrganizationId)
+        ? await db
+            .select()
+            .from(schema.auditLogs)
+            .where(eq(schema.auditLogs.organizationId, principal.activeOrganizationId))
+            .orderBy(desc(schema.auditLogs.createdAt))
+            .limit(15)
+        : await db
+            .select()
+            .from(schema.auditLogs)
+            .where(eq(schema.auditLogs.actorUserId, principal.userId))
+            .orderBy(desc(schema.auditLogs.createdAt))
+            .limit(15);
 
     const ownerType = principal.activeOrganizationId ? "organization" : "user";
     const ownerId = principal.activeOrganizationId ?? principal.userId;
@@ -571,17 +752,22 @@ export function createManagementApi(deps: ManagementApiDeps) {
   api.get("/buckets", async (c) => {
     const principal = await requireAuth(c.req.raw);
     if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    if (!hasPermission(principal, "buckets:read")) return c.json({ error: "Forbidden: missing buckets:read" }, 403);
 
     const rows =
-      principal.activeOrganizationId
-        ? await db.select().from(schema.buckets).where(eq(schema.buckets.ownerOrgId, principal.activeOrganizationId)).orderBy(asc(schema.buckets.name))
-        : principal.role === "admin"
-          ? await db.select().from(schema.buckets).orderBy(asc(schema.buckets.name))
-          : await db
-              .select()
-              .from(schema.buckets)
-              .where(and(eq(schema.buckets.ownerType, "user"), eq(schema.buckets.ownerUserId, principal.userId)))
-              .orderBy(asc(schema.buckets.name));
+      principal.activeOrganizationId || principal.tokenPolicy?.organizationId
+        ? await listAuthorizedBuckets(db, principal)
+        : isInstanceAdmin(principal)
+          ? (await db.select().from(schema.buckets).orderBy(asc(schema.buckets.name))).filter((b: any) =>
+              isBucketAllowedByToken(principal, b.name),
+            )
+          : principal.authMethod === "session"
+            ? await db
+                .select()
+                .from(schema.buckets)
+                .where(and(eq(schema.buckets.ownerType, "user"), eq(schema.buckets.ownerUserId, principal.userId)))
+                .orderBy(asc(schema.buckets.name))
+            : await listAuthorizedBuckets(db, principal);
 
     const enriched = [];
     for (const b of rows) {
@@ -616,6 +802,9 @@ export function createManagementApi(deps: ManagementApiDeps) {
   api.post("/buckets", async (c) => {
     const principal = await requireAuth(c.req.raw, true);
     if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    if (!hasPermission(principal, "buckets:write") || principal.readOnly) {
+      return c.json({ error: "Forbidden: missing buckets:write permission" }, 403);
+    }
 
     const parsed = createBucketSchema.safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) {
@@ -623,11 +812,22 @@ export function createManagementApi(deps: ManagementApiDeps) {
     }
 
     const d = parsed.data;
+    if (!isBucketAllowedByToken(principal, d.name)) {
+      return c.json({ error: `Token scope does not authorize creating bucket '${d.name}'` }, 403);
+    }
     const [exists] = await db.select().from(schema.buckets).where(eq(schema.buckets.name, d.name)).limit(1);
     if (exists) return c.json({ error: `Bucket '${d.name}' already exists` }, 409);
 
-    const ownerType = principal.activeOrganizationId ? "organization" : d.ownerType;
-    const ownerOrgId = ownerType === "organization" ? (d.organizationId ?? principal.activeOrganizationId) : null;
+    const pinnedOrgId = principal.tokenPolicy?.organizationId ?? null;
+    const requestedOrgId = d.organizationId ?? principal.activeOrganizationId;
+    const ownerType = pinnedOrgId ? "organization" : principal.activeOrganizationId ? "organization" : d.ownerType;
+    const ownerOrgId = ownerType === "organization" ? (pinnedOrgId ?? requestedOrgId) : null;
+
+    if (ownerType === "organization") {
+      if (!ownerOrgId || !canManageWorkspace(principal, ownerOrgId)) {
+        return c.json({ error: "Forbidden: workspace admin permission required to create a workspace bucket" }, 403);
+      }
+    }
 
     const id = `bkt_${randomHex(10)}`;
     const now = Date.now();
@@ -655,7 +855,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
   api.patch("/buckets/:name", async (c) => {
     const principal = await requireAuth(c.req.raw, true);
     if (!principal) return c.json({ error: "Unauthorized" }, 401);
-    const bucket = await assertBucketAccess(principal, c.req.param("name"));
+    const bucket = await assertBucketAccess(principal, c.req.param("name"), "buckets:policy");
     if (!bucket) return c.json({ error: "Bucket not found" }, 404);
 
     const body = (await c.req.json().catch(() => ({}))) as Record<string, any>;
@@ -677,7 +877,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
   api.delete("/buckets/:name", async (c) => {
     const principal = await requireAuth(c.req.raw, true);
     if (!principal) return c.json({ error: "Unauthorized" }, 401);
-    const bucket = await assertBucketAccess(principal, c.req.param("name"));
+    const bucket = await assertBucketAccess(principal, c.req.param("name"), "buckets:delete");
     if (!bucket) return c.json({ error: "Bucket not found" }, 404);
 
     const force = c.req.query("force") === "true";
@@ -698,7 +898,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
   api.get("/buckets/:name/objects", async (c) => {
     const principal = await requireAuth(c.req.raw);
     if (!principal) return c.json({ error: "Unauthorized" }, 401);
-    const bucket = await assertBucketAccess(principal, c.req.param("name"));
+    const bucket = await assertBucketAccess(principal, c.req.param("name"), "objects:read");
     if (!bucket) return c.json({ error: "Bucket not found" }, 404);
 
     const prefix = c.req.query("prefix") ?? "";
@@ -730,6 +930,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
 
     for (const row of rows) {
       if (prefix && !row.key.startsWith(prefix)) continue;
+      if (!isKeyPrefixAllowedByToken(principal, row.key)) continue;
       if (search && !row.key.toLowerCase().includes(search)) continue;
       const rest = row.key.slice(prefix.length);
       if (delimiter && !search) {
@@ -781,10 +982,10 @@ export function createManagementApi(deps: ManagementApiDeps) {
   api.get("/buckets/:name/object-detail", async (c) => {
     const principal = await requireAuth(c.req.raw);
     if (!principal) return c.json({ error: "Unauthorized" }, 401);
-    const bucket = await assertBucketAccess(principal, c.req.param("name"));
-    if (!bucket) return c.json({ error: "Bucket not found" }, 404);
     const key = c.req.query("key");
     if (!key) return c.json({ error: "Missing key query parameter" }, 400);
+    const bucket = await assertBucketAccess(principal, c.req.param("name"), "objects:read", key);
+    if (!bucket) return c.json({ error: "Bucket not found" }, 404);
 
     const version = await deps.engine.getObjectVersion(bucket.id, key, c.req.query("versionId"));
     if (!version) return c.json({ error: "Object not found" }, 404);
@@ -868,23 +1069,85 @@ export function createManagementApi(deps: ManagementApiDeps) {
     return c.json(dto);
   });
 
+  api.put("/buckets/:name/object-content", async (c) => {
+    const principal = await requireAuth(c.req.raw, true);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    const body = (await c.req.json().catch(() => ({}))) as {
+      key?: string;
+      content?: string;
+      encoding?: "utf8" | "base64";
+      contentType?: string;
+      metadata?: Record<string, string>;
+      tags?: Record<string, string>;
+    };
+    if (!body.key || typeof body.content !== "string") {
+      return c.json({ error: "Both 'key' and string 'content' are required" }, 400);
+    }
+    const res = await uploadObjectInline(cpDeps, principal, {
+      bucket: c.req.param("name"),
+      key: body.key,
+      content: body.content,
+      encoding: body.encoding,
+      contentType: body.contentType,
+      metadata: body.metadata,
+      tags: body.tags,
+    });
+    return c.json(res, 201);
+  });
+
+  api.get("/buckets/:name/object-content", async (c) => {
+    const principal = await requireAuth(c.req.raw);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    const key = c.req.query("key");
+    if (!key) return c.json({ error: "Missing key query parameter" }, 400);
+    const enc = c.req.query("encoding");
+    const maxBytes = c.req.query("maxBytes") ? Number(c.req.query("maxBytes")) : undefined;
+    const res = await readObjectInline(cpDeps, principal, {
+      bucket: c.req.param("name"),
+      key,
+      encoding: enc === "base64" || enc === "utf8" ? enc : undefined,
+      maxBytes,
+    });
+    return c.json(res);
+  });
+
+  api.post("/buckets/:name/object-copy", async (c) => {
+    const principal = await requireAuth(c.req.raw, true);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    const body = (await c.req.json().catch(() => ({}))) as {
+      sourceKey?: string;
+      destBucket?: string;
+      destKey?: string;
+    };
+    if (!body.sourceKey || !body.destKey) {
+      return c.json({ error: "'sourceKey' and 'destKey' are required" }, 400);
+    }
+    const res = await copyObjectZeroCopy(cpDeps, principal, {
+      sourceBucket: c.req.param("name"),
+      sourceKey: body.sourceKey,
+      destBucket: body.destBucket || c.req.param("name"),
+      destKey: body.destKey,
+    });
+    return c.json(res, 201);
+  });
+
   api.post("/buckets/:name/object-verify", async (c) => {
     const principal = await requireAuth(c.req.raw);
     if (!principal) return c.json({ error: "Unauthorized" }, 401);
-    const bucket = await assertBucketAccess(principal, c.req.param("name"));
-    if (!bucket) return c.json({ error: "Bucket not found" }, 404);
     const { key } = (await c.req.json()) as { key: string };
+    const bucket = await assertBucketAccess(principal, c.req.param("name"), "objects:read", key);
+    if (!bucket) return c.json({ error: "Bucket not found" }, 404);
     const result = await deps.engine.verifyObjectIntegrity(bucket, key);
     return c.json(result);
   });
 
   api.post("/buckets/:name/folder", async (c) => {
-    const principal = await requireAuth(c.req.raw);
+    const principal = await requireAuth(c.req.raw, true);
     if (!principal) return c.json({ error: "Unauthorized" }, 401);
-    const bucket = await assertBucketAccess(principal, c.req.param("name"));
-    if (!bucket) return c.json({ error: "Bucket not found" }, 404);
     const { prefix } = (await c.req.json()) as { prefix: string };
     const clean = prefix.replace(/^\/+/, "").replace(/\/?$/, "/");
+    const bucket = await assertBucketAccess(principal, c.req.param("name"), "objects:write", clean);
+    if (!bucket) return c.json({ error: "Bucket not found" }, 404);
     await deps.engine.putObject({
       bucket,
       key: clean,
@@ -895,16 +1158,16 @@ export function createManagementApi(deps: ManagementApiDeps) {
   });
 
   api.patch("/buckets/:name/object-meta", async (c) => {
-    const principal = await requireAuth(c.req.raw);
+    const principal = await requireAuth(c.req.raw, true);
     if (!principal) return c.json({ error: "Unauthorized" }, 401);
-    const bucket = await assertBucketAccess(principal, c.req.param("name"));
-    if (!bucket) return c.json({ error: "Bucket not found" }, 404);
     const { key, metadata, tags, contentType } = (await c.req.json()) as {
       key: string;
       metadata?: Record<string, string>;
       tags?: Record<string, string>;
       contentType?: string;
     };
+    const bucket = await assertBucketAccess(principal, c.req.param("name"), "objects:write", key);
+    if (!bucket) return c.json({ error: "Bucket not found" }, 404);
     const v = await deps.engine.getObjectVersion(bucket.id, key);
     if (!v) return c.json({ error: "Object not found" }, 404);
     await db
@@ -919,11 +1182,16 @@ export function createManagementApi(deps: ManagementApiDeps) {
   });
 
   api.delete("/buckets/:name/objects", async (c) => {
-    const principal = await requireAuth(c.req.raw);
+    const principal = await requireAuth(c.req.raw, true);
     if (!principal) return c.json({ error: "Unauthorized" }, 401);
-    const bucket = await assertBucketAccess(principal, c.req.param("name"));
-    if (!bucket) return c.json({ error: "Bucket not found" }, 404);
     const { keys } = (await c.req.json()) as { keys: string[] };
+    const bucket = await assertBucketAccess(principal, c.req.param("name"), "objects:delete");
+    if (!bucket) return c.json({ error: "Bucket not found" }, 404);
+    for (const k of keys ?? []) {
+      if (!isKeyPrefixAllowedByToken(principal, k)) {
+        return c.json({ error: `Token scope does not authorize deleting key '${k}'` }, 403);
+      }
+    }
     let deleted = 0;
     for (const k of keys ?? []) {
       await deps.engine.deleteObject({ bucket, key: k });
@@ -947,10 +1215,19 @@ export function createManagementApi(deps: ManagementApiDeps) {
       downloadFilename?: string;
       inline?: boolean;
     };
-    const bucket = await assertBucketAccess(principal, body.bucket);
+    const isPut = (body.method ?? "GET").toUpperCase() === "PUT";
+    const bucket = await assertBucketAccess(
+      principal,
+      body.bucket,
+      isPut ? "objects:write" : "objects:presign",
+      body.key,
+    );
     if (!bucket) return c.json({ error: "Bucket not found" }, 404);
+    if (isPut && !hasPermission(principal, "objects:presign")) {
+      return c.json({ error: "Forbidden: missing objects:presign permission" }, 403);
+    }
 
-    const signer = await getOrCreateInternalSignerKey(principal);
+    const signer = await getOrCreateInternalSignerKey(principal, bucket);
     const queryParams: Record<string, string> = {};
     if (body.downloadFilename) {
       const disp = body.inline ? "inline" : "attachment";
@@ -981,7 +1258,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
       expiresSeconds?: number;
       scopeToFolder?: boolean;
     };
-    const bucket = await assertBucketAccess(principal, body.bucket);
+    const bucket = await assertBucketAccess(principal, body.bucket, "objects:stream", body.key);
     if (!bucket) return c.json({ error: "Bucket not found" }, 404);
     const version = await deps.engine.getObjectVersion(bucket.id, body.key);
     if (!version || version.isDeleteMarker) return c.json({ error: "Object not found" }, 404);
@@ -1035,7 +1312,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
   });
 
   api.post("/uploads/initiate", async (c) => {
-    const principal = await requireAuth(c.req.raw);
+    const principal = await requireAuth(c.req.raw, true);
     if (!principal) return c.json({ error: "Unauthorized" }, 401);
     const { bucket: bucketName, key, contentType, size } = (await c.req.json()) as {
       bucket: string;
@@ -1043,13 +1320,13 @@ export function createManagementApi(deps: ManagementApiDeps) {
       contentType?: string;
       size: number;
     };
-    const bucket = await assertBucketAccess(principal, bucketName);
+    const bucket = await assertBucketAccess(principal, bucketName, "objects:write", key);
     if (!bucket) return c.json({ error: "Bucket not found" }, 404);
 
     // Small single-shot files (< 16 MiB) can upload in 1 PUT; larger files use 16 MiB multipart parts
     const partSize = deps.capabilities.recommendedPartSizeBytes || 16 * 1024 * 1024;
     if (size <= partSize) {
-      const signer = await getOrCreateInternalSignerKey(principal);
+      const signer = await getOrCreateInternalSignerKey(principal, bucket);
       const reqOrigin = new URL(c.req.url).origin;
       const putUrl = await generatePresignedUrl({
         method: "PUT",
@@ -1082,9 +1359,9 @@ export function createManagementApi(deps: ManagementApiDeps) {
       uploadId: string;
       partNumbers: number[];
     };
-    const bucket = await assertBucketAccess(principal, bucketName);
+    const bucket = await assertBucketAccess(principal, bucketName, "objects:write", key);
     if (!bucket) return c.json({ error: "Bucket not found" }, 404);
-    const signer = await getOrCreateInternalSignerKey(principal);
+    const signer = await getOrCreateInternalSignerKey(principal, bucket);
     const reqOrigin = new URL(c.req.url).origin;
 
     const urls: Record<number, string> = {};
@@ -1105,14 +1382,14 @@ export function createManagementApi(deps: ManagementApiDeps) {
   });
 
   api.post("/uploads/complete", async (c) => {
-    const principal = await requireAuth(c.req.raw);
+    const principal = await requireAuth(c.req.raw, true);
     if (!principal) return c.json({ error: "Unauthorized" }, 401);
     const { bucket: bucketName, uploadId, parts } = (await c.req.json()) as {
       bucket: string;
       uploadId: string;
       parts: Array<{ partNumber: number; etag: string }>;
     };
-    const bucket = await assertBucketAccess(principal, bucketName);
+    const bucket = await assertBucketAccess(principal, bucketName, "objects:write");
     if (!bucket) return c.json({ error: "Bucket not found" }, 404);
     const res = await deps.engine.completeMultipartUpload({ bucket, uploadId, parts, enforceMinPartSize: false });
     await logAudit(principal, "object:multipart_complete", `${bucket.name} (${uploadId})`, "ok", { size: res.size });
@@ -1120,10 +1397,10 @@ export function createManagementApi(deps: ManagementApiDeps) {
   });
 
   api.post("/uploads/abort", async (c) => {
-    const principal = await requireAuth(c.req.raw);
+    const principal = await requireAuth(c.req.raw, true);
     if (!principal) return c.json({ error: "Unauthorized" }, 401);
     const { bucket: bucketName, uploadId } = (await c.req.json()) as { bucket: string; uploadId: string };
-    const bucket = await assertBucketAccess(principal, bucketName);
+    const bucket = await assertBucketAccess(principal, bucketName, "objects:write");
     if (!bucket) return c.json({ error: "Bucket not found" }, 404);
     await deps.engine.abortMultipartUpload(bucket.id, uploadId);
     return c.json({ ok: true });
@@ -1137,7 +1414,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
     if (!principal) return c.json({ error: "Unauthorized" }, 401);
 
     const pools =
-      principal.role === "admin"
+      isInstanceAdmin(principal) && hasPermission(principal, "telegram:read")
         ? await db.select().from(schema.storagePools)
         : principal.activeOrganizationId
           ? await db
@@ -1185,7 +1462,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
 
   api.post("/telegram/bots", async (c) => {
     const principal = await requireAuth(c.req.raw, true);
-    if (!principal || principal.role !== "admin") return c.json({ error: "Forbidden" }, 403);
+    if (!requireAdminPerm(principal, "telegram:manage")) return c.json({ error: "Forbidden" }, 403);
     const parsed = addTelegramBotSchema.safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) return c.json({ error: parsed.error.issues[0]?.message ?? "Invalid bot payload" }, 400);
 
@@ -1216,7 +1493,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
 
   api.patch("/telegram/bots/:id", async (c) => {
     const principal = await requireAuth(c.req.raw, true);
-    if (!principal || principal.role !== "admin") return c.json({ error: "Forbidden" }, 403);
+    if (!requireAdminPerm(principal, "telegram:manage")) return c.json({ error: "Forbidden" }, 403);
     const body = (await c.req.json()) as { enabled?: boolean; weight?: number; maxConcurrency?: number };
     await db
       .update(schema.telegramBots)
@@ -1231,7 +1508,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
 
   api.delete("/telegram/bots/:id", async (c) => {
     const principal = await requireAuth(c.req.raw, true);
-    if (!principal || principal.role !== "admin") return c.json({ error: "Forbidden" }, 403);
+    if (!requireAdminPerm(principal, "telegram:manage")) return c.json({ error: "Forbidden" }, 403);
     await db.delete(schema.telegramBots).where(eq(schema.telegramBots.id, c.req.param("id")));
     await logAudit(principal, "telegram:remove_bot", c.req.param("id"), "warn");
     return c.json({ ok: true });
@@ -1239,7 +1516,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
 
   api.post("/telegram/channels", async (c) => {
     const principal = await requireAuth(c.req.raw, true);
-    if (!principal || principal.role !== "admin") return c.json({ error: "Forbidden" }, 403);
+    if (!requireAdminPerm(principal, "telegram:manage")) return c.json({ error: "Forbidden" }, 403);
     const parsed = addTelegramChannelSchema.safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) return c.json({ error: parsed.error.issues[0]?.message ?? "Invalid channel" }, 400);
     const d = parsed.data;
@@ -1258,7 +1535,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
 
   api.post("/telegram/channels/:id/probe", async (c) => {
     const principal = await requireAuth(c.req.raw);
-    if (!principal || principal.role !== "admin") return c.json({ error: "Forbidden" }, 403);
+    if (!requireAdminPerm(principal, "telegram:manage")) return c.json({ error: "Forbidden" }, 403);
     const [ch] = await db.select().from(schema.telegramChannels).where(eq(schema.telegramChannels.id, c.req.param("id"))).limit(1);
     if (!ch) return c.json({ error: "Channel not found" }, 404);
     const [botRow] = await db
@@ -1294,14 +1571,14 @@ export function createManagementApi(deps: ManagementApiDeps) {
 
   api.delete("/telegram/channels/:id", async (c) => {
     const principal = await requireAuth(c.req.raw, true);
-    if (!principal || principal.role !== "admin") return c.json({ error: "Forbidden" }, 403);
+    if (!requireAdminPerm(principal, "telegram:manage")) return c.json({ error: "Forbidden" }, 403);
     await db.delete(schema.telegramChannels).where(eq(schema.telegramChannels.id, c.req.param("id")));
     return c.json({ ok: true });
   });
 
   api.post("/telegram/snapshot", async (c) => {
     const principal = await requireAuth(c.req.raw, true);
-    if (!principal || principal.role !== "admin") return c.json({ error: "Forbidden" }, 403);
+    if (!requireAdminPerm(principal, "telegram:manage")) return c.json({ error: "Forbidden" }, 403);
     const snap = await deps.engine.createAndPinTelegramManifestSnapshot();
     await logAudit(principal, "telegram:manifest_snapshot", `msg #${snap.messageId}`, "ok", snap);
     return c.json(snap, 201);
@@ -1313,6 +1590,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
   api.get("/s3-keys", async (c) => {
     const principal = await requireAuth(c.req.raw);
     if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    if (!hasPermission(principal, "s3keys:read")) return c.json({ error: "Forbidden: missing s3keys:read" }, 403);
 
     const rows = principal.activeOrganizationId
       ? await db
@@ -1328,7 +1606,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
 
     return c.json({
       keys: rows
-        .filter((k: any) => k.label !== "__telefs_console_signer__")
+        .filter((k: any) => !String(k.label || "").startsWith("__telefs_"))
         .map((k: any) => ({
           accessKeyId: k.accessKeyId,
           label: k.label,
@@ -1347,17 +1625,25 @@ export function createManagementApi(deps: ManagementApiDeps) {
   api.post("/s3-keys", async (c) => {
     const principal = await requireAuth(c.req.raw, true);
     if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    if (!hasPermission(principal, "s3keys:manage") || principal.readOnly) {
+      return c.json({ error: "Forbidden: missing s3keys:manage permission" }, 403);
+    }
     const parsed = createS3KeySchema.safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) return c.json({ error: parsed.error.issues[0]?.message ?? "Invalid key request" }, 400);
 
     const d = parsed.data;
-    const ownerType = principal.activeOrganizationId && d.ownerType === "organization" ? "organization" : "user";
+    const pinnedOrg = principal.tokenPolicy?.organizationId ?? null;
+    const ownerType = pinnedOrg ? "organization" : principal.activeOrganizationId && d.ownerType === "organization" ? "organization" : "user";
+    const orgId = ownerType === "organization" ? (pinnedOrg ?? d.organizationId ?? principal.activeOrganizationId) : null;
+    if (ownerType === "organization" && (!orgId || !canManageWorkspace(principal, orgId))) {
+      return c.json({ error: "Forbidden: workspace admin required for organization S3 keys" }, 403);
+    }
     const created = await createS3AccessKeyRecord({
       db,
       masterEncryptionKey: deps.masterEncryptionKey,
       userId: principal.userId,
       ownerType,
-      organizationId: ownerType === "organization" ? (d.organizationId ?? principal.activeOrganizationId) : null,
+      organizationId: orgId,
       label: d.label,
       scopes: d.scopes,
       expiresAt: d.expiresAt ?? null,
@@ -1369,6 +1655,9 @@ export function createManagementApi(deps: ManagementApiDeps) {
   api.patch("/s3-keys/:accessKeyId", async (c) => {
     const principal = await requireAuth(c.req.raw, true);
     if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    if (!hasPermission(principal, "s3keys:manage") || principal.readOnly) {
+      return c.json({ error: "Forbidden: missing s3keys:manage" }, 403);
+    }
     const { enabled } = (await c.req.json()) as { enabled: boolean };
     await db
       .update(schema.s3AccessKeys)
@@ -1380,15 +1669,21 @@ export function createManagementApi(deps: ManagementApiDeps) {
   api.delete("/s3-keys/:accessKeyId", async (c) => {
     const principal = await requireAuth(c.req.raw, true);
     if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    if (!hasPermission(principal, "s3keys:manage") || principal.readOnly) {
+      return c.json({ error: "Forbidden: missing s3keys:manage" }, 403);
+    }
     const keyId = c.req.param("accessKeyId");
+    const [existingKey] = await db.select().from(schema.s3AccessKeys).where(eq(schema.s3AccessKeys.accessKeyId, keyId)).limit(1);
+    if (!existingKey) return c.json({ error: "S3 key not found" }, 404);
+    const allowed =
+      isInstanceAdmin(principal) ||
+      existingKey.userId === principal.userId ||
+      (existingKey.organizationId && canManageWorkspace(principal, existingKey.organizationId));
+    if (!allowed) return c.json({ error: "Forbidden" }, 403);
     await db
       .update(schema.s3AccessKeys)
       .set({ revokedAt: Date.now(), enabled: false })
-      .where(
-        principal.role === "admin"
-          ? eq(schema.s3AccessKeys.accessKeyId, keyId)
-          : and(eq(schema.s3AccessKeys.accessKeyId, keyId), eq(schema.s3AccessKeys.userId, principal.userId)),
-      );
+      .where(eq(schema.s3AccessKeys.accessKeyId, keyId));
     await logAudit(principal, "iam:revoke_s3_key", keyId, "warn");
     return c.json({ ok: true });
   });
@@ -1398,13 +1693,13 @@ export function createManagementApi(deps: ManagementApiDeps) {
   // ==========================================================================
   api.get("/admin/settings", async (c) => {
     const principal = await requireAuth(c.req.raw);
-    if (!principal || principal.role !== "admin") return c.json({ error: "Forbidden" }, 403);
+    if (!requireAdminPerm(principal, "system:read")) return c.json({ error: "Forbidden" }, 403);
     return c.json({ settings: await deps.engine.getSystemSettings() });
   });
 
   api.patch("/admin/settings", async (c) => {
     const principal = await requireAuth(c.req.raw, true);
-    if (!principal || principal.role !== "admin") return c.json({ error: "Forbidden" }, 403);
+    if (!requireAdminPerm(principal, "system:write")) return c.json({ error: "Forbidden" }, 403);
     const parsed = updateSystemSettingsSchema.safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) return c.json({ error: parsed.error.issues[0]?.message ?? "Invalid settings" }, 400);
     await db
@@ -1417,14 +1712,14 @@ export function createManagementApi(deps: ManagementApiDeps) {
 
   api.get("/admin/invitations", async (c) => {
     const principal = await requireAuth(c.req.raw);
-    if (!principal || principal.role !== "admin") return c.json({ error: "Forbidden" }, 403);
+    if (!requireAdminPerm(principal, "users:read")) return c.json({ error: "Forbidden" }, 403);
     const rows = await db.select().from(schema.systemInvitations).orderBy(desc(schema.systemInvitations.createdAt));
     return c.json({ invitations: rows });
   });
 
   api.post("/admin/invitations", async (c) => {
     const principal = await requireAuth(c.req.raw, true);
-    if (!principal || principal.role !== "admin") return c.json({ error: "Forbidden" }, 403);
+    if (!requireAdminPerm(principal, "users:manage")) return c.json({ error: "Forbidden" }, 403);
     const { email, role, expiresDays } = (await c.req.json()) as { email: string; role?: string; expiresDays?: number };
     const id = `inv_${randomHex(8)}`;
     const now = Date.now();
@@ -1442,21 +1737,21 @@ export function createManagementApi(deps: ManagementApiDeps) {
 
   api.delete("/admin/invitations/:id", async (c) => {
     const principal = await requireAuth(c.req.raw, true);
-    if (!principal || principal.role !== "admin") return c.json({ error: "Forbidden" }, 403);
+    if (!requireAdminPerm(principal, "users:manage")) return c.json({ error: "Forbidden" }, 403);
     await db.delete(schema.systemInvitations).where(eq(schema.systemInvitations.id, c.req.param("id")));
     return c.json({ ok: true });
   });
 
   api.get("/admin/quotas", async (c) => {
     const principal = await requireAuth(c.req.raw);
-    if (!principal || principal.role !== "admin") return c.json({ error: "Forbidden" }, 403);
+    if (!requireAdminPerm(principal, "system:read")) return c.json({ error: "Forbidden" }, 403);
     const quotas = await db.select().from(schema.tenantQuotas);
     return c.json({ quotas });
   });
 
   api.put("/admin/quotas", async (c) => {
     const principal = await requireAuth(c.req.raw, true);
-    if (!principal || principal.role !== "admin") return c.json({ error: "Forbidden" }, 403);
+    if (!requireAdminPerm(principal, "system:write")) return c.json({ error: "Forbidden" }, 403);
     const parsed = updateQuotaSchema.safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) return c.json({ error: parsed.error.issues[0]?.message ?? "Invalid quota" }, 400);
     const d = parsed.data;
@@ -1489,7 +1784,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
 
   api.get("/admin/processor-nodes", async (c) => {
     const principal = await requireAuth(c.req.raw);
-    if (!principal || principal.role !== "admin") return c.json({ error: "Forbidden" }, 403);
+    if (!requireAdminPerm(principal, "infra:read")) return c.json({ error: "Forbidden" }, 403);
     const rows = await db.select().from(schema.processorNodes).orderBy(asc(schema.processorNodes.priority));
     return c.json({
       nodes: rows.map((n: any) => ({
@@ -1513,7 +1808,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
 
   api.post("/admin/processor-nodes", async (c) => {
     const principal = await requireAuth(c.req.raw, true);
-    if (!principal || principal.role !== "admin") return c.json({ error: "Forbidden" }, 403);
+    if (!requireAdminPerm(principal, "infra:manage")) return c.json({ error: "Forbidden" }, 403);
     const parsed = addProcessorNodeSchema.safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) return c.json({ error: parsed.error.issues[0]?.message ?? "Invalid processor node" }, 400);
     const d = parsed.data;
@@ -1546,7 +1841,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
 
   api.post("/admin/processor-nodes/:id/probe", async (c) => {
     const principal = await requireAuth(c.req.raw, true);
-    if (!principal || principal.role !== "admin") return c.json({ error: "Forbidden" }, 403);
+    if (!requireAdminPerm(principal, "infra:manage")) return c.json({ error: "Forbidden" }, 403);
     const [node] = await db.select().from(schema.processorNodes).where(eq(schema.processorNodes.id, c.req.param("id"))).limit(1);
     if (!node) return c.json({ error: "Processor node not found" }, 404);
     const ssrfCheck = validateOutboundUrlForSsrf(node.baseUrl);
@@ -1577,7 +1872,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
 
   api.delete("/admin/processor-nodes/:id", async (c) => {
     const principal = await requireAuth(c.req.raw, true);
-    if (!principal || principal.role !== "admin") return c.json({ error: "Forbidden" }, 403);
+    if (!requireAdminPerm(principal, "infra:manage")) return c.json({ error: "Forbidden" }, 403);
     const nodeId = c.req.param("id");
     await db.delete(schema.processorNodes).where(eq(schema.processorNodes.id, nodeId));
     await logAudit(principal, "infra:delete_processor_node", nodeId, "ok");
@@ -1586,7 +1881,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
 
   api.post("/admin/r2/purge", async (c) => {
     const principal = await requireAuth(c.req.raw, true);
-    if (!principal || principal.role !== "admin") return c.json({ error: "Forbidden" }, 403);
+    if (!requireAdminPerm(principal, "infra:manage")) return c.json({ error: "Forbidden" }, 403);
     const body = (await c.req.json().catch(() => ({}))) as { bucketId?: string };
     const result = await deps.engine.purgeR2Cache(body.bucketId ?? null);
     await logAudit(principal, "cache:r2_purge", body.bucketId ?? "all", "ok", result);
@@ -1595,7 +1890,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
 
   api.post("/admin/jobs/gc", async (c) => {
     const principal = await requireAuth(c.req.raw, true);
-    if (!principal || principal.role !== "admin") return c.json({ error: "Forbidden" }, 403);
+    if (!requireAdminPerm(principal, "infra:manage")) return c.json({ error: "Forbidden" }, 403);
     const body = (await c.req.json().catch(() => ({}))) as { forceImmediate?: boolean };
     const res = await deps.engine.runGcSweep(Boolean(body.forceImmediate));
     await logAudit(principal, "jobs:gc_sweep", "chunks", "ok", res);
@@ -1604,7 +1899,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
 
   api.get("/admin/audit-logs", async (c) => {
     const principal = await requireAuth(c.req.raw);
-    if (!principal || principal.role !== "admin") return c.json({ error: "Forbidden" }, 403);
+    if (!requireAdminPerm(principal, "audit:read")) return c.json({ error: "Forbidden" }, 403);
     const limit = Math.min(200, Math.max(1, Number(c.req.query("limit") ?? "100")));
     const rows = await db.select().from(schema.auditLogs).orderBy(desc(schema.auditLogs.createdAt)).limit(limit);
     return c.json({ logs: rows });
@@ -1612,7 +1907,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
 
   api.get("/admin/audit-logs/verify", async (c) => {
     const principal = await requireAuth(c.req.raw, true);
-    if (!principal || principal.role !== "admin") return c.json({ error: "Forbidden" }, 403);
+    if (!requireAdminPerm(principal, "audit:read")) return c.json({ error: "Forbidden" }, 403);
     const limit = Math.min(500, Math.max(1, Number(c.req.query("limit") ?? "200")));
     const masterKey = await masterKeyPromise;
     const verification = await verifyAuditLogChain({ db, masterKey, limit });
@@ -1621,7 +1916,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
 
   api.get("/admin/export-meta", async (c) => {
     const principal = await requireAuth(c.req.raw, true);
-    if (!principal || principal.role !== "admin") return c.json({ error: "Forbidden" }, 403);
+    if (!requireAdminPerm(principal, "security:manage")) return c.json({ error: "Forbidden" }, 403);
     const snapshot = await deps.engine.exportPortableMetadata();
     await logAudit(principal, "dr:export_metadata", "all", "ok", { buckets: snapshot.buckets.length });
     return c.json(snapshot);
@@ -1629,7 +1924,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
 
   api.post("/admin/import-meta", async (c) => {
     const principal = await requireAuth(c.req.raw, true);
-    if (!principal || principal.role !== "admin") return c.json({ error: "Forbidden" }, 403);
+    if (!requireAdminPerm(principal, "security:manage")) return c.json({ error: "Forbidden" }, 403);
     const payload = await c.req.json();
     const res = await deps.engine.importPortableMetadata(payload);
     await logAudit(principal, "dr:import_metadata", "all", "ok", res);
@@ -1638,7 +1933,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
 
   api.post("/admin/rotate-kek", async (c) => {
     const principal = await requireAuth(c.req.raw, true);
-    if (!principal || principal.role !== "admin") return c.json({ error: "Forbidden" }, 403);
+    if (!requireAdminPerm(principal, "security:manage")) return c.json({ error: "Forbidden" }, 403);
     const settings = await deps.engine.getSystemSettings();
     const nextVer = Number(settings.kekVersion ?? 1) + 1;
     const masterKey = await masterKeyPromise;
@@ -1755,6 +2050,9 @@ export function createManagementApi(deps: ManagementApiDeps) {
   });
 
   api.onError((err, c) => {
+    if (err instanceof ControlPlaneError) {
+      return c.json({ error: err.message, code: err.code }, err.status as any);
+    }
     if (err instanceof S3DomainError) {
       return c.json({ error: err.message, code: err.code }, err.status as any);
     }

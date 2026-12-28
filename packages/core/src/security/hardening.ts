@@ -145,9 +145,14 @@ function buildCanonicalAuditString(fields: {
   ].join("|");
 }
 
+let auditMonotonicSeq = 0;
+let lastAuditTimestampMs = 0;
+const auditWriteQueues = new WeakMap<object, Promise<unknown>>();
+
 /**
  * Appends a tamper-evident SHA-256 hash-chained & NIST FIPS 204 ML-DSA-65 post-quantum signed
- * entry into `audit_logs`.
+ * entry into `audit_logs`. Serialized per DB instance with strictly monotonic sortable IDs
+ * so concurrent / same-millisecond writes always maintain a valid unbroken hash chain.
  */
 export async function appendSignedAuditLog(params: {
   db: any;
@@ -160,63 +165,80 @@ export async function appendSignedAuditLog(params: {
   status?: "ok" | "warn" | "error";
   details?: Record<string, unknown>;
 }): Promise<{ id: string; entryHash: string }> {
-  const id = `aud_${randomHex(8)}`;
-  const createdAt = Date.now();
-  const actorEmail = params.actorEmail || "system";
-  const status = params.status ?? "ok";
+  const queueKey = (params.db && typeof params.db === "object" ? params.db : auditWriteQueues) as object;
+  const prev = auditWriteQueues.get(queueKey) ?? Promise.resolve();
 
-  // Fetch the latest audit log entry to chain hashes chronologically
-  let prevHash = "GENESIS";
-  try {
-    const [latest] = await params.db
-      .select({ detailsJson: schema.auditLogs.detailsJson })
-      .from(schema.auditLogs)
-      .orderBy(desc(schema.auditLogs.createdAt), desc(schema.auditLogs.id))
-      .limit(1);
-    if (latest?.detailsJson) {
-      const parsed = JSON.parse(latest.detailsJson) as { _integrity?: AuditIntegrityEnvelope };
-      if (parsed?._integrity?.entryHash) {
-        prevHash = parsed._integrity.entryHash;
+  const run = prev
+    .catch(() => {})
+    .then(async (): Promise<{ id: string; entryHash: string }> => {
+      const now = Date.now();
+      const createdAt = now >= lastAuditTimestampMs ? now : lastAuditTimestampMs;
+      if (createdAt === lastAuditTimestampMs) {
+        auditMonotonicSeq = (auditMonotonicSeq + 1) % 1_000_000;
+      } else {
+        lastAuditTimestampMs = createdAt;
+        auditMonotonicSeq = 0;
       }
-    }
-  } catch {
-    // start chain from GENESIS if table empty or unreadable
-  }
+      const id = `aud_${String(createdAt).padStart(15, "0")}_${String(auditMonotonicSeq).padStart(6, "0")}_${randomHex(4)}`;
+      const actorEmail = params.actorEmail || "system";
+      const status = params.status ?? "ok";
 
-  const payload: Record<string, unknown> = { ...(params.details ?? {}) };
-  const canonical = buildCanonicalAuditString({
-    id,
-    prevHash,
-    createdAt,
-    actorEmail,
-    action: params.action,
-    target: params.target,
-    status,
-    payload,
-  });
-  const entryHash = await sha256Hex(canonical);
-  const signature = await signPqcMlDsa65(params.masterKey, entryHash);
+      // Fetch the latest audit log entry to chain hashes chronologically
+      let prevHash = "GENESIS";
+      try {
+        const [latest] = await params.db
+          .select({ detailsJson: schema.auditLogs.detailsJson })
+          .from(schema.auditLogs)
+          .orderBy(desc(schema.auditLogs.createdAt), desc(schema.auditLogs.id))
+          .limit(1);
+        if (latest?.detailsJson) {
+          const parsed = JSON.parse(latest.detailsJson) as { _integrity?: AuditIntegrityEnvelope };
+          if (parsed?._integrity?.entryHash) {
+            prevHash = parsed._integrity.entryHash;
+          }
+        }
+      } catch {
+        // start chain from GENESIS if table empty or unreadable
+      }
 
-  payload._integrity = {
-    prevHash,
-    entryHash,
-    sigAlg: "ML-DSA-65",
-    signature,
-  } satisfies AuditIntegrityEnvelope;
+      const payload: Record<string, unknown> = { ...(params.details ?? {}) };
+      const canonical = buildCanonicalAuditString({
+        id,
+        prevHash,
+        createdAt,
+        actorEmail,
+        action: params.action,
+        target: params.target,
+        status,
+        payload,
+      });
+      const entryHash = await sha256Hex(canonical);
+      const signature = await signPqcMlDsa65(params.masterKey, entryHash);
 
-  await params.db.insert(schema.auditLogs).values({
-    id,
-    actorUserId: params.actorUserId ?? null,
-    actorEmail,
-    organizationId: params.organizationId ?? null,
-    action: params.action,
-    target: params.target,
-    status,
-    detailsJson: JSON.stringify(payload),
-    createdAt,
-  });
+      payload._integrity = {
+        prevHash,
+        entryHash,
+        sigAlg: "ML-DSA-65",
+        signature,
+      } satisfies AuditIntegrityEnvelope;
 
-  return { id, entryHash };
+      await params.db.insert(schema.auditLogs).values({
+        id,
+        actorUserId: params.actorUserId ?? null,
+        actorEmail,
+        organizationId: params.organizationId ?? null,
+        action: params.action,
+        target: params.target,
+        status,
+        detailsJson: JSON.stringify(payload),
+        createdAt,
+      });
+
+      return { id, entryHash };
+    });
+
+  auditWriteQueues.set(queueKey, run);
+  return await run;
 }
 
 export interface AuditChainVerificationResult {
@@ -345,7 +367,7 @@ export function applyHttpSecurityHeaders(res: Response, req: Request): void {
     if (!h.has("cross-origin-opener-policy")) h.set("cross-origin-opener-policy", "same-origin");
     if (!h.has("cross-origin-resource-policy")) h.set("cross-origin-resource-policy", "same-origin");
 
-    if (path.startsWith("/_telefs/api/")) {
+    if (path.startsWith("/_telefs/api/") || path.startsWith("/_telefs/mcp")) {
       const ct = h.get("content-type") ?? "";
       if (!ct.includes("text/event-stream") && !h.has("cache-control")) {
         h.set("cache-control", "no-store, private");

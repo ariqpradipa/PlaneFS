@@ -157,10 +157,11 @@ export function createTelefsAuth(deps: TelefsAuthDeps) {
     apiKey({
       defaultPrefix: "tfs_mgmt_",
       enableSessionForAPIKeys: false,
+      enableMetadata: true,
       rateLimit: {
         enabled: true,
         timeWindow: 60_000,
-        maxRequests: 120,
+        maxRequests: 240,
       },
     }),
     deviceAuthorization({
