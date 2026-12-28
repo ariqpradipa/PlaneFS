@@ -1,4 +1,4 @@
-// Multi-Protocol Gateway Control Plane (FUSE, WebDAV, NFSv4.1, SMB3, iSCSI)
+// Multi-Protocol Gateway Control Plane (FUSE, WebDAV, NFSv3+TLS, SMB3, iSCSI)
 // Shared identically across BOTH Management REST API (/_planefs/api/v1/gateways/*)
 // AND Streamable HTTP MCP Server (/_planefs/mcp) so RBAC, workspace isolation,
 // pfk2 PQC secret wrapping, live Better Auth ban checks, and ML-DSA-65 signed audit logs never drift.
@@ -544,9 +544,9 @@ export async function getGatewaySummary(
       requiresVpsOrDocker: true,
       requiresLocalNvmeWal: false,
       defaultPort: 2049,
-      transportHint: "NFSv4.1 over TLS (RFC 9289) on TCP/2049 via planefs-gateway sidecar",
+      transportHint: "Single-port NFSv3 + RFC 9289 TLS on TCP/2049 via planefs-gateway sidecar",
       notes: hasVpsOrDocker
-        ? "Native NFSv4.1 gateway ready with TLS 1.3 mTLS fingerprints, squash policies, and CIDR allowlists."
+        ? "Native NFSv3 gateway ready with 46-byte HMAC filehandles, TLS 1.3 mTLS, squash policies, and optional PORTMAP :111."
         : "Cloudflare Workers cannot listen on raw TCP/2049. Deploy via Docker or attach a VPS planefs-gateway processor node.",
     },
     {
@@ -568,7 +568,7 @@ export async function getGatewaySummary(
       defaultPort: 3260,
       transportHint: "iSCSI RFC 7143 block target on TCP/3260 with Mutual CHAP, exclusive single-writer leases, and local NVMe WAL",
       notes: hasVpsOrDocker
-        ? "Native iSCSI block storage ready with 4 MiB slab flushing, O(1) CoW snapshots, and strict single-writer lease fencing."
+        ? "Native iSCSI block storage ready with 64 KiB PFENC1 frames, 16 MiB CoW slab flushing, O(1) snapshots, and strict single-writer lease fencing."
         : "Requires VPS or Docker host with local NVMe/SSD write-ahead log (WAL) and raw TCP/3260.",
     },
   ];
