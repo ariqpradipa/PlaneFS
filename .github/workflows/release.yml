@@ -226,18 +226,19 @@ jobs:
             LOCAL_CACHE_DIR="$TMP_TEST/cache" \
             PLANEFS_WEB_DIST="$BUNDLE/web-dist" \
             PLANEFS_TRANSPORT_MODE=memory \
-            BETTER_AUTH_SECRET="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" \
-            MASTER_ENCRYPTION_KEY="fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210" \
+            BETTER_AUTH_SECRET="$(openssl rand -hex 32)" \
+            MASTER_ENCRYPTION_KEY="$(openssl rand -hex 32)" \
             "$BUNDLE/bin/planefs-server" &
           SERVER_PID=$!
           trap 'kill "$SERVER_PID" 2>/dev/null || true; rm -rf "$TMP_TEST"' EXIT
-          for _ in $(seq 1 20); do
+          for _ in $(seq 1 40); do
             if curl -fsS http://127.0.0.1:19099/_planefs/healthz >/dev/null 2>&1; then
               break
             fi
             sleep 0.25
           done
-          curl -fsS http://127.0.0.1:19099/_planefs/healthz | grep -q '"pqcReady":true'
+          curl -fsS http://127.0.0.1:19099/_planefs/healthz | grep -q '"ok":true'
+          curl -fsS http://127.0.0.1:19099/_planefs/api/v1/system/status | grep -q '"pqcReady":true'
           curl -fsS http://127.0.0.1:19099/_planefs/ | grep -qi 'PlaneFS'
           "$BUNDLE/bin/planefs" --help >/dev/null
           kill "$SERVER_PID" 2>/dev/null || true
