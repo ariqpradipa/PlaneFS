@@ -427,7 +427,16 @@ impl TelegramEngine {
     }
 
     pub async fn test_bot(&self, bot_token: &str) -> BotProbeResponse {
-        let trimmed = bot_token.trim();
+        let raw = bot_token.trim();
+        let trimmed = raw
+            .strip_prefix("bot")
+            .or_else(|| raw.strip_prefix("BOT"))
+            .filter(|rest| {
+                rest.split_once(':')
+                    .map(|(id, _)| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+                    .unwrap_or(false)
+            })
+            .unwrap_or(raw);
         if trimmed.is_empty() {
             return BotProbeResponse {
                 ok: false,

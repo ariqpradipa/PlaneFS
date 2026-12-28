@@ -16,6 +16,7 @@ import {
   getWrappedKeyScheme,
   MemoryTelegramTransport,
   normalizeMasterKey,
+  RustEngineTransport,
   signPqcMlDsa65,
   sqliteSchema,
   unwrapKeyBytes,
@@ -247,5 +248,80 @@ describe("Defense-in-Depth Security Controls (Secrets, SSRF, CSRF, Security Head
       buckets: [{ id: "evil", name: "forged-bucket" }],
     };
     await expect(engine.importPortableMetadata(forged)).rejects.toThrow(/digest mismatch/i);
+  });
+
+  it("automatically mints Better Auth EdDSA JWKS JWTs for RustEngineTransport and sanitizes redundant bot prefix", async () => {
+    const localSqlite = new Database(":memory:");
+    applySqliteSchemaSync((s) => localSqlite.exec(s));
+    const localDb = drizzle(localSqlite, { schema: sqliteSchema.fullSchemaSqlite });
+
+    let capturedAuthHeader = "";
+    let capturedBotTokenHeader = "";
+    const fakeFetcher = (async (_url: string | URL | Request, init?: RequestInit) => {
+      const h = new Headers(init?.headers);
+      capturedAuthHeader = h.get("authorization") ?? "";
+      capturedBotTokenHeader = h.get("x-planefs-bot-token") ?? "";
+      return new Response(
+        JSON.stringify({ ok: true, bot_id: "123456", username: "planefs_test_bot", first_name: "PlaneFS" }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as typeof fetch;
+
+    const transport = new RustEngineTransport({
+      baseUrl: "http://127.0.0.1:18080",
+      fetcher: fakeFetcher,
+    });
+
+    const { app } = createPlanefsApp({
+      db: localDb,
+      dialect: "sqlite",
+      authSchema: sqliteSchema.authSchemaSqlite,
+      baseURL: "http://127.0.0.1:19000",
+      authSecret: TEST_AUTH_SECRET,
+      masterEncryptionKey: TEST_MASTER_KEY,
+      deploymentProfile: "docker",
+      capabilities: {
+        hasD1: false,
+        hasDurableObjects: false,
+        hasKv: false,
+        hasR2: false,
+        hasQueues: false,
+        hasWorkflows: false,
+        hasContainers: true,
+        hasExternalProcessor: true,
+        hasTurnstile: false,
+        hasTelegramOidc: false,
+        hasCfAccess: false,
+        maxSingleRequestBytes: 100 * 1024 * 1024,
+        recommendedPartSizeBytes: 16 * 1024 * 1024,
+        databaseDialect: "sqlite",
+        transportMode: "telegram",
+      },
+      transport,
+    });
+
+    try {
+      expect(transport.hasAuthTokenProvider()).toBe(true);
+      const probe = await transport.testBot("bot123456:SECRET_TEST_TOKEN");
+      expect(probe.ok).toBe(true);
+      expect(probe.username).toBe("planefs_test_bot");
+      expect(probe.firstName).toBe("PlaneFS");
+      expect(capturedBotTokenHeader).toBe("123456:SECRET_TEST_TOKEN");
+      expect(capturedAuthHeader.startsWith("Bearer ")).toBe(true);
+
+      // Verify minted JWT header kid matches live Better Auth /_planefs/api/auth/jwks endpoint!
+      const jwtToken = capturedAuthHeader.slice("Bearer ".length);
+      const headerJson = JSON.parse(Buffer.from(jwtToken.split(".")[0]!, "base64url").toString("utf8")) as {
+        alg: string;
+        kid?: string;
+      };
+      expect(headerJson.alg).toBe("EdDSA");
+      const jwksResp = await app.fetch(new Request("http://127.0.0.1:19000/_planefs/api/auth/jwks"));
+      expect(jwksResp.status).toBe(200);
+      const jwks = (await jwksResp.json()) as { keys: Array<{ kid?: string; crv?: string }> };
+      expect(jwks.keys.some((k) => k.kid === headerJson.kid && k.crv === "Ed25519")).toBe(true);
+    } finally {
+      localSqlite.close();
+    }
   });
 });

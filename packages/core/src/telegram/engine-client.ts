@@ -38,6 +38,14 @@ export class RustEngineTransport implements TelegramTransport {
     this.maxChunkBytes = cfg.maxChunkBytes ?? 512 * 1024 * 1024;
   }
 
+  hasAuthTokenProvider(): boolean {
+    return typeof this.cfg.getAuthToken === "function";
+  }
+
+  setAuthTokenProvider(provider: () => Promise<string | null>): void {
+    this.cfg.getAuthToken = provider;
+  }
+
   private async buildHeaders(extra?: Record<string, string>): Promise<Headers> {
     const headers = new Headers(extra);
     if (this.cfg.getAuthToken) {
@@ -240,13 +248,38 @@ export class RustEngineTransport implements TelegramTransport {
 
   async testBot(token: string): Promise<BotProbeResult> {
     const start = Date.now();
-    const headers = await this.buildHeaders({ "x-planefs-bot-token": token });
+    const cleanToken = token.trim().replace(/^bot(?=\d+:)/i, "");
+    const headers = await this.buildHeaders({ "x-planefs-bot-token": cleanToken });
     try {
       const resp = await this.fetcher(`${this.baseUrl}/v1/bots/test`, { method: "POST", headers });
       const latencyMs = Date.now() - start;
-      if (!resp.ok) return { ok: false, latencyMs, error: `HTTP ${resp.status}` };
-      const data = (await resp.json()) as { ok: boolean; bot_id?: string; username?: string; error?: string };
-      return { ok: data.ok, botId: data.bot_id, username: data.username, latencyMs, error: data.error };
+      if (!resp.ok) {
+        let detail = `HTTP ${resp.status}`;
+        try {
+          const errJson = (await resp.json()) as { error?: string; message?: string };
+          if (errJson.error || errJson.message) {
+            detail = `${detail}: ${errJson.error || errJson.message}`;
+          }
+        } catch {
+          // ignore non-json error body
+        }
+        return { ok: false, latencyMs, error: detail };
+      }
+      const data = (await resp.json()) as {
+        ok: boolean;
+        bot_id?: string;
+        username?: string;
+        first_name?: string;
+        error?: string;
+      };
+      return {
+        ok: data.ok,
+        botId: data.bot_id,
+        username: data.username,
+        firstName: data.first_name,
+        latencyMs,
+        error: data.error,
+      };
     } catch (err) {
       return { ok: false, latencyMs: Date.now() - start, error: err instanceof Error ? err.message : String(err) };
     }

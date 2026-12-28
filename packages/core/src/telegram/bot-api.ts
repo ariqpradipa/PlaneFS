@@ -180,8 +180,9 @@ export class BotApiTransport implements TelegramTransport {
 
   async testBot(token: string): Promise<BotProbeResult> {
     const start = Date.now();
+    const cleanToken = token.trim().replace(/^bot(?=\d+:)/i, "");
     try {
-      const resp = await fetch(`${this.apiBaseUrl}/bot${token}/getMe`);
+      const resp = await fetch(`${this.apiBaseUrl}/bot${cleanToken}/getMe`);
       const payload = (await resp.json()) as TgApiResponse<{
         id: number;
         username?: string;

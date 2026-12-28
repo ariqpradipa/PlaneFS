@@ -13,6 +13,7 @@ import { createMediaStreamRouter } from "./media/stream-router.js";
 import { createS3Handler } from "./s3/router.js";
 import { appendSignedAuditLog, applyHttpSecurityHeaders, isTrustedCsrfOrigin } from "./security/hardening.js";
 import { type EdgeCacheAdapter, type MicroR2Adapter, PlanefsStorageEngine } from "./storage/engine.js";
+import { RustEngineTransport } from "./telegram/engine-client.js";
 import type { BotPoolCoordinator, TelegramTransport } from "./telegram/types.js";
 import { createWebDavRouter, DAV_MOUNT_PREFIX } from "./webdav/router.js";
 import { authenticateWebDavRequest, WEBDAV_WWW_AUTHENTICATE } from "./webdav/auth.js";
@@ -119,6 +120,40 @@ export function createPlanefsApp(opts: PlanefsAppOptions) {
     onAuditEvent: writeSignedAudit,
   });
 
+  // Mint & cache short-lived Better Auth EdDSA JWKS JWTs for authenticating against Rust `planefs-engine`
+  // (Docker Compose, Bare-Metal Fullstack, Cloudflare Paid Containers, and External VPS Processors).
+  let cachedEngineJwt: { token: string; expiresAt: number } | null = null;
+  const getEngineJwt = async (): Promise<string | null> => {
+    const now = Date.now();
+    if (cachedEngineJwt && cachedEngineJwt.expiresAt > now + 30_000) {
+      return cachedEngineJwt.token;
+    }
+    try {
+      const res = await (auth.api as any).signJWT({
+        body: {
+          payload: {
+            sub: "planefs-core",
+            role: "service",
+            iss: opts.baseURL,
+          },
+        },
+      });
+      const token = typeof res?.token === "string" ? res.token : null;
+      if (token) {
+        // Better Auth jwt() plugin issues 5-minute EdDSA JWTs; cache for 3.5 minutes
+        cachedEngineJwt = { token, expiresAt: now + 210_000 };
+        return token;
+      }
+    } catch (err) {
+      console.error("[PlaneFS Engine JWT Error]", err);
+    }
+    return null;
+  };
+
+  if (opts.transport instanceof RustEngineTransport && !opts.transport.hasAuthTokenProvider()) {
+    opts.transport.setAuthTokenProvider(getEngineJwt);
+  }
+
   const engine = new PlanefsStorageEngine({
     db: opts.db,
     masterEncryptionKey: opts.masterEncryptionKey,
@@ -126,6 +161,7 @@ export function createPlanefsApp(opts: PlanefsAppOptions) {
     coordinator: opts.coordinator,
     microR2: opts.microR2,
     edgeCache: opts.edgeCache,
+    getEngineJwt,
   });
 
   const s3BaseDomains = opts.s3BaseDomains ?? [];

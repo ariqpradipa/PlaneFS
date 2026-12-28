@@ -536,7 +536,9 @@ export function createManagementApi(deps: ManagementApiDeps) {
     }
 
     // Add provided bot tokens (or seed demo bot in memory mode)
-    const tokens = (body.botTokens ?? []).map((t) => t.trim()).filter(Boolean);
+    const tokens = (body.botTokens ?? [])
+      .map((t) => t.trim().replace(/^bot(?=\d+:)/i, ""))
+      .filter(Boolean);
     if (tokens.length > 0 && pool) {
       for (let i = 0; i < tokens.length; i++) {
         const tok = tokens[i]!;
@@ -1578,20 +1580,23 @@ export function createManagementApi(deps: ManagementApiDeps) {
     const principal = await requireAuth(c.req.raw);
     if (!principal) return c.json({ error: "Unauthorized" }, 401);
     const { token } = (await c.req.json()) as { token: string };
-    const result = await deps.engine.defaultTransport.testBot(token.trim());
+    const cleanToken = (token ?? "").trim().replace(/^bot(?=\d+:)/i, "");
+    const result = await deps.engine.defaultTransport.testBot(cleanToken);
     return c.json(result);
   });
 
   api.post("/telegram/bots", async (c) => {
     const principal = await requireAuth(c.req.raw, true);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
     if (!requireAdminPerm(principal, "telegram:manage")) return c.json({ error: "Forbidden" }, 403);
     const parsed = addTelegramBotSchema.safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) return c.json({ error: parsed.error.issues[0]?.message ?? "Invalid bot payload" }, 400);
 
     const d = parsed.data;
-    const probe = await deps.engine.defaultTransport.testBot(d.token.trim());
+    const cleanToken = d.token.trim().replace(/^bot(?=\d+:)/i, "");
+    const probe = await deps.engine.defaultTransport.testBot(cleanToken);
     const masterKey = await normalizeMasterKey(deps.masterEncryptionKey);
-    const encToken = await encryptSecretString(masterKey, d.token.trim(), 1);
+    const encToken = await encryptSecretString(masterKey, cleanToken, 1);
     const id = `bot_${randomHex(8)}`;
     const now = Date.now();
     await db.insert(schema.telegramBots).values({
@@ -1601,7 +1606,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
       username: probe.username ?? "unknown_bot",
       telegramBotId: probe.botId ?? null,
       encToken,
-      tokenHint: `${d.token.slice(0, 6)}...${d.token.slice(-4)}`,
+      tokenHint: `${cleanToken.slice(0, 6)}...${cleanToken.slice(-4)}`,
       enabled: true,
       weight: d.weight,
       maxConcurrency: d.maxConcurrency,
