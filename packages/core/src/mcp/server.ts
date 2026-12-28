@@ -67,6 +67,24 @@ import {
   updateWorkspaceMemberRole,
   uploadObjectInline,
 } from "../api/control-plane.js";
+import {
+  createGatewayCredential,
+  createIscsiLun,
+  createIscsiSnapshot,
+  createNfsExport,
+  deleteIscsiLun,
+  deleteIscsiSnapshot,
+  deleteNfsExport,
+  type GatewayControlPlaneDeps,
+  getGatewaySummary,
+  listGatewayCredentials,
+  listIscsiLuns,
+  listIscsiSnapshots,
+  listNfsExports,
+  revokeGatewayCredential,
+  updateIscsiLun,
+  updateNfsExport,
+} from "../api/gateways.js";
 import { detectMediaKind, isHlsPlaylistKey, resolveStreamingContentType, signStreamToken } from "../media/mime.js";
 import { generatePresignedUrl } from "../s3/sigv4.js";
 import {
@@ -142,6 +160,9 @@ function isToolPermitted(tool: McpToolDef, principal: ResolvedPrincipal): boolea
   if (tool.minTier === "instance_admin" && !isInstanceAdmin(principal)) {
     return false;
   }
+  if (tool.minTier === "workspace_admin" && !isInstanceAdmin(principal) && principal.effectiveTier !== "workspace_admin") {
+    return false;
+  }
   if (tool.mutating && principal.readOnly) {
     return false;
   }
@@ -173,6 +194,14 @@ export function createPlanefsMcpRouter(deps: McpServerDeps) {
     engine: deps.engine,
     masterEncryptionKey: deps.masterEncryptionKey,
     baseURL: deps.baseURL,
+  };
+  const gwDeps: GatewayControlPlaneDeps = {
+    db,
+    engine: deps.engine,
+    masterEncryptionKey: deps.masterEncryptionKey,
+    baseURL: deps.baseURL,
+    deploymentProfile: deps.deploymentProfile,
+    capabilities: deps.capabilities,
   };
 
   async function writeMcpAudit(
@@ -1127,6 +1156,187 @@ export function createPlanefsMcpRouter(deps: McpServerDeps) {
       execute: async (args, { principal }) => await revokeScopedToken(cpDeps, principal, String(args.tokenId ?? "")),
     },
 
+    // --- MULTI-PROTOCOL GATEWAY TOOLS (FUSE, NFSv4.1, SMB3, iSCSI) ---
+    {
+      name: "planefs_get_gateway_summary",
+      description:
+        "Inspect deployment-profile-aware availability matrix (FUSE, NFSv4.1, SMB3, iSCSI) and scoped counts of credentials, NFS exports, iSCSI LUNs, and CoW snapshots.",
+      minTier: "member",
+      requiredPermissions: ["gateway:read"],
+      idempotent: true,
+      inputSchema: { type: "object", properties: {}, additionalProperties: false },
+      execute: async (_args, { principal }) => await getGatewaySummary(gwDeps, principal),
+    },
+    {
+      name: "planefs_list_gateway_credentials",
+      description:
+        "Workspace Admin+: list scoped SMB3, iSCSI Mutual CHAP, and NFS mTLS gateway credentials (never exposes wrapped secrets or NT hashes).",
+      minTier: "workspace_admin",
+      requiredPermissions: ["gateway:read"],
+      idempotent: true,
+      inputSchema: {
+        type: "object",
+        properties: {
+          kind: { type: "string", enum: ["smb", "iscsi_chap", "nfs_mtls"] },
+          includeRevoked: { type: "boolean", default: false },
+        },
+      },
+      execute: async (args, { principal }) => ({
+        credentials: await listGatewayCredentials(gwDeps, principal, {
+          kind:
+            args.kind === "smb" || args.kind === "iscsi_chap" || args.kind === "nfs_mtls"
+              ? args.kind
+              : undefined,
+          includeRevoked: Boolean(args.includeRevoked),
+        }),
+      }),
+    },
+    {
+      name: "planefs_create_gateway_credential",
+      description:
+        "Workspace Admin+: create a scoped SMB3 (pfk2-wrapped NT hash), iSCSI Mutual CHAP, or NFS mTLS gateway credential bound to an authorized bucket.",
+      minTier: "workspace_admin",
+      requiredPermissions: ["gateway:manage"],
+      mutating: true,
+      inputSchema: {
+        type: "object",
+        required: ["kind", "label", "bucket"],
+        properties: {
+          kind: { type: "string", enum: ["smb", "iscsi_chap", "nfs_mtls"] },
+          label: { type: "string" },
+          username: { type: "string" },
+          bucket: { type: "string" },
+          prefix: { type: "string", default: "/" },
+          readOnly: { type: "boolean", default: false },
+          allowedCidrs: { type: "array", items: { type: "string" } },
+          certFingerprintSha256: { type: "string", description: "Required 64-char hex SHA-256 fingerprint for kind='nfs_mtls'" },
+          organizationId: { type: "string" },
+          expiresAt: { type: "integer" },
+        },
+      },
+      execute: async (args, { principal }) => await createGatewayCredential(gwDeps, principal, args),
+    },
+    {
+      name: "planefs_revoke_gateway_credential",
+      description: "Workspace Admin+: soft-revoke a gateway credential immediately (stripped from daemon sync bundles).",
+      minTier: "workspace_admin",
+      requiredPermissions: ["gateway:manage"],
+      mutating: true,
+      destructive: true,
+      inputSchema: {
+        type: "object",
+        required: ["credentialId"],
+        properties: { credentialId: { type: "string" } },
+      },
+      execute: async (args, { principal }) =>
+        await revokeGatewayCredential(gwDeps, principal, String(args.credentialId ?? args.id ?? "")),
+    },
+    {
+      name: "planefs_manage_nfs_exports",
+      description: "Workspace Admin+: list, create, update, or delete NFSv4.1 exports strictly scoped to your workspace.",
+      minTier: "workspace_admin",
+      requiredPermissions: ["gateway:manage"],
+      mutating: true,
+      inputSchema: {
+        type: "object",
+        required: ["action"],
+        properties: {
+          action: { type: "string", enum: ["list", "create", "update", "delete"] },
+          exportId: { type: "string", description: "Required for update and delete" },
+          name: { type: "string" },
+          exportPath: { type: "string", description: "Must start with '/'" },
+          bucket: { type: "string" },
+          prefix: { type: "string", default: "/" },
+          readOnly: { type: "boolean" },
+          allowedCidrs: { type: "array", items: { type: "string" } },
+          squashMode: { type: "string", enum: ["all_squash", "root_squash", "no_root_squash"] },
+          requireTls: { type: "boolean" },
+          portmapCompat: { type: "boolean" },
+          enabled: { type: "boolean" },
+          organizationId: { type: "string" },
+        },
+      },
+      execute: async (args, { principal }) => {
+        const action = String(args.action ?? "");
+        if (action === "list") {
+          return { exports: await listNfsExports(gwDeps, principal) };
+        }
+        if (action === "create") {
+          return await createNfsExport(gwDeps, principal, args);
+        }
+        if (action === "update") {
+          return await updateNfsExport(gwDeps, principal, String(args.exportId ?? args.id ?? ""), args);
+        }
+        if (action === "delete") {
+          return await deleteNfsExport(gwDeps, principal, String(args.exportId ?? args.id ?? ""));
+        }
+        throw new ControlPlaneError(`Unknown NFS export action '${action}'`, 400);
+      },
+    },
+    {
+      name: "planefs_manage_iscsi_luns",
+      description:
+        "Workspace Admin+: list, create, update, delete, or take O(1) CoW snapshots on iSCSI block LUNs strictly scoped to your workspace.",
+      minTier: "workspace_admin",
+      requiredPermissions: ["gateway:manage"],
+      mutating: true,
+      inputSchema: {
+        type: "object",
+        required: ["action"],
+        properties: {
+          action: { type: "string", enum: ["list", "create", "update", "delete", "snapshot", "list_snapshots", "delete_snapshot"] },
+          lunId: { type: "string", description: "Required for update, delete, snapshot, list_snapshots, delete_snapshot" },
+          snapshotId: { type: "string", description: "Required for delete_snapshot" },
+          name: { type: "string" },
+          iqn: { type: "string" },
+          lunNumber: { type: "integer", minimum: 0, maximum: 255 },
+          bucket: { type: "string" },
+          prefix: { type: "string", default: "/" },
+          sizeBytes: { type: "integer", minimum: 16777216 },
+          logicalBlockSize: { type: "integer", enum: [512, 4096] },
+          slabSizeBytes: { type: "integer" },
+          readOnly: { type: "boolean" },
+          walRequired: { type: "boolean" },
+          allowedInitiatorIqns: { type: "array", items: { type: "string" } },
+          allowedCidrs: { type: "array", items: { type: "string" } },
+          enabled: { type: "boolean" },
+          organizationId: { type: "string" },
+        },
+      },
+      execute: async (args, { principal }) => {
+        const action = String(args.action ?? "");
+        if (action === "list") {
+          return { luns: await listIscsiLuns(gwDeps, principal) };
+        }
+        if (action === "create") {
+          return await createIscsiLun(gwDeps, principal, args);
+        }
+        if (action === "update") {
+          return await updateIscsiLun(gwDeps, principal, String(args.lunId ?? args.id ?? ""), args);
+        }
+        if (action === "delete") {
+          return await deleteIscsiLun(gwDeps, principal, String(args.lunId ?? args.id ?? ""));
+        }
+        if (action === "snapshot") {
+          return await createIscsiSnapshot(gwDeps, principal, String(args.lunId ?? args.id ?? ""), {
+            ...(args.name ? { name: String(args.name) } : {}),
+          });
+        }
+        if (action === "list_snapshots") {
+          return { snapshots: await listIscsiSnapshots(gwDeps, principal, String(args.lunId ?? args.id ?? "")) };
+        }
+        if (action === "delete_snapshot") {
+          return await deleteIscsiSnapshot(
+            gwDeps,
+            principal,
+            String(args.lunId ?? args.id ?? ""),
+            String(args.snapshotId ?? ""),
+          );
+        }
+        throw new ControlPlaneError(`Unknown iSCSI LUN action '${action}'`, 400);
+      },
+    },
+
     // --- INSTANCE ADMIN TIER TOOLS (STRICTLY instance_admin ONLY!) ---
     {
       name: "planefs_get_system_status",
@@ -1570,6 +1780,16 @@ export function createPlanefsMcpRouter(deps: McpServerDeps) {
             const tkek = org.wrappedTkek ? await unwrapKeyBytes(masterKey, org.wrappedTkek) : generateRandomKeyBytes();
             await db.update(schema.organization).set({ wrappedTkek: await wrapKeyBytes(masterKey, tkek, nextVer) }).where(eq(schema.organization.id, org.id));
             rotated++;
+          }
+          for (const cred of await db.select().from(schema.gatewayCredentials)) {
+            if (cred.encSecretMaterial) {
+              const plainMaterial = await decryptSecretString(masterKey, cred.encSecretMaterial);
+              await db
+                .update(schema.gatewayCredentials)
+                .set({ encSecretMaterial: await encryptSecretString(masterKey, plainMaterial, nextVer) })
+                .where(eq(schema.gatewayCredentials.id, cred.id));
+              rotated++;
+            }
           }
           await db.update(schema.systemSettings).set({ kekVersion: nextVer, updatedAt: Date.now() }).where(eq(schema.systemSettings.id, 1));
           return { ok: true, kekVersion: nextVer, rotated, envelopeScheme: "pfk2:mlkem768-aes256gcm" };

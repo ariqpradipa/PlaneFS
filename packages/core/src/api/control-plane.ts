@@ -458,12 +458,16 @@ export async function setAdminUserBanned(
     .where(eq(schema.user.id, target.id));
 
   if (banned) {
-    // Immediate zero-trust cascade: delete active sessions + suspend personal S3 keys + disable API/MCP keys!
+    // Immediate zero-trust cascade: delete active sessions + suspend personal S3 keys + gateway credentials + disable API/MCP keys!
     await deps.db.delete(schema.session).where(eq(schema.session.userId, target.id));
     await deps.db
       .update(schema.s3AccessKeys)
       .set({ suspendedByBan: true })
       .where(and(eq(schema.s3AccessKeys.ownerType, "user"), eq(schema.s3AccessKeys.userId, target.id)));
+    await deps.db
+      .update(schema.gatewayCredentials)
+      .set({ suspendedByBan: true })
+      .where(eq(schema.gatewayCredentials.userId, target.id));
     await deps.db.update(schema.apikey).set({ enabled: false }).where(eq(schema.apikey.referenceId, target.id));
   } else {
     await deps.db
@@ -474,6 +478,15 @@ export async function setAdminUserBanned(
           eq(schema.s3AccessKeys.ownerType, "user"),
           eq(schema.s3AccessKeys.userId, target.id),
           eq(schema.s3AccessKeys.suspendedByBan, true),
+        ),
+      );
+    await deps.db
+      .update(schema.gatewayCredentials)
+      .set({ suspendedByBan: false })
+      .where(
+        and(
+          eq(schema.gatewayCredentials.userId, target.id),
+          eq(schema.gatewayCredentials.suspendedByBan, true),
         ),
       );
   }

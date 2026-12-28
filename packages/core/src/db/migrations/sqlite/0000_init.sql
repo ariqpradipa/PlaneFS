@@ -547,3 +547,112 @@ CREATE TABLE IF NOT EXISTS manifest_snapshots (
   pinned INTEGER NOT NULL DEFAULT 1,
   created_at INTEGER NOT NULL
 );
+
+-- ============================================================================
+-- Multi-Protocol Gateway Tables (FUSE POSIX, NFSv4.1, SMB3, iSCSI)
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS gateway_credentials (
+  id TEXT PRIMARY KEY NOT NULL,
+  kind TEXT NOT NULL,
+  label TEXT NOT NULL,
+  username TEXT NOT NULL UNIQUE,
+  enc_secret_material TEXT,
+  cert_fingerprint_sha256 TEXT,
+  bucket TEXT NOT NULL,
+  prefix TEXT NOT NULL DEFAULT '/',
+  read_only INTEGER NOT NULL DEFAULT 0,
+  allowed_cidrs_json TEXT NOT NULL DEFAULT '[]',
+  owner_type TEXT NOT NULL DEFAULT 'user',
+  user_id TEXT NOT NULL REFERENCES user(id) ON DELETE CASCADE,
+  organization_id TEXT REFERENCES organization(id) ON DELETE CASCADE,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  suspended_by_ban INTEGER NOT NULL DEFAULT 0,
+  expires_at INTEGER,
+  revoked_at INTEGER,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS gw_creds_user_idx ON gateway_credentials(user_id);
+CREATE INDEX IF NOT EXISTS gw_creds_org_idx ON gateway_credentials(organization_id);
+CREATE INDEX IF NOT EXISTS gw_creds_kind_idx ON gateway_credentials(kind);
+
+CREATE TABLE IF NOT EXISTS nfs_exports (
+  id TEXT PRIMARY KEY NOT NULL,
+  name TEXT NOT NULL,
+  export_path TEXT NOT NULL UNIQUE,
+  bucket TEXT NOT NULL,
+  prefix TEXT NOT NULL DEFAULT '/',
+  read_only INTEGER NOT NULL DEFAULT 0,
+  allowed_cidrs_json TEXT NOT NULL DEFAULT '[]',
+  squash_mode TEXT NOT NULL DEFAULT 'all_squash',
+  require_tls INTEGER NOT NULL DEFAULT 1,
+  portmap_compat INTEGER NOT NULL DEFAULT 0,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  owner_type TEXT NOT NULL DEFAULT 'user',
+  user_id TEXT NOT NULL REFERENCES user(id) ON DELETE CASCADE,
+  organization_id TEXT REFERENCES organization(id) ON DELETE CASCADE,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS nfs_exports_user_idx ON nfs_exports(user_id);
+CREATE INDEX IF NOT EXISTS nfs_exports_org_idx ON nfs_exports(organization_id);
+
+CREATE TABLE IF NOT EXISTS iscsi_luns (
+  id TEXT PRIMARY KEY NOT NULL,
+  name TEXT NOT NULL,
+  iqn TEXT NOT NULL UNIQUE,
+  lun_number INTEGER NOT NULL DEFAULT 0,
+  bucket TEXT NOT NULL,
+  prefix TEXT NOT NULL DEFAULT '/',
+  size_bytes INTEGER NOT NULL,
+  logical_block_size INTEGER NOT NULL DEFAULT 4096,
+  slab_size_bytes INTEGER NOT NULL DEFAULT 4194304,
+  read_only INTEGER NOT NULL DEFAULT 0,
+  wal_required INTEGER NOT NULL DEFAULT 1,
+  allowed_initiator_iqns_json TEXT NOT NULL DEFAULT '[]',
+  allowed_cidrs_json TEXT NOT NULL DEFAULT '[]',
+  active_initiator_iqn TEXT,
+  active_lease_expires_at INTEGER,
+  generation INTEGER NOT NULL DEFAULT 1,
+  telemetry_json TEXT NOT NULL DEFAULT '{"dirtyBytes":0,"walUtilizationPct":0,"flushLagSecs":0,"liveBlocks":0,"totalSlabs":0}',
+  enabled INTEGER NOT NULL DEFAULT 1,
+  owner_type TEXT NOT NULL DEFAULT 'user',
+  user_id TEXT NOT NULL REFERENCES user(id) ON DELETE CASCADE,
+  organization_id TEXT REFERENCES organization(id) ON DELETE CASCADE,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS iscsi_luns_user_idx ON iscsi_luns(user_id);
+CREATE INDEX IF NOT EXISTS iscsi_luns_org_idx ON iscsi_luns(organization_id);
+
+CREATE TABLE IF NOT EXISTS iscsi_snapshots (
+  id TEXT PRIMARY KEY NOT NULL,
+  lun_id TEXT NOT NULL REFERENCES iscsi_luns(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  generation INTEGER NOT NULL,
+  size_bytes INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS iscsi_snapshots_lun_idx ON iscsi_snapshots(lun_id);
+
+CREATE TABLE IF NOT EXISTS posix_inodes (
+  ino INTEGER PRIMARY KEY NOT NULL,
+  bucket_id TEXT NOT NULL REFERENCES buckets(id) ON DELETE CASCADE,
+  parent_ino INTEGER NOT NULL,
+  name TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  mode INTEGER NOT NULL DEFAULT 420,
+  uid INTEGER NOT NULL DEFAULT 1000,
+  gid INTEGER NOT NULL DEFAULT 1000,
+  nlink INTEGER NOT NULL DEFAULT 1,
+  size INTEGER NOT NULL DEFAULT 0,
+  generation INTEGER NOT NULL DEFAULT 1,
+  object_key TEXT,
+  symlink_target TEXT,
+  xattrs_json TEXT NOT NULL DEFAULT '{}',
+  atime_ms INTEGER NOT NULL,
+  mtime_ms INTEGER NOT NULL,
+  ctime_ms INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS posix_inodes_bucket_parent_name_uniq ON posix_inodes(bucket_id, parent_ino, name);
+CREATE INDEX IF NOT EXISTS posix_inodes_bucket_parent_idx ON posix_inodes(bucket_id, parent_ino);

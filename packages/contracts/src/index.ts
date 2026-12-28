@@ -131,7 +131,11 @@ export const ALL_SCOPE_PERMISSIONS = [
   "audit:read",
   "security:manage",
   "mcp:manage",
+  "gateway:read",
+  "gateway:manage",
 ] as const;
+
+export const PLANEFS_SCOPE_PERMISSIONS = ALL_SCOPE_PERMISSIONS;
 
 export const scopePermissionSchema = z.enum(ALL_SCOPE_PERMISSIONS);
 export type PlanefsScopePermission = z.infer<typeof scopePermissionSchema>;
@@ -148,6 +152,7 @@ export const READ_ONLY_PERMISSIONS: readonly PlanefsScopePermission[] = [
   "telegram:read",
   "infra:read",
   "audit:read",
+  "gateway:read",
 ];
 
 export const MEMBER_MAX_PERMISSIONS: readonly PlanefsScopePermission[] = [
@@ -160,6 +165,7 @@ export const MEMBER_MAX_PERMISSIONS: readonly PlanefsScopePermission[] = [
   "objects:stream",
   "s3keys:read",
   "s3keys:manage",
+  "gateway:read",
 ];
 
 export const WORKSPACE_ADMIN_MAX_PERMISSIONS: readonly PlanefsScopePermission[] = [
@@ -170,6 +176,7 @@ export const WORKSPACE_ADMIN_MAX_PERMISSIONS: readonly PlanefsScopePermission[] 
   "buckets:policy",
   "audit:read",
   "mcp:manage",
+  "gateway:manage",
 ];
 
 export const INSTANCE_ADMIN_MAX_PERMISSIONS: readonly PlanefsScopePermission[] = [...ALL_SCOPE_PERMISSIONS];
@@ -418,4 +425,311 @@ export interface OverviewMetricsDTO {
     usedBuckets: number;
     maxBuckets: number;
   };
+}
+
+// ============================================================================
+// Multi-Protocol Gateway Control Plane (FUSE, NFSv4.1, SMB3, iSCSI)
+// ============================================================================
+
+export const gatewayProtocolKindSchema = z.enum(["fuse", "nfs", "smb", "iscsi"]);
+export type GatewayProtocolKind = z.infer<typeof gatewayProtocolKindSchema>;
+
+export const gatewayCredentialKindSchema = z.enum(["smb", "iscsi_chap", "nfs_mtls"]);
+export type GatewayCredentialKind = z.infer<typeof gatewayCredentialKindSchema>;
+
+export const gatewaySupportLevelSchema = z.enum(["native", "client_side", "requires_vps_or_docker"]);
+export type GatewaySupportLevel = z.infer<typeof gatewaySupportLevelSchema>;
+
+export const nfsSquashModeSchema = z.enum(["all_squash", "root_squash", "no_root_squash"]);
+export type NfsSquashMode = z.infer<typeof nfsSquashModeSchema>;
+
+export const iscsiLeaseActionSchema = z.enum(["acquire", "renew", "release"]);
+export type IscsiLeaseAction = z.infer<typeof iscsiLeaseActionSchema>;
+
+export const iscsiLunTelemetrySchema = z.object({
+  dirtyBytes: z.number().int().min(0).default(0),
+  walUtilizationPct: z.number().min(0).max(100).default(0),
+  flushLagSecs: z.number().min(0).default(0),
+  liveBlocks: z.number().int().min(0).default(0),
+  totalSlabs: z.number().int().min(0).default(0),
+});
+export type IscsiLunTelemetryDTO = z.infer<typeof iscsiLunTelemetrySchema>;
+
+export const gatewayProtocolAvailabilitySchema = z.object({
+  protocol: gatewayProtocolKindSchema,
+  supported: gatewaySupportLevelSchema,
+  requiresVpsOrDocker: z.boolean(),
+  requiresLocalNvmeWal: z.boolean(),
+  defaultPort: z.number().int().nullable(),
+  transportHint: z.string(),
+  notes: z.string(),
+});
+export type GatewayProtocolAvailabilityDTO = z.infer<typeof gatewayProtocolAvailabilitySchema>;
+
+export const gatewaySummarySchema = z.object({
+  deploymentProfile: deploymentProfileSchema,
+  s3Endpoint: z.string(),
+  protocols: z.array(gatewayProtocolAvailabilitySchema),
+  counts: z.object({
+    credentials: z.number().int().min(0),
+    nfsExports: z.number().int().min(0),
+    iscsiLuns: z.number().int().min(0),
+    iscsiSnapshots: z.number().int().min(0),
+  }),
+});
+export type GatewaySummaryDTO = z.infer<typeof gatewaySummarySchema>;
+
+export const gatewayCredentialSchema = z.object({
+  id: z.string(),
+  kind: gatewayCredentialKindSchema,
+  label: z.string(),
+  username: z.string(),
+  bucket: z.string(),
+  prefix: z.string(),
+  readOnly: z.boolean(),
+  enabled: z.boolean(),
+  allowedCidrs: z.array(z.string()),
+  ownerType: z.enum(["user", "organization"]),
+  userId: z.string(),
+  organizationId: z.string().nullable(),
+  certFingerprintSha256: z.string().nullable(),
+  createdAt: z.string(),
+  expiresAt: z.string().nullable(),
+  revokedAt: z.string().nullable(),
+});
+export type GatewayCredentialDTO = z.infer<typeof gatewayCredentialSchema>;
+
+export const createGatewayCredentialSchema = z.object({
+  kind: gatewayCredentialKindSchema,
+  label: z.string().trim().min(1).max(120),
+  username: z
+    .string()
+    .trim()
+    .min(2)
+    .max(64)
+    .regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/, "Username must be alphanumeric with optional ., _, -")
+    .optional(),
+  bucket: z.string().trim().min(1, "Bucket name is required").max(63),
+  prefix: z.string().trim().min(1, "Prefix must be non-empty (use '/' for bucket root)").max(512).default("/"),
+  readOnly: z.boolean().default(false),
+  allowedCidrs: z.array(z.string().trim().min(1)).max(64).default([]),
+  certFingerprintSha256: z.string().trim().optional().nullable(),
+  ownerType: z.enum(["user", "organization"]).optional(),
+  organizationId: z.string().min(1).optional().nullable(),
+  expiresAt: z.number().int().positive().optional().nullable(),
+});
+export type CreateGatewayCredentialInput = z.infer<typeof createGatewayCredentialSchema>;
+
+export const updateGatewayCredentialSchema = z.object({
+  label: z.string().trim().min(1).max(120).optional(),
+  enabled: z.boolean().optional(),
+  readOnly: z.boolean().optional(),
+  allowedCidrs: z.array(z.string().trim().min(1)).max(64).optional(),
+});
+export type UpdateGatewayCredentialInput = z.infer<typeof updateGatewayCredentialSchema>;
+
+export const nfsExportSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  exportPath: z.string(),
+  bucket: z.string(),
+  prefix: z.string(),
+  readOnly: z.boolean(),
+  allowedCidrs: z.array(z.string()),
+  squashMode: nfsSquashModeSchema,
+  requireTls: z.boolean(),
+  portmapCompat: z.boolean(),
+  enabled: z.boolean(),
+  ownerType: z.enum(["user", "organization"]),
+  organizationId: z.string().nullable(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type NfsExportDTO = z.infer<typeof nfsExportSchema>;
+
+export const createNfsExportSchema = z.object({
+  name: z.string().trim().min(1).max(120),
+  exportPath: z
+    .string()
+    .trim()
+    .min(1)
+    .max(256)
+    .refine((v) => v.startsWith("/"), "NFS exportPath must start with '/'"),
+  bucket: z.string().trim().min(1, "Bucket name is required").max(63),
+  prefix: z.string().trim().min(1, "Prefix must be non-empty (use '/' for bucket root)").max(512).default("/"),
+  readOnly: z.boolean().default(false),
+  allowedCidrs: z.array(z.string().trim().min(1)).max(64).default([]),
+  squashMode: nfsSquashModeSchema.default("all_squash"),
+  requireTls: z.boolean().default(true),
+  portmapCompat: z.boolean().default(false),
+  enabled: z.boolean().default(true),
+  ownerType: z.enum(["user", "organization"]).optional(),
+  organizationId: z.string().min(1).optional().nullable(),
+});
+export type CreateNfsExportInput = z.infer<typeof createNfsExportSchema>;
+
+export const updateNfsExportSchema = z.object({
+  name: z.string().trim().min(1).max(120).optional(),
+  exportPath: z
+    .string()
+    .trim()
+    .min(1)
+    .max(256)
+    .refine((v) => v.startsWith("/"), "NFS exportPath must start with '/'")
+    .optional(),
+  prefix: z.string().trim().min(1).max(512).optional(),
+  readOnly: z.boolean().optional(),
+  allowedCidrs: z.array(z.string().trim().min(1)).max(64).optional(),
+  squashMode: nfsSquashModeSchema.optional(),
+  requireTls: z.boolean().optional(),
+  portmapCompat: z.boolean().optional(),
+  enabled: z.boolean().optional(),
+});
+export type UpdateNfsExportInput = z.infer<typeof updateNfsExportSchema>;
+
+export const iscsiLunSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  iqn: z.string(),
+  lunNumber: z.number().int().min(0),
+  bucket: z.string(),
+  prefix: z.string(),
+  sizeBytes: z.number().int().positive(),
+  logicalBlockSize: z.number().int().positive(),
+  slabSizeBytes: z.number().int().positive(),
+  readOnly: z.boolean(),
+  walRequired: z.boolean(),
+  allowedInitiatorIqns: z.array(z.string()),
+  allowedCidrs: z.array(z.string()),
+  activeInitiatorIqn: z.string().nullable(),
+  activeLeaseExpiresAt: z.string().nullable(),
+  generation: z.number().int().min(1),
+  enabled: z.boolean(),
+  ownerType: z.enum(["user", "organization"]),
+  organizationId: z.string().nullable(),
+  telemetry: iscsiLunTelemetrySchema,
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type IscsiLunDTO = z.infer<typeof iscsiLunSchema>;
+
+export const MIN_ISCSI_LUN_SIZE_BYTES = 16 * 1024 * 1024; // 16 MiB
+
+export const createIscsiLunSchema = z.object({
+  name: z.string().trim().min(1).max(120),
+  iqn: z
+    .string()
+    .trim()
+    .min(10)
+    .max(223)
+    .regex(/^iqn\.\d{4}-\d{2}\.[a-z0-9.-]+(?::[a-z0-9._:-]+)?$/i, "Must be a valid RFC 7143 IQN (e.g. iqn.2026-12.dev.planefs:ws:lun)")
+    .optional(),
+  lunNumber: z.number().int().min(0).max(255).default(0),
+  bucket: z.string().trim().min(1, "Bucket name is required").max(63),
+  prefix: z.string().trim().min(1, "Prefix must be non-empty (use '/' for bucket root)").max(512).default("/"),
+  sizeBytes: z.number().int().min(MIN_ISCSI_LUN_SIZE_BYTES, "iSCSI LUN sizeBytes must be at least 16 MiB (16777216 bytes)"),
+  logicalBlockSize: z.union([z.literal(512), z.literal(4096)]).default(4096),
+  slabSizeBytes: z.number().int().min(65536).max(64 * 1024 * 1024).default(4 * 1024 * 1024),
+  readOnly: z.boolean().default(false),
+  walRequired: z.boolean().optional(),
+  allowedInitiatorIqns: z.array(z.string().trim().min(1)).max(64).default([]),
+  allowedCidrs: z.array(z.string().trim().min(1)).max(64).default([]),
+  enabled: z.boolean().default(true),
+  ownerType: z.enum(["user", "organization"]).optional(),
+  organizationId: z.string().min(1).optional().nullable(),
+});
+export type CreateIscsiLunInput = z.infer<typeof createIscsiLunSchema>;
+
+export const updateIscsiLunSchema = z.object({
+  name: z.string().trim().min(1).max(120).optional(),
+  lunNumber: z.number().int().min(0).max(255).optional(),
+  prefix: z.string().trim().min(1).max(512).optional(),
+  sizeBytes: z.number().int().min(MIN_ISCSI_LUN_SIZE_BYTES).optional(),
+  readOnly: z.boolean().optional(),
+  walRequired: z.boolean().optional(),
+  allowedInitiatorIqns: z.array(z.string().trim().min(1)).max(64).optional(),
+  allowedCidrs: z.array(z.string().trim().min(1)).max(64).optional(),
+  enabled: z.boolean().optional(),
+});
+export type UpdateIscsiLunInput = z.infer<typeof updateIscsiLunSchema>;
+
+export const iscsiSnapshotSchema = z.object({
+  id: z.string(),
+  lunId: z.string(),
+  name: z.string(),
+  generation: z.number().int().min(1),
+  sizeBytes: z.number().int().positive(),
+  createdAt: z.string(),
+});
+export type IscsiSnapshotDTO = z.infer<typeof iscsiSnapshotSchema>;
+
+export const createIscsiSnapshotSchema = z.object({
+  name: z.string().trim().min(1).max(120).optional(),
+});
+export type CreateIscsiSnapshotInput = z.infer<typeof createIscsiSnapshotSchema>;
+
+export const iscsiLeaseRequestSchema = z.object({
+  action: iscsiLeaseActionSchema,
+  initiatorIqn: z.string().trim().min(3).max(223),
+  ttlSeconds: z.number().int().min(10).max(3600).default(60),
+  telemetry: iscsiLunTelemetrySchema.partial().optional(),
+});
+export type IscsiLeaseRequestInput = z.infer<typeof iscsiLeaseRequestSchema>;
+
+export interface GatewaySyncSmbUserDTO {
+  credentialId: string;
+  username: string;
+  label: string;
+  ntHashHex: string;
+  bucket: string;
+  prefix: string;
+  readOnly: boolean;
+  allowedCidrs: string[];
+  ownerType: "user" | "organization";
+  userId: string;
+  organizationId: string | null;
+}
+
+export interface GatewaySyncNfsMtlsClientDTO {
+  credentialId: string;
+  username: string;
+  label: string;
+  certFingerprintSha256: string;
+  bucket: string;
+  prefix: string;
+  readOnly: boolean;
+  allowedCidrs: string[];
+  ownerType: "user" | "organization";
+  userId: string;
+  organizationId: string | null;
+}
+
+export interface GatewaySyncIscsiChapDTO {
+  credentialId: string;
+  username: string;
+  label: string;
+  targetSecret: string;
+  initiatorSecret: string;
+  bucket: string;
+  prefix: string;
+  readOnly: boolean;
+  allowedCidrs: string[];
+  ownerType: "user" | "organization";
+  userId: string;
+  organizationId: string | null;
+}
+
+export interface GatewaySyncBundleDTO {
+  generatedAt: string;
+  deploymentProfile: DeploymentProfile;
+  s3Endpoint: string;
+  smbUsers: GatewaySyncSmbUserDTO[];
+  nfsMtlsClients: GatewaySyncNfsMtlsClientDTO[];
+  nfsExports: NfsExportDTO[];
+  iscsiChapCredentials: GatewaySyncIscsiChapDTO[];
+  iscsiLuns: Array<
+    IscsiLunDTO & {
+      chapCredentials: GatewaySyncIscsiChapDTO[];
+    }
+  >;
 }

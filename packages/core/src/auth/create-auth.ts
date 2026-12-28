@@ -458,7 +458,7 @@ export function createPlanefsAuth(deps: PlanefsAuthDeps) {
           after: async (updatedUser) => {
             const banned = Boolean((updatedUser as any).banned);
             const db = deps.db;
-            // Instant ban propagation to personal S3 keys & REST Management API keys!
+            // Instant ban propagation to personal S3 keys, protocol gateway credentials & REST Management API keys!
             if (banned) {
               await db
                 .update(sqliteSchema.s3AccessKeys)
@@ -469,6 +469,10 @@ export function createPlanefsAuth(deps: PlanefsAuthDeps) {
                     eq(sqliteSchema.s3AccessKeys.userId, updatedUser.id),
                   ),
                 );
+              await db
+                .update(sqliteSchema.gatewayCredentials)
+                .set({ suspendedByBan: true })
+                .where(eq(sqliteSchema.gatewayCredentials.userId, updatedUser.id));
               await db
                 .update(sqliteSchema.apikey)
                 .set({ enabled: false })
@@ -482,7 +486,7 @@ export function createPlanefsAuth(deps: PlanefsAuthDeps) {
                 status: "warn",
               });
             } else {
-              // Restore ban-suspended personal S3 keys when unbanned
+              // Restore ban-suspended personal S3 keys & gateway credentials when unbanned
               await db
                 .update(sqliteSchema.s3AccessKeys)
                 .set({ suspendedByBan: false })
@@ -491,6 +495,15 @@ export function createPlanefsAuth(deps: PlanefsAuthDeps) {
                     eq(sqliteSchema.s3AccessKeys.ownerType, "user"),
                     eq(sqliteSchema.s3AccessKeys.userId, updatedUser.id),
                     eq(sqliteSchema.s3AccessKeys.suspendedByBan, true),
+                  ),
+                );
+              await db
+                .update(sqliteSchema.gatewayCredentials)
+                .set({ suspendedByBan: false })
+                .where(
+                  and(
+                    eq(sqliteSchema.gatewayCredentials.userId, updatedUser.id),
+                    eq(sqliteSchema.gatewayCredentials.suspendedByBan, true),
                   ),
                 );
             }

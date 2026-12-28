@@ -1,4 +1,5 @@
 export * from "./api/control-plane.js";
+export * from "./api/gateways.js";
 export * from "./api/management.js";
 export * from "./app.js";
 export * from "./auth/cf-access.js";
@@ -6,6 +7,7 @@ export * from "./auth/create-auth.js";
 export * from "./auth/rbac.js";
 export * from "./auth/s3-keys.js";
 export * from "./crypto/hash.js";
+export * from "./crypto/ntlm.js";
 export * from "./crypto/password.js";
 export * from "./crypto/pqc.js";
 export * from "./crypto/pfenc.js";

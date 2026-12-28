@@ -33,6 +33,7 @@ const ORG_ROLE_PERMISSIONS: Record<string, readonly PlanefsScopePermission[]> = 
     "objects:presign",
     "objects:stream",
     "s3keys:read",
+    "gateway:read",
   ],
   member: [
     "workspaces:read",
@@ -44,6 +45,7 @@ const ORG_ROLE_PERMISSIONS: Record<string, readonly PlanefsScopePermission[]> = 
     "objects:stream",
     "s3keys:read",
     "s3keys:manage",
+    "gateway:read",
   ],
   readonly: [
     "workspaces:read",
@@ -51,10 +53,11 @@ const ORG_ROLE_PERMISSIONS: Record<string, readonly PlanefsScopePermission[]> = 
     "objects:read",
     "objects:presign",
     "objects:stream",
+    "gateway:read",
   ],
 };
 
-// Personal (non-workspace) account owners can manage their own personal buckets, objects, and S3/MCP tokens
+// Personal (non-workspace) account owners can manage their own personal buckets, objects, gateways, and S3/MCP tokens
 const PERSONAL_USER_PERMISSIONS: readonly PlanefsScopePermission[] = [
   "workspaces:read",
   "workspaces:manage",
@@ -70,6 +73,8 @@ const PERSONAL_USER_PERMISSIONS: readonly PlanefsScopePermission[] = [
   "s3keys:read",
   "s3keys:manage",
   "mcp:manage",
+  "gateway:read",
+  "gateway:manage",
 ];
 
 export interface WorkspaceMembershipInfo {

@@ -9,6 +9,7 @@ export const planefsStatement = {
   telegramPool: ["read", "manage"],
   quota: ["read", "manage"],
   processorNode: ["read", "manage"],
+  gateway: ["read", "manage"],
 } as const;
 
 export const ac = createAccessControl(planefsStatement);
@@ -21,6 +22,7 @@ export const owner = ac.newRole({
   telegramPool: ["read", "manage"],
   quota: ["read", "manage"],
   processorNode: ["read", "manage"],
+  gateway: ["read", "manage"],
 });
 
 export const admin = ac.newRole({
@@ -31,17 +33,20 @@ export const admin = ac.newRole({
   telegramPool: ["read"],
   quota: ["read"],
   processorNode: ["read"],
+  gateway: ["read", "manage"],
 });
 
 export const uploader = ac.newRole({
   bucket: ["read"],
   object: ["read", "write", "presign"],
   s3Key: ["list"],
+  gateway: ["read"],
 });
 
 export const readonly = ac.newRole({
   bucket: ["read"],
   object: ["read", "presign"],
+  gateway: ["read"],
 });
 
 export const planefsRoles = {

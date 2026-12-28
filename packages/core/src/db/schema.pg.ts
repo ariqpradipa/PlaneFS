@@ -398,6 +398,147 @@ export const objectChunks = pgTable(
   (t) => [primaryKey({ columns: [t.versionId, t.partNumber, t.chunkIndex] })],
 );
 
+// Multi-Protocol Gateway Tables (FUSE POSIX, NFSv4.1, SMB3, iSCSI)
+export const gatewayCredentials = pgTable(
+  "gateway_credentials",
+  {
+    id: text("id").primaryKey(),
+    kind: text("kind").notNull(),
+    label: text("label").notNull(),
+    username: text("username").notNull().unique(),
+    encSecretMaterial: text("enc_secret_material"),
+    certFingerprintSha256: text("cert_fingerprint_sha256"),
+    bucket: text("bucket").notNull(),
+    prefix: text("prefix").notNull().default("/"),
+    readOnly: boolean("read_only").notNull().default(false),
+    allowedCidrsJson: text("allowed_cidrs_json").notNull().default("[]"),
+    ownerType: text("owner_type").notNull().default("user"),
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    organizationId: text("organization_id").references(() => organization.id, { onDelete: "cascade" }),
+    enabled: boolean("enabled").notNull().default(true),
+    suspendedByBan: boolean("suspended_by_ban").notNull().default(false),
+    expiresAt: bigint("expires_at", { mode: "number" }),
+    revokedAt: bigint("revoked_at", { mode: "number" }),
+    createdAt: bigint("created_at", { mode: "number" }).notNull(),
+  },
+  (t) => [
+    index("gw_creds_user_idx").on(t.userId),
+    index("gw_creds_org_idx").on(t.organizationId),
+    index("gw_creds_kind_idx").on(t.kind),
+  ],
+);
+
+export const nfsExports = pgTable(
+  "nfs_exports",
+  {
+    id: text("id").primaryKey(),
+    name: text("name").notNull(),
+    exportPath: text("export_path").notNull().unique(),
+    bucket: text("bucket").notNull(),
+    prefix: text("prefix").notNull().default("/"),
+    readOnly: boolean("read_only").notNull().default(false),
+    allowedCidrsJson: text("allowed_cidrs_json").notNull().default("[]"),
+    squashMode: text("squash_mode").notNull().default("all_squash"),
+    requireTls: boolean("require_tls").notNull().default(true),
+    portmapCompat: boolean("portmap_compat").notNull().default(false),
+    enabled: boolean("enabled").notNull().default(true),
+    ownerType: text("owner_type").notNull().default("user"),
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    organizationId: text("organization_id").references(() => organization.id, { onDelete: "cascade" }),
+    createdAt: bigint("created_at", { mode: "number" }).notNull(),
+    updatedAt: bigint("updated_at", { mode: "number" }).notNull(),
+  },
+  (t) => [
+    index("nfs_exports_user_idx").on(t.userId),
+    index("nfs_exports_org_idx").on(t.organizationId),
+  ],
+);
+
+export const iscsiLuns = pgTable(
+  "iscsi_luns",
+  {
+    id: text("id").primaryKey(),
+    name: text("name").notNull(),
+    iqn: text("iqn").notNull().unique(),
+    lunNumber: integer("lun_number").notNull().default(0),
+    bucket: text("bucket").notNull(),
+    prefix: text("prefix").notNull().default("/"),
+    sizeBytes: bigint("size_bytes", { mode: "number" }).notNull(),
+    logicalBlockSize: integer("logical_block_size").notNull().default(4096),
+    slabSizeBytes: integer("slab_size_bytes").notNull().default(4 * 1024 * 1024),
+    readOnly: boolean("read_only").notNull().default(false),
+    walRequired: boolean("wal_required").notNull().default(true),
+    allowedInitiatorIqnsJson: text("allowed_initiator_iqns_json").notNull().default("[]"),
+    allowedCidrsJson: text("allowed_cidrs_json").notNull().default("[]"),
+    activeInitiatorIqn: text("active_initiator_iqn"),
+    activeLeaseExpiresAt: bigint("active_lease_expires_at", { mode: "number" }),
+    generation: integer("generation").notNull().default(1),
+    telemetryJson: text("telemetry_json")
+      .notNull()
+      .default('{"dirtyBytes":0,"walUtilizationPct":0,"flushLagSecs":0,"liveBlocks":0,"totalSlabs":0}'),
+    enabled: boolean("enabled").notNull().default(true),
+    ownerType: text("owner_type").notNull().default("user"),
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    organizationId: text("organization_id").references(() => organization.id, { onDelete: "cascade" }),
+    createdAt: bigint("created_at", { mode: "number" }).notNull(),
+    updatedAt: bigint("updated_at", { mode: "number" }).notNull(),
+  },
+  (t) => [
+    index("iscsi_luns_user_idx").on(t.userId),
+    index("iscsi_luns_org_idx").on(t.organizationId),
+  ],
+);
+
+export const iscsiSnapshots = pgTable(
+  "iscsi_snapshots",
+  {
+    id: text("id").primaryKey(),
+    lunId: text("lun_id")
+      .notNull()
+      .references(() => iscsiLuns.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    generation: integer("generation").notNull(),
+    sizeBytes: bigint("size_bytes", { mode: "number" }).notNull(),
+    createdAt: bigint("created_at", { mode: "number" }).notNull(),
+  },
+  (t) => [index("iscsi_snapshots_lun_idx").on(t.lunId)],
+);
+
+export const posixInodes = pgTable(
+  "posix_inodes",
+  {
+    ino: bigint("ino", { mode: "number" }).primaryKey(),
+    bucketId: text("bucket_id")
+      .notNull()
+      .references(() => buckets.id, { onDelete: "cascade" }),
+    parentIno: bigint("parent_ino", { mode: "number" }).notNull(),
+    name: text("name").notNull(),
+    kind: text("kind").notNull(),
+    mode: integer("mode").notNull().default(0o644),
+    uid: integer("uid").notNull().default(1000),
+    gid: integer("gid").notNull().default(1000),
+    nlink: integer("nlink").notNull().default(1),
+    size: bigint("size", { mode: "number" }).notNull().default(0),
+    generation: integer("generation").notNull().default(1),
+    objectKey: text("object_key"),
+    symlinkTarget: text("symlink_target"),
+    xattrsJson: text("xattrs_json").notNull().default("{}"),
+    atimeMs: bigint("atime_ms", { mode: "number" }).notNull(),
+    mtimeMs: bigint("mtime_ms", { mode: "number" }).notNull(),
+    ctimeMs: bigint("ctime_ms", { mode: "number" }).notNull(),
+  },
+  (t) => [
+    uniqueIndex("posix_inodes_bucket_parent_name_uniq").on(t.bucketId, t.parentIno, t.name),
+    index("posix_inodes_bucket_parent_idx").on(t.bucketId, t.parentIno),
+  ],
+);
+
 export const authSchemaPg = {
   user,
   session,
@@ -416,4 +557,20 @@ export const authSchemaPg = {
   jwks,
   ssoProvider,
   rateLimit,
+};
+
+export const fullSchemaPg = {
+  ...authSchemaPg,
+  systemSettings,
+  tenantQuotas,
+  storagePools,
+  buckets,
+  chunks,
+  objectVersions,
+  objectChunks,
+  gatewayCredentials,
+  nfsExports,
+  iscsiLuns,
+  iscsiSnapshots,
+  posixInodes,
 };

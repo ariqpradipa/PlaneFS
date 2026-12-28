@@ -10,6 +10,7 @@ import {
   createS3KeySchema,
   createScopedTokenSchema,
   type DeploymentProfile,
+  type GatewayCredentialKind,
   type ObjectDetailDTO,
   type OverviewMetricsDTO,
   type SystemStatusDTO,
@@ -76,6 +77,27 @@ import {
   updateWorkspaceMemberRole,
   uploadObjectInline,
 } from "./control-plane.js";
+import {
+  createGatewayCredential,
+  createIscsiLun,
+  createIscsiSnapshot,
+  createNfsExport,
+  deleteIscsiLun,
+  deleteIscsiSnapshot,
+  deleteNfsExport,
+  type GatewayControlPlaneDeps,
+  getGatewaySummary,
+  getGatewaySyncBundle,
+  handleIscsiLease,
+  listGatewayCredentials,
+  listIscsiLuns,
+  listIscsiSnapshots,
+  listNfsExports,
+  revokeGatewayCredential,
+  updateGatewayCredential,
+  updateIscsiLun,
+  updateNfsExport,
+} from "./gateways.js";
 
 export interface ManagementApiDeps {
   db: any;
@@ -100,6 +122,14 @@ export function createManagementApi(deps: ManagementApiDeps) {
     engine: deps.engine,
     masterEncryptionKey: deps.masterEncryptionKey,
     baseURL: deps.baseURL,
+  };
+  const gwDeps: GatewayControlPlaneDeps = {
+    db,
+    engine: deps.engine,
+    masterEncryptionKey: deps.masterEncryptionKey,
+    baseURL: deps.baseURL,
+    deploymentProfile: deps.deploymentProfile,
+    capabilities: deps.capabilities,
   };
 
   async function requireAuth(req: Request, disableCookieCache = false): Promise<AuthPrincipal | null> {
@@ -223,6 +253,43 @@ export function createManagementApi(deps: ManagementApiDeps) {
         "/admin/audit-logs": { get: { summary: "Instance Admin: list global signed audit logs" } },
         "/admin/audit-logs/verify": { get: { summary: "Instance Admin: cryptographically verify ML-DSA-65 audit hash chain" } },
         "/admin/rotate-kek": { post: { summary: "Instance Admin: rotate PQC ML-KEM-768 KEK" } },
+        "/gateways/summary": { get: { summary: "Deployment-profile-aware availability matrix and counts for FUSE, NFSv4.1, SMB3, and iSCSI gateways" } },
+        "/gateways/credentials": {
+          get: { summary: "List scoped gateway credentials (SMB3 NT-hash, iSCSI Mutual CHAP, NFS mTLS)" },
+          post: { summary: "Create a gateway credential (returns one-time secret(s); wraps NT hash / Mutual CHAP JSON with pfk2)" },
+        },
+        "/gateways/credentials/{id}": {
+          patch: { summary: "Update gateway credential enabled, readOnly, or allowedCidrs" },
+          delete: { summary: "Soft-revoke gateway credential" },
+        },
+        "/gateways/sync-bundle": { get: { summary: "Instance Admin: fetch daemon sync bundle with live-ban-filtered decrypted SMB NT hashes, NFS exports, and iSCSI LUNs + Mutual CHAP" } },
+        "/gateways/nfs/exports": {
+          get: { summary: "List NFSv4.1 exports" },
+          post: { summary: "Create an NFSv4.1 export bound to a bucket and prefix" },
+        },
+        "/gateways/nfs/exports/{id}": {
+          patch: { summary: "Update NFSv4.1 export settings" },
+          delete: { summary: "Delete NFSv4.1 export" },
+        },
+        "/gateways/iscsi/luns": {
+          get: { summary: "List iSCSI block LUNs and WAL telemetry" },
+          post: { summary: "Create an iSCSI block LUN (auto-generates RFC 7143 IQN, enforces >= 16 MiB and NVMe WAL on RW LUNs)" },
+        },
+        "/gateways/iscsi/luns/{id}": {
+          patch: { summary: "Update iSCSI LUN settings" },
+          delete: { summary: "Delete iSCSI LUN and its snapshots" },
+        },
+        "/gateways/iscsi/luns/{id}/snapshots": {
+          get: { summary: "List O(1) CoW snapshots for an iSCSI LUN" },
+          post: { summary: "Create an O(1) CoW snapshot and atomically increment LUN generation" },
+          delete: { summary: "Delete an iSCSI snapshot by snapshotId" },
+        },
+        "/gateways/iscsi/luns/{id}/snapshots/{snapId}": {
+          delete: { summary: "Delete an iSCSI snapshot" },
+        },
+        "/gateways/iscsi/luns/{id}/lease": {
+          post: { summary: "Acquire, renew, or release an exclusive single-writer iSCSI LUN lease (409 on RW conflict)" },
+        },
       },
     });
   });
@@ -1689,6 +1756,146 @@ export function createManagementApi(deps: ManagementApiDeps) {
   });
 
   // ==========================================================================
+  // 7.5 MULTI-PROTOCOL GATEWAYS (FUSE, NFSv4.1, SMB3, iSCSI)
+  // ==========================================================================
+  api.get("/gateways/summary", async (c) => {
+    const principal = await requireAuth(c.req.raw);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    return c.json(await getGatewaySummary(gwDeps, principal));
+  });
+
+  api.get("/gateways/credentials", async (c) => {
+    const principal = await requireAuth(c.req.raw);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    const kindParam = c.req.query("kind");
+    const kind: GatewayCredentialKind | undefined =
+      kindParam === "smb" || kindParam === "iscsi_chap" || kindParam === "nfs_mtls" ? kindParam : undefined;
+    const includeRevoked = c.req.query("includeRevoked") === "true";
+    const credentials = await listGatewayCredentials(gwDeps, principal, { kind, includeRevoked });
+    return c.json({ credentials });
+  });
+
+  api.post("/gateways/credentials", async (c) => {
+    const principal = await requireAuth(c.req.raw, true);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const res = await createGatewayCredential(gwDeps, principal, body);
+    return c.json(res, 201);
+  });
+
+  api.patch("/gateways/credentials/:id", async (c) => {
+    const principal = await requireAuth(c.req.raw, true);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    return c.json(await updateGatewayCredential(gwDeps, principal, c.req.param("id"), body));
+  });
+
+  api.delete("/gateways/credentials/:id", async (c) => {
+    const principal = await requireAuth(c.req.raw, true);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    return c.json(await revokeGatewayCredential(gwDeps, principal, c.req.param("id")));
+  });
+
+  api.get("/gateways/sync-bundle", async (c) => {
+    const principal = await requireAuth(c.req.raw, true);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    return c.json(await getGatewaySyncBundle(gwDeps, principal));
+  });
+
+  api.get("/gateways/nfs/exports", async (c) => {
+    const principal = await requireAuth(c.req.raw);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    const exports = await listNfsExports(gwDeps, principal);
+    return c.json({ exports });
+  });
+
+  api.post("/gateways/nfs/exports", async (c) => {
+    const principal = await requireAuth(c.req.raw, true);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const res = await createNfsExport(gwDeps, principal, body);
+    return c.json(res, 201);
+  });
+
+  api.patch("/gateways/nfs/exports/:id", async (c) => {
+    const principal = await requireAuth(c.req.raw, true);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    return c.json(await updateNfsExport(gwDeps, principal, c.req.param("id"), body));
+  });
+
+  api.delete("/gateways/nfs/exports/:id", async (c) => {
+    const principal = await requireAuth(c.req.raw, true);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    return c.json(await deleteNfsExport(gwDeps, principal, c.req.param("id")));
+  });
+
+  api.get("/gateways/iscsi/luns", async (c) => {
+    const principal = await requireAuth(c.req.raw);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    const luns = await listIscsiLuns(gwDeps, principal);
+    return c.json({ luns });
+  });
+
+  api.post("/gateways/iscsi/luns", async (c) => {
+    const principal = await requireAuth(c.req.raw, true);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const res = await createIscsiLun(gwDeps, principal, body);
+    return c.json(res, 201);
+  });
+
+  api.patch("/gateways/iscsi/luns/:id", async (c) => {
+    const principal = await requireAuth(c.req.raw, true);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    return c.json(await updateIscsiLun(gwDeps, principal, c.req.param("id"), body));
+  });
+
+  api.delete("/gateways/iscsi/luns/:id", async (c) => {
+    const principal = await requireAuth(c.req.raw, true);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    return c.json(await deleteIscsiLun(gwDeps, principal, c.req.param("id")));
+  });
+
+  api.get("/gateways/iscsi/luns/:id/snapshots", async (c) => {
+    const principal = await requireAuth(c.req.raw);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    const snapshots = await listIscsiSnapshots(gwDeps, principal, c.req.param("id"));
+    return c.json({ snapshots });
+  });
+
+  api.post("/gateways/iscsi/luns/:id/snapshots", async (c) => {
+    const principal = await requireAuth(c.req.raw, true);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const res = await createIscsiSnapshot(gwDeps, principal, c.req.param("id"), body);
+    return c.json(res, 201);
+  });
+
+  api.delete("/gateways/iscsi/luns/:id/snapshots/:snapId", async (c) => {
+    const principal = await requireAuth(c.req.raw, true);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    return c.json(await deleteIscsiSnapshot(gwDeps, principal, c.req.param("id"), c.req.param("snapId")));
+  });
+
+  api.delete("/gateways/iscsi/luns/:id/snapshots", async (c) => {
+    const principal = await requireAuth(c.req.raw, true);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    const body = (await c.req.json().catch(() => ({}))) as { snapshotId?: string };
+    const snapId = body.snapshotId || c.req.query("snapshotId") || "";
+    if (!snapId) return c.json({ error: "snapshotId is required" }, 400);
+    return c.json(await deleteIscsiSnapshot(gwDeps, principal, c.req.param("id"), snapId));
+  });
+
+  api.post("/gateways/iscsi/luns/:id/lease", async (c) => {
+    const principal = await requireAuth(c.req.raw, true);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    return c.json(await handleIscsiLease(gwDeps, principal, c.req.param("id"), body));
+  });
+
+  // ==========================================================================
   // 8. SUPER ADMIN, INFRASTRUCTURE, VPS PROCESSOR NODES, R2 CACHE & DR
   // ==========================================================================
   api.get("/admin/settings", async (c) => {
@@ -1996,6 +2203,18 @@ export function createManagementApi(deps: ManagementApiDeps) {
           .update(schema.processorNodes)
           .set({ encCfAccessId: nextId, encCfAccessSecret: nextSec })
           .where(eq(schema.processorNodes.id, node.id));
+        rotated++;
+      }
+    }
+
+    const gwCreds = await db.select().from(schema.gatewayCredentials);
+    for (const cred of gwCreds) {
+      if (cred.encSecretMaterial) {
+        const plainMaterial = await decryptSecretString(masterKey, cred.encSecretMaterial);
+        await db
+          .update(schema.gatewayCredentials)
+          .set({ encSecretMaterial: await encryptSecretString(masterKey, plainMaterial, nextVer) })
+          .where(eq(schema.gatewayCredentials.id, cred.id));
         rotated++;
       }
     }
