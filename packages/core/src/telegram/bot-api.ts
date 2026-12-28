@@ -14,6 +14,80 @@ import {
 
 const FILE_PATH_CACHE_TTL_MS = 45 * 60 * 1000; // 45 min (Telegram guarantees >= 60 min)
 
+export const PUBLIC_BOT_API_MAX_CHUNK_BYTES = 16 * 1024 * 1024; // 16 MiB plaintext stays safely under Telegram's 20 MiB getFile cap
+export const PUBLIC_BOT_API_DOWNLOAD_HARD_LIMIT = 20 * 1024 * 1024; // Hard Telegram Cloud Bot API getFile ceiling
+export const DEFAULT_LOCAL_BOT_API_CHUNK_BYTES = 64 * 1024 * 1024; // 64 MiB balanced default for Local Bot API Server
+export const MAX_LOCAL_BOT_API_CHUNK_BYTES = 512 * 1024 * 1024; // 512 MiB practical in-memory chunk ceiling
+
+/**
+ * Returns true when `apiBaseUrl` points at Telegram's public Cloud Bot API (`https://api.telegram.org`)
+ * which enforces 20 MiB getFile downloads and 50 MiB sendDocument uploads.
+ */
+export function isPublicTelegramApiBase(apiBaseUrl?: string | null): boolean {
+  const raw = (apiBaseUrl ?? "").trim();
+  if (!raw) return true;
+  try {
+    const host = new URL(raw).hostname.toLowerCase();
+    return host === "api.telegram.org" || host.endsWith(".api.telegram.org");
+  } catch {
+    return raw.toLowerCase().includes("api.telegram.org");
+  }
+}
+
+/**
+ * Computes a guaranteed-safe Telegram chunk size in bytes:
+ * - Public Cloud Bot API (`api.telegram.org`): strictly clamped to <= 16 MiB (so PFENC1 stays < 20 MiB).
+ * - Local Telegram Bot API Server: defaults to 64 MiB, or honors `requestedMaxChunkBytes` up to `maxBodyBytes`.
+ */
+export function resolveTelegramMaxChunkBytes(opts?: {
+  apiBaseUrl?: string | null;
+  isLocalBotApi?: boolean;
+  requestedMaxChunkBytes?: number | null;
+  maxBodyBytes?: number | null;
+}): number {
+  const isLocal =
+    typeof opts?.isLocalBotApi === "boolean"
+      ? opts.isLocalBotApi
+      : !isPublicTelegramApiBase(opts?.apiBaseUrl);
+
+  const requested =
+    typeof opts?.requestedMaxChunkBytes === "number" &&
+    Number.isFinite(opts.requestedMaxChunkBytes) &&
+    opts.requestedMaxChunkBytes > 0
+      ? Math.floor(opts.requestedMaxChunkBytes)
+      : null;
+
+  if (!isLocal) {
+    const cap = PUBLIC_BOT_API_MAX_CHUNK_BYTES;
+    return requested ? Math.max(64 * 1024, Math.min(requested, cap)) : cap;
+  }
+
+  const bodyCap =
+    typeof opts?.maxBodyBytes === "number" && Number.isFinite(opts.maxBodyBytes) && opts.maxBodyBytes > 0
+      ? Math.floor(opts.maxBodyBytes)
+      : MAX_LOCAL_BOT_API_CHUNK_BYTES;
+  // Leave headroom for PFENC1 framing overhead + HTTP multipart envelope inside maxBodyBytes
+  const safeLocalCeiling = Math.max(
+    PUBLIC_BOT_API_MAX_CHUNK_BYTES,
+    Math.min(MAX_LOCAL_BOT_API_CHUNK_BYTES, Math.floor(bodyCap * 0.95)),
+  );
+  const desired = requested ?? DEFAULT_LOCAL_BOT_API_CHUNK_BYTES;
+  return Math.max(64 * 1024, Math.min(desired, safeLocalCeiling));
+}
+
+export type LocalTelegramFileReader = (
+  absFilePath: string,
+  byteRange?: { start: number; endInclusive: number },
+) => Promise<Uint8Array | null>;
+
+export interface BotApiTransportOptions {
+  apiBaseUrl?: string;
+  isLocalBotApi?: boolean;
+  maxChunkBytes?: number;
+  /** Optional safe local-disk reader for `telegram-bot-api --local` absolute `file_path` downloads (self-hosted only). */
+  readLocalFile?: LocalTelegramFileReader;
+}
+
 interface TgApiResponse<T> {
   ok: boolean;
   result?: T;
@@ -28,16 +102,57 @@ interface TgApiResponse<T> {
 export class BotApiTransport implements TelegramTransport {
   readonly kind: "bot_api" | "local_bot_api";
   readonly maxChunkBytes: number;
-  readonly supportsRangeSeek = false;
+  readonly supportsRangeSeek: boolean;
   readonly supportsCrossBotRead = false;
   private readonly apiBaseUrl: string;
+  private readonly readLocalFile?: LocalTelegramFileReader;
 
-  constructor(options?: { apiBaseUrl?: string; isLocalBotApi?: boolean }) {
-    this.apiBaseUrl = (options?.apiBaseUrl ?? "https://api.telegram.org").replace(/\/$/, "");
-    this.kind = options?.isLocalBotApi ? "local_bot_api" : "bot_api";
-    // Cloud Bot API: 16 MiB plaintext stays safely beneath 20 MB getFile download limit (even with PFENC1 tags)
-    // Local Bot API Server: supports up to 2,000 MB!
-    this.maxChunkBytes = options?.isLocalBotApi ? 256 * 1024 * 1024 : 16 * 1024 * 1024;
+  constructor(options?: BotApiTransportOptions) {
+    this.apiBaseUrl = (options?.apiBaseUrl?.trim() || "https://api.telegram.org").replace(/\/$/, "");
+    const isLocal =
+      typeof options?.isLocalBotApi === "boolean"
+        ? options.isLocalBotApi
+        : !isPublicTelegramApiBase(this.apiBaseUrl);
+    this.kind = isLocal ? "local_bot_api" : "bot_api";
+    this.readLocalFile = isLocal ? options?.readLocalFile : undefined;
+    // Enable partial range-seeking when a local-disk reader is attached to a Local Bot API Server
+    this.supportsRangeSeek = Boolean(this.readLocalFile);
+    this.maxChunkBytes = resolveTelegramMaxChunkBytes({
+      apiBaseUrl: this.apiBaseUrl,
+      isLocalBotApi: isLocal,
+      requestedMaxChunkBytes: options?.maxChunkBytes,
+    });
+  }
+
+  /**
+   * Probes reachability of a Local Telegram Bot API Server (`telegram-bot-api`).
+   * Unlike `planefs-engine`, `telegram-bot-api` has no `/health` route — calling `/bot0:probe/getMe`
+   * returns a valid Telegram JSON envelope (`ok: false, error_code: 401/404`), proving the server is live!
+   */
+  async checkHealth(): Promise<{ ok: boolean; latencyMs: number; version?: string; error?: string }> {
+    const start = Date.now();
+    try {
+      const resp = await fetch(`${this.apiBaseUrl}/bot0:planefs_probe/getMe`);
+      const latencyMs = Date.now() - start;
+      const payload = (await resp.json().catch(() => null)) as TgApiResponse<unknown> | null;
+      if (payload && typeof payload.ok === "boolean") {
+        return {
+          ok: true,
+          latencyMs,
+          version: this.kind === "local_bot_api" ? "telegram-bot-api-local" : "telegram-bot-api",
+        };
+      }
+      if (resp.ok) {
+        return { ok: true, latencyMs, version: "telegram-bot-api" };
+      }
+      return { ok: false, latencyMs, error: `Unexpected HTTP ${resp.status} from ${this.apiBaseUrl}` };
+    } catch (err) {
+      return {
+        ok: false,
+        latencyMs: Date.now() - start,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
   }
 
   private handleTgError(resp: Response, payload: TgApiResponse<unknown>, botId?: string): never {
@@ -54,6 +169,12 @@ export class BotApiTransport implements TelegramTransport {
     data: Uint8Array;
     obfuscatedFilename: string;
   }): Promise<UploadedChunkReceipt> {
+    if (this.kind === "bot_api" && params.data.length > PUBLIC_BOT_API_DOWNLOAD_HARD_LIMIT) {
+      throw new Error(
+        `Refusing to upload ${params.data.length}-byte chunk to public api.telegram.org: exceeds Telegram's 20 MiB getFile download ceiling. Cap chunk size to 16 MiB or configure a Local Telegram Bot API Server.`,
+      );
+    }
+
     const form = new FormData();
     form.set("chat_id", params.channel.chatId);
     form.set("disable_notification", "true");
@@ -103,9 +224,20 @@ export class BotApiTransport implements TelegramTransport {
         ? params.cachedFilePath
         : null;
 
+    const tryReadLocalDisk = async (fp: string): Promise<Uint8Array | null> => {
+      if (this.kind !== "local_bot_api" || !this.readLocalFile || !fp.startsWith("/")) {
+        return null;
+      }
+      return await this.readLocalFile(fp, params.byteRange);
+    };
+
     const fetchWithPath = async (fp: string): Promise<Response> => {
-      const fileUrl = `${this.apiBaseUrl}/file/bot${params.bot.token}/${fp}`;
-      return await fetch(fileUrl);
+      const cleanPath = fp.replace(/^\/+/, "");
+      const fileUrl = `${this.apiBaseUrl}/file/bot${params.bot.token}/${cleanPath}`;
+      const headers = params.byteRange
+        ? { range: `bytes=${params.byteRange.start}-${params.byteRange.endInclusive}` }
+        : undefined;
+      return await fetch(fileUrl, headers ? { headers } : undefined);
     };
 
     if (!filePath) {
@@ -114,12 +246,33 @@ export class BotApiTransport implements TelegramTransport {
       await params.onFilePathRefreshed?.(resolved.filePath, resolved.expiresAt);
     }
 
+    // Native `telegram-bot-api --local` fast path: read absolute path straight from shared local disk (0 HTTP overhead!)
+    const localBytes = await tryReadLocalDisk(filePath);
+    if (localBytes !== null) {
+      return localBytes;
+    }
+
+    // If cached local path was evicted/cleaned up on disk, refresh getFile once to trigger TDLib re-download
+    if (this.kind === "local_bot_api" && filePath.startsWith("/") && params.cachedFilePath) {
+      const resolved = await this.resolveFilePath(params.bot, params.botFileId);
+      filePath = resolved.filePath;
+      await params.onFilePathRefreshed?.(resolved.filePath, resolved.expiresAt);
+      const retriedLocal = await tryReadLocalDisk(filePath);
+      if (retriedLocal !== null) {
+        return retriedLocal;
+      }
+    }
+
     let fileResp = await fetchWithPath(filePath);
     // If cached file_path expired early, refresh once cleanly
     if (!fileResp.ok && (fileResp.status === 404 || fileResp.status === 400) && params.cachedFilePath) {
       const resolved = await this.resolveFilePath(params.bot, params.botFileId);
       filePath = resolved.filePath;
       await params.onFilePathRefreshed?.(resolved.filePath, resolved.expiresAt);
+      const refreshedLocal = await tryReadLocalDisk(filePath);
+      if (refreshedLocal !== null) {
+        return refreshedLocal;
+      }
       fileResp = await fetchWithPath(filePath);
     }
 
@@ -127,12 +280,17 @@ export class BotApiTransport implements TelegramTransport {
       const retryAfter = Number(fileResp.headers.get("retry-after") || "5");
       throw new TelegramFloodWaitError(retryAfter, params.bot.id);
     }
-    if (!fileResp.ok) {
+    if (!fileResp.ok && fileResp.status !== 206) {
+      if (this.kind === "local_bot_api" && filePath.startsWith("/") && fileResp.status === 404) {
+        throw new Error(
+          `Local Telegram Bot API returned absolute path "${filePath}" which is not served over HTTP (/file/bot...) and was not readable under TELEGRAM_LOCAL_FILES_DIR. Share the telegram-bot-api data directory with PlaneFS or enable an HTTP file server.`,
+        );
+      }
       throw new Error(`Telegram file download failed (${fileResp.status}): ${fileResp.statusText}`);
     }
 
     const buf = new Uint8Array(await fileResp.arrayBuffer());
-    if (params.byteRange) {
+    if (params.byteRange && fileResp.status !== 206) {
       return buf.subarray(params.byteRange.start, params.byteRange.endInclusive + 1);
     }
     return buf;

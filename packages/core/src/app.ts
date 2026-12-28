@@ -13,6 +13,7 @@ import { createMediaStreamRouter } from "./media/stream-router.js";
 import { createS3Handler } from "./s3/router.js";
 import { appendSignedAuditLog, applyHttpSecurityHeaders, isTrustedCsrfOrigin } from "./security/hardening.js";
 import { type EdgeCacheAdapter, type MicroR2Adapter, PlanefsStorageEngine } from "./storage/engine.js";
+import { type LocalTelegramFileReader } from "./telegram/bot-api.js";
 import { RustEngineTransport } from "./telegram/engine-client.js";
 import type { BotPoolCoordinator, TelegramTransport } from "./telegram/types.js";
 import { createWebDavRouter, DAV_MOUNT_PREFIX } from "./webdav/router.js";
@@ -46,6 +47,10 @@ export interface PlanefsAppOptions {
   serveConsoleSpa?: (req: Request) => Promise<Response>;
   /** Allow HTTP Basic Auth on WebDAV over plain non-loopback HTTP (default: false -> 426 Upgrade Required) */
   allowInsecureWebDavHttp?: boolean;
+  /** Optional safe local-disk reader for `telegram-bot-api --local` absolute `file_path` downloads (self-hosted only) */
+  readLocalTelegramFile?: LocalTelegramFileReader;
+  /** When true, untouched 16 MiB default pools auto-scale up to transport.maxChunkBytes (e.g. Local Bot API / PLANEFS_MAX_CHUNK_BYTES) */
+  preferTransportChunkSize?: boolean;
 }
 
 function isVirtualHostedS3(req: Request, baseDomains: string[]): boolean {
@@ -164,6 +169,8 @@ export function createPlanefsApp(opts: PlanefsAppOptions) {
     microR2: opts.microR2,
     edgeCache: opts.edgeCache,
     getEngineJwt,
+    readLocalTelegramFile: opts.readLocalTelegramFile,
+    preferTransportChunkSize: opts.preferTransportChunkSize,
     onMetricsEvent: (ev) => telemetry.recordEngineEvent(ev),
   });
 

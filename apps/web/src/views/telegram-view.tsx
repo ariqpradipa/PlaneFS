@@ -278,6 +278,29 @@ export function TelegramView({ isAdmin }: TelegramViewProps) {
     }
   };
 
+  const [updatingPoolId, setUpdatingPoolId] = React.useState<string | null>(null);
+
+  const handleUpdatePoolChunkSize = async (poolId: string, rawVal: string) => {
+    const chunkSizeBytes = Number(rawVal);
+    if (!Number.isFinite(chunkSizeBytes) || chunkSizeBytes < 0) return;
+    setUpdatingPoolId(poolId);
+    try {
+      const res = await api.updateTelegramPool(poolId, { chunkSizeBytes });
+      const effectiveLabel = formatBytes(res.effectiveChunkSizeBytes, 0);
+      const capLabel = formatBytes(res.transportMaxChunkBytes, 0);
+      if (chunkSizeBytes > res.transportMaxChunkBytes) {
+        toast.info(`Pool saved (${formatBytes(chunkSizeBytes, 0)}), currently clamped to ${effectiveLabel} by active transport (${capLabel} limit).`);
+      } else {
+        toast.success(`Pool chunk size updated — effective ${effectiveLabel} per Telegram chunk`);
+      }
+      await queryClient.invalidateQueries({ queryKey: ["telegram-pools"] });
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to update chunk size");
+    } finally {
+      setUpdatingPoolId(null);
+    }
+  };
+
   const handleExportMetadata = async () => {
     setExportingMeta(true);
     try {
@@ -334,21 +357,70 @@ export function TelegramView({ isAdmin }: TelegramViewProps) {
         </div>
       ) : pools.length > 0 ? (
         <div className="planefs-stagger grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-          {pools.map((p) => (
-            <Card key={p.id} size="sm" className="hover:ring-foreground/20">
-              <CardHeader className="pb-1">
-                <div className="flex items-center justify-between">
-                  <CardTitle className="text-sm">{p.name}</CardTitle>
-                  <Badge variant="outline" className="font-mono text-[10px]">
-                    {p.transportMode}
-                  </Badge>
-                </div>
-                <CardDescription className="text-xs tabular-nums">
-                  {p.bots.length} bot(s) · {p.channels.length} channel(s) · {formatBytes(p.chunkSizeBytes, 0)} chunks
-                </CardDescription>
-              </CardHeader>
-            </Card>
-          ))}
+          {pools.map((p) => {
+            const effectiveBytes = p.effectiveChunkSizeBytes ?? p.chunkSizeBytes;
+            const transportCap = p.transportMaxChunkBytes ?? effectiveBytes;
+            const isClamped = p.chunkSizeBytes > 0 && p.chunkSizeBytes > transportCap;
+            const chunkOptions = [
+              { value: "0", label: `Auto (${formatBytes(transportCap, 0)})` },
+              { value: String(16 * 1024 * 1024), label: "16 MiB (Public Bot API safe)" },
+              { value: String(32 * 1024 * 1024), label: "32 MiB (Local Bot API)" },
+              { value: String(64 * 1024 * 1024), label: "64 MiB (Local Bot API rec.)" },
+              { value: String(128 * 1024 * 1024), label: "128 MiB (Bulk archives)" },
+              { value: String(256 * 1024 * 1024), label: "256 MiB (Cold archives)" },
+              { value: String(512 * 1024 * 1024), label: "512 MiB (Max)" },
+            ];
+            const currentSelectVal = chunkOptions.some((o) => Number(o.value) === p.chunkSizeBytes)
+              ? String(p.chunkSizeBytes)
+              : "0";
+            return (
+              <Card key={p.id} size="sm" className="hover:ring-foreground/20">
+                <CardHeader className="pb-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <CardTitle className="text-sm">{p.name}</CardTitle>
+                    <Badge variant="outline" className="font-mono text-[10px]">
+                      {p.transportKind ?? p.transportMode}
+                    </Badge>
+                  </div>
+                  <CardDescription className="text-xs tabular-nums">
+                    {p.bots.length} bot(s) · {p.channels.length} channel(s) · Effective{" "}
+                    <span className="font-medium text-foreground">{formatBytes(effectiveBytes, 0)}</span> chunks
+                  </CardDescription>
+                </CardHeader>
+                {isAdmin && (
+                  <CardContent className="pt-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] text-muted-foreground">Chunk size</span>
+                      <Select
+                        items={chunkOptions}
+                        value={currentSelectVal}
+                        onValueChange={(val) => {
+                          if (val !== null) void handleUpdatePoolChunkSize(p.id, val);
+                        }}
+                        disabled={updatingPoolId === p.id}
+                      >
+                        <SelectTrigger size="sm" className="h-7 w-[195px] text-xs">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {chunkOptions.map((opt) => (
+                            <SelectItem key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                    {isClamped && (
+                      <p className="mt-1.5 text-[11px] text-amber-600 dark:text-amber-400">
+                        Configured {formatBytes(p.chunkSizeBytes, 0)} is clamped to {formatBytes(transportCap, 0)} on public Bot API (20 MiB download cap).
+                      </p>
+                    )}
+                  </CardContent>
+                )}
+              </Card>
+            );
+          })}
         </div>
       ) : null}
 

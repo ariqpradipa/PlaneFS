@@ -11,8 +11,11 @@ import {
   assertStrongRuntimeSecrets,
   BotApiTransport,
   createPlanefsApp,
+  isPublicTelegramApiBase,
+  type LocalTelegramFileReader,
   MemoryTelegramTransport,
   type MicroR2Adapter,
+  resolveTelegramMaxChunkBytes,
   RustEngineTransport,
   sqliteSchema,
   type TelegramTransport,
@@ -28,6 +31,91 @@ const WEB_DIST_DIR =
   process.env.PLANEFS_WEB_DIST || path.resolve(import.meta.dir, "../../web/dist");
 const TRANSPORT_MODE = (process.env.PLANEFS_TRANSPORT_MODE || "telegram").toLowerCase();
 const ENGINE_URL = process.env.PLANEFS_ENGINE_URL || "";
+const TELEGRAM_API_BASE = (process.env.TELEGRAM_API_BASE || "https://api.telegram.org").trim().replace(/\/$/, "");
+const IS_LOCAL_BOT_API = !isPublicTelegramApiBase(TELEGRAM_API_BASE);
+const MAX_BODY_BYTES = Math.max(
+  16 * 1024 * 1024,
+  Math.min(
+    2 * 1024 * 1024 * 1024,
+    Number(process.env.PLANEFS_MAX_BODY_BYTES || String(512 * 1024 * 1024)) || 512 * 1024 * 1024,
+  ),
+);
+const REQUESTED_MAX_CHUNK_BYTES = process.env.PLANEFS_MAX_CHUNK_BYTES
+  ? Number(process.env.PLANEFS_MAX_CHUNK_BYTES)
+  : null;
+const SAFE_MAX_CHUNK_BYTES = resolveTelegramMaxChunkBytes({
+  apiBaseUrl: TELEGRAM_API_BASE,
+  isLocalBotApi: IS_LOCAL_BOT_API,
+  requestedMaxChunkBytes: REQUESTED_MAX_CHUNK_BYTES,
+  maxBodyBytes: MAX_BODY_BYTES,
+});
+const TELEGRAM_LOCAL_FILES_DIRS = (
+  process.env.TELEGRAM_LOCAL_FILES_DIR || "/var/lib/telegram-bot-api:/tmp/telegram-bot-api"
+)
+  .split(":")
+  .map((s) => s.trim())
+  .filter(Boolean);
+
+/**
+ * Hardened local-disk reader for `telegram-bot-api --local` absolute `file_path` downloads.
+ * Strictly canonicalizes and verifies the file resides inside an allowlisted directory before reading.
+ */
+function createLocalTelegramFileReader(allowedRoots: string[]): LocalTelegramFileReader {
+  return async (absPath, byteRange) => {
+    if (!absPath.startsWith("/")) return null;
+    let canonFile: string;
+    try {
+      canonFile = fs.realpathSync(absPath);
+    } catch {
+      return null;
+    }
+
+    let allowed = false;
+    for (const root of allowedRoots) {
+      try {
+        const canonRoot = fs.realpathSync(root);
+        if (canonFile === canonRoot || canonFile.startsWith(`${canonRoot}${path.sep}`)) {
+          allowed = true;
+          break;
+        }
+      } catch {
+        // root dir may not exist on this host
+      }
+    }
+    if (!allowed) return null;
+
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(canonFile);
+      if (!stat.isFile()) return null;
+    } catch {
+      return null;
+    }
+
+    if (byteRange) {
+      const start = Math.max(0, byteRange.start);
+      const end = Math.min(stat.size - 1, byteRange.endInclusive);
+      if (start > end || stat.size === 0) return new Uint8Array(0);
+      const len = end - start + 1;
+      const buf = Buffer.allocUnsafe(len);
+      const fd = fs.openSync(canonFile, "r");
+      try {
+        let totalRead = 0;
+        while (totalRead < len) {
+          const n = fs.readSync(fd, buf, totalRead, len - totalRead, start + totalRead);
+          if (n <= 0) break;
+          totalRead += n;
+        }
+        return new Uint8Array(buf.buffer, buf.byteOffset, totalRead);
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+
+    return new Uint8Array(fs.readFileSync(canonFile));
+  };
+}
+const readLocalTelegramFile = createLocalTelegramFileReader(TELEGRAM_LOCAL_FILES_DIRS);
 
 function resolveSelfHostedDeploymentProfile(): "docker" | "systemd" {
   const explicit = (process.env.PLANEFS_DEPLOYMENT_PROFILE || "").trim().toLowerCase();
@@ -148,9 +236,15 @@ if (TRANSPORT_MODE === "memory") {
     baseUrl: ENGINE_URL,
     cfAccessClientId: process.env.CF_ACCESS_CLIENT_ID || null,
     cfAccessClientSecret: process.env.CF_ACCESS_CLIENT_SECRET || null,
+    maxChunkBytes: SAFE_MAX_CHUNK_BYTES,
   });
 } else {
-  transport = new BotApiTransport();
+  transport = new BotApiTransport({
+    apiBaseUrl: TELEGRAM_API_BASE,
+    isLocalBotApi: IS_LOCAL_BOT_API,
+    maxChunkBytes: SAFE_MAX_CHUNK_BYTES,
+    readLocalFile: readLocalTelegramFile,
+  });
 }
 
 const MIME_MAP: Record<string, string> = {
@@ -223,12 +317,14 @@ const { app, engine } = createPlanefsApp({
     hasTurnstile: Boolean(process.env.TURNSTILE_SECRET_KEY),
     hasTelegramOidc: Boolean(process.env.TELEGRAM_OIDC_CLIENT_ID),
     hasCfAccess: Boolean(process.env.CF_ACCESS_TEAM_DOMAIN),
-    maxSingleRequestBytes: 5 * 1024 * 1024 * 1024, // 5 GiB single PUT on self-hosted Docker
-    recommendedPartSizeBytes: 16 * 1024 * 1024,
+    maxSingleRequestBytes: MAX_BODY_BYTES,
+    recommendedPartSizeBytes: Math.min(64 * 1024 * 1024, transport.maxChunkBytes),
     databaseDialect: "sqlite",
     transportMode: TRANSPORT_MODE === "memory" ? "memory" : "telegram",
   },
   transport,
+  readLocalTelegramFile,
+  preferTransportChunkSize: IS_LOCAL_BOT_API || Boolean(REQUESTED_MAX_CHUNK_BYTES),
   microR2: createLocalDiskCacheAdapter(LOCAL_CACHE_DIR),
   passwordAlgorithm: process.env.PLANEFS_PASSWORD_ALGO === "argon2id" ? "argon2id" : "pbkdf2",
   turnstileSecretKey: process.env.TURNSTILE_SECRET_KEY,
@@ -255,7 +351,7 @@ const gcInterval = setInterval(() => {
 const server = Bun.serve({
   hostname: HOST,
   port: PORT,
-  maxRequestBodySize: 512 * 1024 * 1024,
+  maxRequestBodySize: MAX_BODY_BYTES,
   fetch: (req) => app.fetch(req),
 });
 

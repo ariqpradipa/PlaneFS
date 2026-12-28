@@ -11,8 +11,10 @@ import {
   createPlanefsApp,
   type DecryptedBot,
   type EdgeCacheAdapter,
+  isPublicTelegramApiBase,
   MemoryTelegramTransport,
   type MicroR2Adapter,
+  resolveTelegramMaxChunkBytes,
   RustEngineTransport,
   sqliteSchema,
   TelegramFloodWaitError,
@@ -42,6 +44,8 @@ export interface CloudflareWorkerEnv {
   PLANEFS_PLAN?: "free" | "paid";
   PLANEFS_TRANSPORT_MODE?: "telegram" | "memory";
   PLANEFS_ENGINE_URL?: string;
+  TELEGRAM_API_BASE?: string;
+  PLANEFS_MAX_CHUNK_BYTES?: string;
   TURNSTILE_SECRET_KEY?: string;
   TELEGRAM_OIDC_CLIENT_ID?: string;
   TELEGRAM_OIDC_CLIENT_SECRET?: string;
@@ -318,6 +322,17 @@ function buildWorkerPlanefs(env: CloudflareWorkerEnv, reqOrigin: string, waitUnt
         ? "cloudflare-free-r2"
         : "cloudflare-free";
 
+  const telegramApiBase = (env.TELEGRAM_API_BASE || "https://api.telegram.org").trim().replace(/\/$/, "");
+  const isLocalBotApi = !isPublicTelegramApiBase(telegramApiBase);
+  const requestedMaxChunk = env.PLANEFS_MAX_CHUNK_BYTES ? Number(env.PLANEFS_MAX_CHUNK_BYTES) : null;
+  // Cloudflare Workers enforce a 128 MiB isolate RAM limit and 100 MiB single-request body limit
+  const safeWorkerChunkBytes = resolveTelegramMaxChunkBytes({
+    apiBaseUrl: telegramApiBase,
+    isLocalBotApi,
+    requestedMaxChunkBytes: requestedMaxChunk,
+    maxBodyBytes: 64 * 1024 * 1024,
+  });
+
   let transport: TelegramTransport;
   if (env.PLANEFS_TRANSPORT_MODE === "memory") {
     transport = new MemoryTelegramTransport();
@@ -326,9 +341,14 @@ function buildWorkerPlanefs(env: CloudflareWorkerEnv, reqOrigin: string, waitUnt
       baseUrl: env.PLANEFS_ENGINE_URL,
       cfAccessClientId: env.CF_ACCESS_CLIENT_ID ?? null,
       cfAccessClientSecret: env.CF_ACCESS_CLIENT_SECRET ?? null,
+      maxChunkBytes: safeWorkerChunkBytes,
     });
   } else {
-    transport = new BotApiTransport();
+    transport = new BotApiTransport({
+      apiBaseUrl: telegramApiBase,
+      isLocalBotApi,
+      maxChunkBytes: safeWorkerChunkBytes,
+    });
   }
 
   const coordinator = env.BOT_COORDINATOR
@@ -368,11 +388,12 @@ function buildWorkerPlanefs(env: CloudflareWorkerEnv, reqOrigin: string, waitUnt
       hasTelegramOidc: Boolean(env.TELEGRAM_OIDC_CLIENT_ID),
       hasCfAccess: Boolean(env.CF_ACCESS_TEAM_DOMAIN),
       maxSingleRequestBytes: 100 * 1024 * 1024, // Cloudflare Free/Pro 100 MB request cap (larger files use S3 Multipart!)
-      recommendedPartSizeBytes: 16 * 1024 * 1024,
+      recommendedPartSizeBytes: Math.min(64 * 1024 * 1024, transport.maxChunkBytes),
       databaseDialect: "sqlite",
       transportMode: env.PLANEFS_TRANSPORT_MODE === "memory" ? "memory" : "telegram",
     },
     transport,
+    preferTransportChunkSize: isLocalBotApi || Boolean(requestedMaxChunk),
     coordinator,
     microR2: env.R2_MICRO ? createR2Adapter(env.R2_MICRO) : undefined,
     edgeCache: createEdgeCacheAdapter(baseURL),

@@ -46,7 +46,11 @@ import {
 import { signPqcMlDsa65, verifyPqcMlDsa65 } from "../crypto/pqc.js";
 import { isStreamableMediaKey } from "../media/mime.js";
 import * as schema from "../db/schema.sqlite.js";
-import { BotApiTransport } from "../telegram/bot-api.js";
+import {
+  BotApiTransport,
+  type LocalTelegramFileReader,
+  PUBLIC_BOT_API_MAX_CHUNK_BYTES,
+} from "../telegram/bot-api.js";
 import { RustEngineTransport } from "../telegram/engine-client.js";
 import { MemoryTelegramTransport } from "../telegram/mock-transport.js";
 import {
@@ -94,6 +98,10 @@ export interface StorageEngineConfig {
   edgeCache?: EdgeCacheAdapter;
   gcGracePeriodMs?: number;
   getEngineJwt?: () => Promise<string | null>;
+  /** Optional safe local-disk reader for `telegram-bot-api --local` absolute `file_path` downloads. */
+  readLocalTelegramFile?: LocalTelegramFileReader;
+  /** When true (e.g. Local Bot API or explicit PLANEFS_MAX_CHUNK_BYTES env), untouched 16 MiB default pools step up to transport.maxChunkBytes. */
+  preferTransportChunkSize?: boolean;
   onMetricsEvent?: (event: {
     kind: "put" | "get" | "delete" | "cache_hit" | "telegram_hit" | "floodwait";
     bytes: number;
@@ -165,6 +173,8 @@ export class PlanefsStorageEngine {
   private readonly masterEncryptionKey: string;
   private readonly gcGracePeriodMs: number;
   private readonly getEngineJwt?: () => Promise<string | null>;
+  private readonly readLocalTelegramFile?: LocalTelegramFileReader;
+  private readonly preferTransportChunkSize: boolean;
   private readonly onMetricsEvent?: StorageEngineConfig["onMetricsEvent"];
 
   constructor(cfg: StorageEngineConfig) {
@@ -183,7 +193,94 @@ export class PlanefsStorageEngine {
     this.edgeCache = cfg.edgeCache;
     this.gcGracePeriodMs = cfg.gcGracePeriodMs ?? 15 * 60 * 1000;
     this.getEngineJwt = cfg.getEngineJwt;
+    this.readLocalTelegramFile = cfg.readLocalTelegramFile;
+    this.preferTransportChunkSize = Boolean(cfg.preferTransportChunkSize);
     this.onMetricsEvent = cfg.onMetricsEvent;
+  }
+
+  async getEngineAuthToken(): Promise<string | null> {
+    return (await this.getEngineJwt?.()) ?? null;
+  }
+
+  /**
+   * Resolves the currently active Telegram transport, factoring in enabled Processor Nodes
+   * (`local-bot-api`, `vps`, `cloudflare-container`, `docker-sidecar`).
+   */
+  async resolveActiveTransport(poolTransportMode?: string): Promise<{
+    transport: TelegramTransport;
+    hasActiveNode: boolean;
+  }> {
+    if (poolTransportMode === "memory" || this.defaultTransport instanceof MemoryTelegramTransport) {
+      return { transport: this.defaultTransport, hasActiveNode: false };
+    }
+
+    const nodes = await this.db
+      .select()
+      .from(schema.processorNodes)
+      .where(eq(schema.processorNodes.enabled, true))
+      .orderBy(asc(schema.processorNodes.priority));
+    const activeNode = nodes.find((n: any) => n.lastStatus !== "error") ?? nodes[0];
+    if (!activeNode) {
+      return { transport: this.defaultTransport, hasActiveNode: false };
+    }
+
+    if (activeNode.kind === "local-bot-api") {
+      return {
+        transport: new BotApiTransport({
+          apiBaseUrl: activeNode.baseUrl,
+          isLocalBotApi: true,
+          maxChunkBytes: activeNode.maxChunkBytes,
+          readLocalFile: this.readLocalTelegramFile,
+        }),
+        hasActiveNode: true,
+      };
+    }
+
+    const masterKey = await this.getMasterKey();
+    const cfId = activeNode.encCfAccessId ? await decryptSecretString(masterKey, activeNode.encCfAccessId) : null;
+    const cfSec = activeNode.encCfAccessSecret
+      ? await decryptSecretString(masterKey, activeNode.encCfAccessSecret)
+      : null;
+    return {
+      transport: new RustEngineTransport({
+        baseUrl: activeNode.baseUrl,
+        getAuthToken: this.getEngineJwt,
+        cfAccessClientId: cfId,
+        cfAccessClientSecret: cfSec,
+        maxChunkBytes: activeNode.maxChunkBytes,
+      }),
+      hasActiveNode: true,
+    };
+  }
+
+  /**
+   * Computes the effective Telegram chunk size for a storage pool:
+   * - NEVER exceeds `transport.maxChunkBytes` (hard 16 MiB safety ceiling on public api.telegram.org).
+   * - `0` ("Auto") tracks `transport.maxChunkBytes` automatically.
+   * - When a Local Bot API / Processor Node / explicit env override unlocks > 16 MiB chunks, untouched
+   *   legacy 16 MiB default pools automatically step up while custom per-pool sizes are honored.
+   */
+  resolveEffectiveChunkBytes(
+    poolChunkSizeBytes: number | null | undefined,
+    transport: TelegramTransport,
+    hasActiveNode = false,
+  ): number {
+    const transportCap = Math.max(64 * 1024, transport.maxChunkBytes);
+    const configured =
+      typeof poolChunkSizeBytes === "number" && Number.isFinite(poolChunkSizeBytes)
+        ? Math.floor(poolChunkSizeBytes)
+        : 0;
+    if (configured <= 0) {
+      return transportCap;
+    }
+    if (
+      (hasActiveNode || this.preferTransportChunkSize) &&
+      configured === PUBLIC_BOT_API_MAX_CHUNK_BYTES &&
+      transportCap > PUBLIC_BOT_API_MAX_CHUNK_BYTES
+    ) {
+      return transportCap;
+    }
+    return Math.max(64 * 1024, Math.min(configured, transportCap));
   }
 
   async getMasterKey(): Promise<Uint8Array> {
@@ -255,6 +352,7 @@ export class PlanefsStorageEngine {
     bots: DecryptedBot[];
     channels: StorageChannelInfo[];
     transport: TelegramTransport;
+    effectiveChunkBytes: number;
   }> {
     let pool: typeof schema.storagePools.$inferSelect | undefined;
     if (bucket.storagePoolId) {
@@ -387,35 +485,11 @@ export class PlanefsStorageEngine {
       role: c.role as "primary" | "replica" | "manifest",
     }));
 
-    // Check if an enabled healthy external/container Rust Processor Node is configured
-    let transport: TelegramTransport = this.defaultTransport;
-    if (pool.transportMode !== "memory" && !(this.defaultTransport instanceof MemoryTelegramTransport)) {
-      const nodes = await this.db
-        .select()
-        .from(schema.processorNodes)
-        .where(eq(schema.processorNodes.enabled, true))
-        .orderBy(asc(schema.processorNodes.priority));
-      const activeNode = nodes.find((n: any) => n.lastStatus !== "error") ?? nodes[0];
-      if (activeNode) {
-        if (activeNode.kind === "local-bot-api") {
-          transport = new BotApiTransport({ apiBaseUrl: activeNode.baseUrl, isLocalBotApi: true });
-        } else {
-          const cfId = activeNode.encCfAccessId ? await decryptSecretString(masterKey, activeNode.encCfAccessId) : null;
-          const cfSec = activeNode.encCfAccessSecret
-            ? await decryptSecretString(masterKey, activeNode.encCfAccessSecret)
-            : null;
-          transport = new RustEngineTransport({
-            baseUrl: activeNode.baseUrl,
-            getAuthToken: this.getEngineJwt,
-            cfAccessClientId: cfId,
-            cfAccessClientSecret: cfSec,
-            maxChunkBytes: activeNode.maxChunkBytes,
-          });
-        }
-      }
-    }
+    // Check if an enabled healthy external/container/local-bot-api Processor Node is configured
+    const { transport, hasActiveNode } = await this.resolveActiveTransport(pool.transportMode);
+    const effectiveChunkBytes = this.resolveEffectiveChunkBytes(pool.chunkSizeBytes, transport, hasActiveNode);
 
-    return { pool, bots, channels, transport };
+    return { pool, bots, channels, transport, effectiveChunkBytes };
   }
 
   async getTenantQuotaUsage(
@@ -1047,8 +1121,8 @@ export class PlanefsStorageEngine {
         inlineBlob = input.body;
       }
     } else if (input.body.length > 0) {
-      const { transport } = await this.resolvePoolContext(input.bucket);
-      const maxChunk = Math.max(64 * 1024, transport.maxChunkBytes);
+      const { effectiveChunkBytes } = await this.resolvePoolContext(input.bucket);
+      const maxChunk = Math.max(64 * 1024, effectiveChunkBytes);
       let offset = 0;
       let chunkIndex = 0;
       while (offset < input.body.length) {
@@ -1316,8 +1390,8 @@ export class PlanefsStorageEngine {
       wrappedDek = await wrapKeyBytes(tkek, dekBytes, 1);
     }
 
-    const { transport } = await this.resolvePoolContext(input.bucket);
-    const maxChunk = Math.max(64 * 1024, transport.maxChunkBytes);
+    const { effectiveChunkBytes } = await this.resolvePoolContext(input.bucket);
+    const maxChunk = Math.max(64 * 1024, effectiveChunkBytes);
 
     const uploadedChunkLinks: Array<{
       partNumber: number;
@@ -2536,8 +2610,8 @@ export class PlanefsStorageEngine {
       params.bucket.versioningStatus === "enabled" ? `v_${randomHex(12)}` : `null_${randomHex(10)}`;
     const dekBytes = generateRandomKeyBytes();
     const wrappedDek = await wrapKeyBytes(tkek, dekBytes, 1);
-    const { transport } = await this.resolvePoolContext(params.bucket);
-    const maxChunk = Math.max(64 * 1024, transport.maxChunkBytes);
+    const { effectiveChunkBytes } = await this.resolvePoolContext(params.bucket);
+    const maxChunk = Math.max(64 * 1024, effectiveChunkBytes);
 
     // Reserve quota delta BEFORE uploading any new chunks
     const quotaDelta = params.bucket.versioningStatus === "enabled" ? newSize : Math.max(0, newSize - oldSize);
@@ -2864,8 +2938,8 @@ export class PlanefsStorageEngine {
         ? await unwrapKeyBytes(tkek, upload.wrappedDek)
         : generateRandomKeyBytes();
 
-    const { transport } = await this.resolvePoolContext(params.bucket);
-    const maxChunk = Math.max(64 * 1024, transport.maxChunkBytes);
+    const { effectiveChunkBytes } = await this.resolvePoolContext(params.bucket);
+    const maxChunk = Math.max(64 * 1024, effectiveChunkBytes);
     const partSalt = `${params.uploadId}:p${params.partNumber}`;
 
     let offset = 0;

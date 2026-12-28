@@ -15,6 +15,7 @@ import {
   type OverviewMetricsDTO,
   type SystemStatusDTO,
   updateQuotaSchema,
+  updateStoragePoolSchema,
   updateSystemSettingsSchema,
 } from "@planefs/contracts";
 import { and, asc, desc, eq, gte, inArray, isNull, like, sql } from "drizzle-orm";
@@ -52,6 +53,7 @@ import {
 } from "../security/hardening.js";
 import { detectMediaKind, isHlsPlaylistKey, resolveStreamingContentType, signStreamToken } from "../media/mime.js";
 import { S3DomainError, type PlanefsStorageEngine } from "../storage/engine.js";
+import { BotApiTransport } from "../telegram/bot-api.js";
 import { RustEngineTransport } from "../telegram/engine-client.js";
 import type { DecryptedBot, StorageChannelInfo } from "../telegram/types.js";
 import {
@@ -1662,8 +1664,39 @@ export function createManagementApi(deps: ManagementApiDeps) {
     const bucket = await assertBucketAccess(principal, bucketName, "objects:write", key);
     if (!bucket) return c.json({ error: "Bucket not found" }, 404);
 
-    // Small single-shot files (< 16 MiB) can upload in 1 PUT; larger files use 16 MiB multipart parts
-    const partSize = deps.capabilities.recommendedPartSizeBytes || 16 * 1024 * 1024;
+    // Small single-shot files (<= partSize) upload in 1 PUT; larger files use S3 Multipart.
+    // Dynamically scale partSize above 16 MiB when `size` would otherwise exceed S3's 10,000-part limit (>156 GiB)!
+    const SIXTEEN_MIB = 16 * 1024 * 1024;
+    const S3_MAX_PARTS = 10_000;
+    let poolChunkBytes = deps.capabilities.recommendedPartSizeBytes || SIXTEEN_MIB;
+    try {
+      const ctx = await deps.engine.resolvePoolContext(bucket);
+      poolChunkBytes = Math.min(64 * 1024 * 1024, Math.max(SIXTEEN_MIB, ctx.effectiveChunkBytes));
+    } catch {
+      // Fallback cleanly to capability default if pool is not initialized yet
+    }
+    const maxSingleReq = deps.capabilities.maxSingleRequestBytes || 100 * 1024 * 1024;
+    // Align max part cap to a 16 MiB boundary safely beneath maxSingleRequestBytes (e.g. 96 MiB on CF 100 MiB, 512 MiB on VPS)
+    const maxPartCap = Math.max(
+      SIXTEEN_MIB,
+      Math.min(512 * 1024 * 1024, Math.floor(maxSingleReq / SIXTEEN_MIB) * SIXTEEN_MIB),
+    );
+    let partSize = Math.min(maxPartCap, Math.max(SIXTEEN_MIB, poolChunkBytes));
+    if (size > partSize * S3_MAX_PARTS) {
+      const minRequired = Math.ceil(size / S3_MAX_PARTS);
+      const aligned = Math.ceil(minRequired / SIXTEEN_MIB) * SIXTEEN_MIB;
+      if (aligned > maxPartCap) {
+        const maxSupportedGb = Math.floor((maxPartCap * S3_MAX_PARTS) / (1024 * 1024 * 1024));
+        return c.json(
+          {
+            error: `Object size exceeds maximum single-upload capacity (${maxSupportedGb} GiB at ${Math.round(maxPartCap / (1024 * 1024))} MiB/part x 10,000 S3 parts). Raise PLANEFS_MAX_BODY_BYTES or split the archive.`,
+          },
+          413,
+        );
+      }
+      partSize = aligned;
+    }
+
     if (size <= partSize) {
       const signer = await getOrCreateInternalSignerKey(principal, bucket);
       const reqOrigin = new URL(c.req.url).origin;
@@ -1765,29 +1798,93 @@ export function createManagementApi(deps: ManagementApiDeps) {
     const bots = await db.select().from(schema.telegramBots);
     const channels = await db.select().from(schema.telegramChannels);
     const snapshots = await db.select().from(schema.manifestSnapshots).orderBy(desc(schema.manifestSnapshots.createdAt)).limit(20);
+    const { transport: activeTransport, hasActiveNode } = await deps.engine.resolveActiveTransport();
 
     return c.json({
-      pools: pools.map((p: any) => ({
-        ...p,
-        bots: bots
-          .filter((b: any) => b.poolId === p.id)
-          .map((b: any) => ({
-            id: b.id,
-            poolId: b.poolId,
-            label: b.label,
-            username: b.username,
-            tokenHint: b.tokenHint,
-            enabled: b.enabled,
-            weight: b.weight,
-            maxConcurrency: b.maxConcurrency,
-            floodWaitUntil: b.floodWaitUntil,
-            totalBytesTransferred: b.totalBytesTransferred,
-            lastHealthStatus: b.lastHealthStatus,
-            lastHealthCheckAt: b.lastHealthCheckAt,
-          })),
-        channels: channels.filter((ch: any) => ch.poolId === p.id),
-      })),
+      pools: pools.map((p: any) => {
+        const effectiveChunkSizeBytes =
+          p.transportMode === "memory"
+            ? deps.engine.resolveEffectiveChunkBytes(p.chunkSizeBytes, deps.engine.defaultTransport, false)
+            : deps.engine.resolveEffectiveChunkBytes(p.chunkSizeBytes, activeTransport, hasActiveNode);
+        const transportMaxChunkBytes =
+          p.transportMode === "memory" ? deps.engine.defaultTransport.maxChunkBytes : activeTransport.maxChunkBytes;
+        const transportKind =
+          p.transportMode === "memory" ? deps.engine.defaultTransport.kind : activeTransport.kind;
+        return {
+          ...p,
+          effectiveChunkSizeBytes,
+          transportMaxChunkBytes,
+          transportKind,
+          bots: bots
+            .filter((b: any) => b.poolId === p.id)
+            .map((b: any) => ({
+              id: b.id,
+              poolId: b.poolId,
+              label: b.label,
+              username: b.username,
+              tokenHint: b.tokenHint,
+              enabled: b.enabled,
+              weight: b.weight,
+              maxConcurrency: b.maxConcurrency,
+              floodWaitUntil: b.floodWaitUntil,
+              totalBytesTransferred: b.totalBytesTransferred,
+              lastHealthStatus: b.lastHealthStatus,
+              lastHealthCheckAt: b.lastHealthCheckAt,
+            })),
+          channels: channels.filter((ch: any) => ch.poolId === p.id),
+        };
+      }),
       snapshots,
+    });
+  });
+
+  api.patch("/telegram/pools/:id", async (c) => {
+    const principal = await requireAuth(c.req.raw, true);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    if (!requireAdminPerm(principal, "telegram:manage")) return c.json({ error: "Forbidden" }, 403);
+    const parsed = updateStoragePoolSchema.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) return c.json({ error: parsed.error.issues[0]?.message ?? "Invalid pool update" }, 400);
+
+    const poolId = c.req.param("id");
+    const [existing] = await db
+      .select()
+      .from(schema.storagePools)
+      .where(eq(schema.storagePools.id, poolId))
+      .limit(1);
+    if (!existing) return c.json({ error: "Storage pool not found" }, 404);
+
+    const nextName = parsed.data.name?.trim() || existing.name;
+    const nextChunkSizeBytes =
+      typeof parsed.data.chunkSizeBytes === "number" ? parsed.data.chunkSizeBytes : existing.chunkSizeBytes;
+
+    await db
+      .update(schema.storagePools)
+      .set({
+        name: nextName,
+        chunkSizeBytes: nextChunkSizeBytes,
+      })
+      .where(eq(schema.storagePools.id, poolId));
+
+    const { transport: activeTransport, hasActiveNode } = await deps.engine.resolveActiveTransport(existing.transportMode);
+    const effectiveChunkSizeBytes = deps.engine.resolveEffectiveChunkBytes(
+      nextChunkSizeBytes,
+      activeTransport,
+      hasActiveNode,
+    );
+    await logAudit(principal, "telegram:update_pool", nextName, "ok", {
+      poolId,
+      chunkSizeBytes: nextChunkSizeBytes,
+      effectiveChunkSizeBytes,
+      transportMaxChunkBytes: activeTransport.maxChunkBytes,
+    });
+    return c.json({
+      ok: true,
+      id: poolId,
+      name: nextName,
+      chunkSizeBytes: nextChunkSizeBytes,
+      effectiveChunkSizeBytes,
+      transportMaxChunkBytes: activeTransport.maxChunkBytes,
+      transportKind: activeTransport.kind,
     });
   });
 
@@ -1796,7 +1893,8 @@ export function createManagementApi(deps: ManagementApiDeps) {
     if (!principal) return c.json({ error: "Unauthorized" }, 401);
     const { token } = (await c.req.json()) as { token: string };
     const cleanToken = (token ?? "").trim().replace(/^bot(?=\d+:)/i, "");
-    const result = await deps.engine.defaultTransport.testBot(cleanToken);
+    const { transport } = await deps.engine.resolveActiveTransport();
+    const result = await transport.testBot(cleanToken);
     return c.json(result);
   });
 
@@ -1809,7 +1907,8 @@ export function createManagementApi(deps: ManagementApiDeps) {
 
     const d = parsed.data;
     const cleanToken = d.token.trim().replace(/^bot(?=\d+:)/i, "");
-    const probe = await deps.engine.defaultTransport.testBot(cleanToken);
+    const { transport } = await deps.engine.resolveActiveTransport();
+    const probe = await transport.testBot(cleanToken);
     const masterKey = await normalizeMasterKey(deps.masterEncryptionKey);
     const encToken = await encryptSecretString(masterKey, cleanToken, 1);
     const id = `bot_${randomHex(8)}`;
@@ -1904,7 +2003,8 @@ export function createManagementApi(deps: ManagementApiDeps) {
       title: ch.title,
       role: ch.role as any,
     };
-    const res = await deps.engine.defaultTransport.probeChannel(bot, channel);
+    const { transport } = await deps.engine.resolveActiveTransport();
+    const res = await transport.probeChannel(bot, channel);
     if (res.ok) {
       await db.update(schema.telegramChannels).set({ lastVerifiedAt: Date.now() }).where(eq(schema.telegramChannels.id, ch.id));
     }
@@ -2334,12 +2434,20 @@ export function createManagementApi(deps: ManagementApiDeps) {
       return c.json({ error: `SSRF guard rejected processor URL: ${ssrfCheck.reason}` }, 400);
     }
     const masterKey = await masterKeyPromise;
-    const client = new RustEngineTransport({
-      baseUrl: ssrfCheck.normalizedUrl,
-      cfAccessClientId: node.encCfAccessId ? await decryptSecretString(masterKey, node.encCfAccessId) : null,
-      cfAccessClientSecret: node.encCfAccessSecret ? await decryptSecretString(masterKey, node.encCfAccessSecret) : null,
-    });
-    const health = await client.checkHealth();
+    const health =
+      node.kind === "local-bot-api"
+        ? await new BotApiTransport({
+            apiBaseUrl: ssrfCheck.normalizedUrl,
+            isLocalBotApi: true,
+            maxChunkBytes: node.maxChunkBytes,
+          }).checkHealth()
+        : await new RustEngineTransport({
+            baseUrl: ssrfCheck.normalizedUrl,
+            getAuthToken: () => deps.engine.getEngineAuthToken(),
+            cfAccessClientId: node.encCfAccessId ? await decryptSecretString(masterKey, node.encCfAccessId) : null,
+            cfAccessClientSecret: node.encCfAccessSecret ? await decryptSecretString(masterKey, node.encCfAccessSecret) : null,
+            maxChunkBytes: node.maxChunkBytes,
+          }).checkHealth();
     await db
       .update(schema.processorNodes)
       .set({

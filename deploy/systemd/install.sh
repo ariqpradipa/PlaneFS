@@ -738,6 +738,9 @@ PLANEFS_ENGINE_PORT=8080
 PLANEFS_ENGINE_MODE=telegram
 PLANEFS_JWKS_URL=http://127.0.0.1:9000/_planefs/api/auth/jwks
 TELEGRAM_API_BASE=https://api.telegram.org
+# Optional Local Bot API Server tuning (public api.telegram.org is always clamped to 16 MiB):
+# PLANEFS_MAX_CHUNK_BYTES=67108864
+# TELEGRAM_LOCAL_FILES_DIR=/var/lib/telegram-bot-api:/tmp/telegram-bot-api
 PLANEFS_MAX_BODY_BYTES=536870912
 RUST_LOG=planefs_engine=info,planefs_gateway=info
 

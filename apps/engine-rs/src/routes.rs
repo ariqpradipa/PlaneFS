@@ -95,11 +95,21 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 
 async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let memory_mode = state.telegram.mode() == EngineMode::Memory;
+    let requested_chunk = std::env::var("PLANEFS_MAX_CHUNK_BYTES")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok());
+    let is_local_bot_api = state.telegram.is_local_bot_api();
+    let max_chunk_bytes = state
+        .telegram
+        .effective_max_chunk_bytes(state.max_body_bytes, requested_chunk);
     Json(json!({
         "ok": true,
         "version": env!("CARGO_PKG_VERSION"),
         "capabilities": {
             "mtproto_ready": true,
+            "is_local_bot_api": is_local_bot_api,
+            "max_chunk_bytes": max_chunk_bytes,
+            "max_body_bytes": state.max_body_bytes,
             "range_seek": true,
             "multi_chunk_stream": true,
             "reed_solomon": true,

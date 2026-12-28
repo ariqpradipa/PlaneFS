@@ -147,6 +147,9 @@ export interface StoragePoolDTO {
   isDefault: boolean;
   transportMode: string;
   chunkSizeBytes: number;
+  effectiveChunkSizeBytes?: number;
+  transportMaxChunkBytes?: number;
+  transportKind?: string;
   createdAt: number;
   bots: TelegramBotDTO[];
   channels: TelegramChannelDTO[];
@@ -516,6 +519,19 @@ export const api = {
   deleteTelegramBot: (id: string) =>
     request<{ ok: boolean }>(`/telegram/bots/${encodeURIComponent(id)}`, {
       method: "DELETE",
+    }),
+  updateTelegramPool: (id: string, payload: { name?: string; chunkSizeBytes?: number }) =>
+    request<{
+      ok: boolean;
+      id: string;
+      name: string;
+      chunkSizeBytes: number;
+      effectiveChunkSizeBytes: number;
+      transportMaxChunkBytes: number;
+      transportKind: string;
+    }>(`/telegram/pools/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
     }),
   addTelegramChannel: (payload: {
     poolId: string;

@@ -1,5 +1,7 @@
 // Transport client for the Rust `planefs-engine` sidecar / Cloudflare Paid Container / External VPS Processor (via cloudflared Tunnel)
 // Authenticates automatically with Better Auth short-lived JWKS JWTs + optional Cloudflare Access Service Tokens.
+import { randomBytes, sha256Hex } from "../crypto/hash.js";
+import { PUBLIC_BOT_API_MAX_CHUNK_BYTES } from "./bot-api.js";
 import {
   type BotProbeResult,
   type ChannelProbeResult,
@@ -35,7 +37,12 @@ export class RustEngineTransport implements TelegramTransport {
     this.cfg = cfg;
     this.baseUrl = cfg.baseUrl.replace(/\/$/, "");
     this.fetcher = cfg.fetcher ?? fetch;
-    this.maxChunkBytes = cfg.maxChunkBytes ?? 512 * 1024 * 1024;
+    // Fail-safe default: 16 MiB stays strictly beneath public api.telegram.org's 20 MiB getFile cap!
+    // Larger chunks (e.g. 64–512 MiB) are enabled explicitly when backed by a Local Telegram Bot API Server.
+    this.maxChunkBytes =
+      typeof cfg.maxChunkBytes === "number" && Number.isFinite(cfg.maxChunkBytes) && cfg.maxChunkBytes > 0
+        ? Math.max(64 * 1024, Math.floor(cfg.maxChunkBytes))
+        : PUBLIC_BOT_API_MAX_CHUNK_BYTES;
   }
 
   hasAuthTokenProvider(): boolean {
@@ -286,23 +293,99 @@ export class RustEngineTransport implements TelegramTransport {
   }
 
   async probeChannel(bot: DecryptedBot, channel: StorageChannelInfo): Promise<ChannelProbeResult> {
+    const steps: ChannelProbeResult["steps"] = [];
+
+    // 1. Verify Rust planefs-engine connectivity
     const h = await this.checkHealth();
-    return {
+    steps.push({
+      name: "Check Rust planefs-engine Connectivity",
       ok: h.ok,
-      steps: [
-        {
-          name: "Check Rust planefs-engine Connectivity",
-          ok: h.ok,
-          latencyMs: h.latencyMs,
-          detail: h.ok ? `Connected to planefs-engine v${h.version ?? "0.1"} at ${this.baseUrl}` : (h.error ?? "Unreachable"),
-        },
-        {
-          name: "Verify Channel Binding",
-          ok: h.ok && Boolean(channel.chatId && bot.token),
-          latencyMs: 1,
-          detail: `Channel ${channel.chatId} ready via engine`,
-        },
-      ],
-    };
+      latencyMs: h.latencyMs,
+      detail: h.ok
+        ? `Connected to planefs-engine v${h.version ?? "0.3"} at ${this.baseUrl}`
+        : (h.error ?? "Unreachable"),
+    });
+    if (!h.ok) return { ok: false, steps };
+
+    // 2. Verify bot credentials via planefs-engine
+    const t0 = Date.now();
+    const botCheck = await this.testBot(bot.token);
+    steps.push({
+      name: "Verify Bot Admin Credentials",
+      ok: botCheck.ok,
+      latencyMs: Date.now() - t0,
+      detail: botCheck.ok ? `@${botCheck.username} authenticated` : (botCheck.error ?? "Bot check failed"),
+    });
+    if (!botCheck.ok) return { ok: false, steps };
+
+    // 3. Upload 4 KiB round-trip probe chunk to the actual Telegram channel
+    const probeBytes = randomBytes(4096);
+    const expectedHash = await sha256Hex(probeBytes);
+    const t1 = Date.now();
+    let receipt: UploadedChunkReceipt;
+    try {
+      receipt = await this.uploadChunk({
+        bot,
+        channel,
+        data: probeBytes,
+        obfuscatedFilename: `probe_${expectedHash.slice(0, 12)}.bin`,
+      });
+      steps.push({
+        name: "Upload 4 KiB Encrypted Probe Chunk",
+        ok: true,
+        latencyMs: Date.now() - t1,
+        detail: `Stored as Telegram Message #${receipt.messageId}`,
+      });
+    } catch (err) {
+      steps.push({
+        name: "Upload 4 KiB Encrypted Probe Chunk",
+        ok: false,
+        latencyMs: Date.now() - t1,
+        detail: err instanceof Error ? err.message : String(err),
+      });
+      return { ok: false, steps };
+    }
+
+    // 4. Download & verify SHA-256 integrity
+    const t2 = Date.now();
+    try {
+      const fetched = await this.downloadChunk({
+        bot,
+        channel,
+        messageId: receipt.messageId,
+        botFileId: receipt.botFileId,
+      });
+      const actualHash = await sha256Hex(fetched);
+      const match = actualHash === expectedHash;
+      steps.push({
+        name: "Read & Verify SHA-256 Integrity",
+        ok: match,
+        latencyMs: Date.now() - t2,
+        detail: match ? `SHA-256 matched (${actualHash.slice(0, 16)}...)` : "Checksum mismatch!",
+      });
+      if (!match) return { ok: false, steps };
+    } catch (err) {
+      steps.push({
+        name: "Read & Verify SHA-256 Integrity",
+        ok: false,
+        latencyMs: Date.now() - t2,
+        detail: err instanceof Error ? err.message : String(err),
+      });
+      return { ok: false, steps };
+    }
+
+    // 5. Delete probe message
+    const t3 = Date.now();
+    const deleted = await this.deleteMessage({ bot, channel, messageId: receipt.messageId });
+    steps.push({
+      name: "Delete Probe Message",
+      ok: deleted,
+      latencyMs: Date.now() - t3,
+      detail: deleted
+        ? `Cleaned up Message #${receipt.messageId}`
+        : "Could not delete probe message (check can_delete_messages admin right)",
+    });
+
+    return { ok: steps.every((s) => s.ok), steps };
   }
 }

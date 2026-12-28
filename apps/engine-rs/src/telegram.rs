@@ -5,11 +5,54 @@ use reqwest::multipart;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::io::SeekFrom;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::RwLock;
 
 const FILE_PATH_CACHE_TTL: Duration = Duration::from_secs(45 * 60);
+pub const PUBLIC_BOT_API_MAX_CHUNK_BYTES: usize = 16 * 1024 * 1024;
+pub const PUBLIC_BOT_API_DOWNLOAD_HARD_LIMIT: usize = 20 * 1024 * 1024;
+pub const DEFAULT_LOCAL_BOT_API_CHUNK_BYTES: usize = 64 * 1024 * 1024;
+
+/// Returns true when `api_base` points at Telegram's public Cloud Bot API (`api.telegram.org`).
+pub fn is_public_telegram_api_base(api_base: &str) -> bool {
+    let trimmed = api_base.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    match url::Url::parse(trimmed) {
+        Ok(parsed) => match parsed.host_str() {
+            Some(host) => {
+                let h = host.to_ascii_lowercase();
+                h == "api.telegram.org" || h.ends_with(".api.telegram.org")
+            }
+            None => true,
+        },
+        Err(_) => trimmed.to_ascii_lowercase().contains("api.telegram.org"),
+    }
+}
+
+/// Parses colon-separated allowlisted local directories for `telegram-bot-api --local` disk reads.
+pub fn parse_local_files_dirs_from_env() -> Vec<PathBuf> {
+    if let Ok(raw) = std::env::var("TELEGRAM_LOCAL_FILES_DIR") {
+        let dirs: Vec<PathBuf> = raw
+            .split(':')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .collect();
+        if !dirs.is_empty() {
+            return dirs;
+        }
+    }
+    vec![
+        PathBuf::from("/var/lib/telegram-bot-api"),
+        PathBuf::from("/tmp/telegram-bot-api"),
+    ]
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngineMode {
@@ -89,6 +132,8 @@ struct CachedFilePath {
 pub struct TelegramEngine {
     mode: EngineMode,
     api_base: String,
+    is_local_bot_api: bool,
+    local_files_dirs: Vec<PathBuf>,
     http: reqwest::Client,
     mem_store: RwLock<HashMap<(String, i64), MemoryChunkRecord>>,
     mem_seq: AtomicI64,
@@ -142,9 +187,13 @@ impl TelegramEngine {
             .timeout(Duration::from_secs(300))
             .build()
             .expect("reqwest client");
+        let normalized_base = api_base.trim_end_matches('/').to_string();
+        let is_local_bot_api = !is_public_telegram_api_base(&normalized_base);
         Self {
             mode,
-            api_base: api_base.trim_end_matches('/').to_string(),
+            api_base: normalized_base,
+            is_local_bot_api,
+            local_files_dirs: parse_local_files_dirs_from_env(),
             http,
             mem_store: RwLock::new(HashMap::new()),
             mem_seq: AtomicI64::new(1000),
@@ -153,8 +202,31 @@ impl TelegramEngine {
         }
     }
 
+    pub fn with_local_files_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
+        self.local_files_dirs = dirs;
+        self
+    }
+
     pub fn mode(&self) -> EngineMode {
         self.mode
+    }
+
+    pub fn is_local_bot_api(&self) -> bool {
+        self.is_local_bot_api
+    }
+
+    pub fn effective_max_chunk_bytes(&self, max_body_bytes: usize, requested: Option<usize>) -> usize {
+        if !self.is_local_bot_api {
+            let cap = PUBLIC_BOT_API_MAX_CHUNK_BYTES;
+            return requested
+                .map(|r| r.clamp(64 * 1024, cap))
+                .unwrap_or(cap);
+        }
+        let safe_ceiling = ((max_body_bytes as f64) * 0.95) as usize;
+        let ceiling = safe_ceiling.clamp(PUBLIC_BOT_API_MAX_CHUNK_BYTES, 512 * 1024 * 1024);
+        requested
+            .unwrap_or(DEFAULT_LOCAL_BOT_API_CHUNK_BYTES)
+            .clamp(64 * 1024, ceiling)
     }
 
     pub async fn upload_chunk(
@@ -200,6 +272,13 @@ impl TelegramEngine {
                 file_unique_id,
                 dc_id: 0,
             });
+        }
+
+        if !self.is_local_bot_api && data.len() > PUBLIC_BOT_API_DOWNLOAD_HARD_LIMIT {
+            return Err(TelegramError::BadRequest(format!(
+                "Chunk size ({} bytes) exceeds Telegram public Bot API 20 MiB getFile download limit; cap chunk size to 16 MiB or configure a Local Telegram Bot API Server via TELEGRAM_API_BASE.",
+                data.len()
+            )));
         }
 
         let safe_name = if filename.trim().is_empty() {
@@ -305,13 +384,35 @@ impl TelegramEngine {
             }
         };
 
-        let file_path = self.resolve_file_path(bot_token, &file_id, false).await?;
+        let mut file_path = self.resolve_file_path(bot_token, &file_id, false).await?;
+
+        // Fast O(1)-RAM local disk path for `telegram-bot-api --local` (returns absolute file_path on disk!)
+        if self.is_local_bot_api && file_path.starts_with('/') {
+            if let Some(local_chunk) = self.try_read_local_file(&file_path, range_header).await? {
+                return Ok(local_chunk);
+            }
+            // Cached path may have been pruned; force a fresh getFile once so TDLib downloads it to disk
+            let fresh_path = self.resolve_file_path(bot_token, &file_id, true).await?;
+            file_path = fresh_path;
+            if file_path.starts_with('/') {
+                if let Some(local_chunk) = self.try_read_local_file(&file_path, range_header).await? {
+                    return Ok(local_chunk);
+                }
+            }
+        }
+
         let mut resp = self.fetch_telegram_file(bot_token, &file_path, range_header).await?;
 
         // Refresh file_path once if cached path expired early
         if matches!(resp.status().as_u16(), 400 | 404) {
             let fresh_path = self.resolve_file_path(bot_token, &file_id, true).await?;
-            resp = self.fetch_telegram_file(bot_token, &fresh_path, range_header).await?;
+            file_path = fresh_path;
+            if self.is_local_bot_api && file_path.starts_with('/') {
+                if let Some(local_chunk) = self.try_read_local_file(&file_path, range_header).await? {
+                    return Ok(local_chunk);
+                }
+            }
+            resp = self.fetch_telegram_file(bot_token, &file_path, range_header).await?;
         }
 
         if resp.status().as_u16() == 429 {
@@ -359,6 +460,11 @@ impl TelegramEngine {
         }
 
         if !status.is_success() {
+            if self.is_local_bot_api && file_path.starts_with('/') && status.as_u16() == 404 {
+                return Err(TelegramError::Upstream(format!(
+                    "Local Telegram Bot API returned absolute path '{file_path}' which is not served over HTTP (/file/bot...) and was not readable under TELEGRAM_LOCAL_FILES_DIR. Mount the shared data directory or configure TELEGRAM_LOCAL_FILES_DIR."
+                )));
+            }
             return Err(TelegramError::Upstream(format!(
                 "Telegram file download failed with HTTP {}",
                 status.as_u16()
@@ -577,6 +683,73 @@ impl TelegramEngine {
         Ok(file_path)
     }
 
+    /// Safely reads a local file written by `telegram-bot-api --local` if and only if its canonical
+    /// path resides strictly inside an allowlisted directory in `self.local_files_dirs`.
+    /// Supports O(1)-RAM disk seeking when `range_header` is supplied.
+    pub async fn try_read_local_file(
+        &self,
+        abs_path: &str,
+        range_header: Option<&str>,
+    ) -> Result<Option<DownloadedChunk>, TelegramError> {
+        if !self.is_local_bot_api || !abs_path.starts_with('/') {
+            return Ok(None);
+        }
+        let candidate = Path::new(abs_path);
+        let canon_file = match tokio::fs::canonicalize(candidate).await {
+            Ok(p) => p,
+            Err(_) => return Ok(None),
+        };
+
+        let mut allowed = false;
+        for root in &self.local_files_dirs {
+            if let Ok(canon_root) = tokio::fs::canonicalize(root).await {
+                if canon_file.starts_with(&canon_root) {
+                    allowed = true;
+                    break;
+                }
+            }
+        }
+        if !allowed {
+            return Ok(None);
+        }
+
+        let meta = match tokio::fs::metadata(&canon_file).await {
+            Ok(m) if m.is_file() => m,
+            _ => return Ok(None),
+        };
+        let total_size = meta.len() as usize;
+
+        if let Some(raw_range) = range_header {
+            let range = parse_http_range(raw_range, total_size)?;
+            let want_len = range.end_inclusive - range.start + 1;
+            let mut f = tokio::fs::File::open(&canon_file)
+                .await
+                .map_err(|e| TelegramError::Upstream(format!("open local telegram file failed: {e}")))?;
+            f.seek(SeekFrom::Start(range.start as u64))
+                .await
+                .map_err(|e| TelegramError::Upstream(format!("seek local telegram file failed: {e}")))?;
+            let mut buf = Vec::with_capacity(want_len);
+            f.take(want_len as u64)
+                .read_to_end(&mut buf)
+                .await
+                .map_err(|e| TelegramError::Upstream(format!("read local telegram range failed: {e}")))?;
+            return Ok(Some(DownloadedChunk {
+                bytes: Bytes::from(buf),
+                total_size,
+                range: Some(range),
+            }));
+        }
+
+        let data = tokio::fs::read(&canon_file)
+            .await
+            .map_err(|e| TelegramError::Upstream(format!("read local telegram file failed: {e}")))?;
+        Ok(Some(DownloadedChunk {
+            bytes: Bytes::from(data),
+            total_size,
+            range: None,
+        }))
+    }
+
     async fn fetch_telegram_file(
         &self,
         bot_token: &str,
@@ -721,4 +894,107 @@ fn parse_content_range(val: &str) -> Option<(usize, usize, usize)> {
         end_s.trim().parse().ok()?,
         total_part.trim().parse().ok()?,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_vs_local_api_base_detection() {
+        assert!(is_public_telegram_api_base("https://api.telegram.org"));
+        assert!(is_public_telegram_api_base("https://api.telegram.org/"));
+        assert!(is_public_telegram_api_base(""));
+        assert!(!is_public_telegram_api_base("http://127.0.0.1:8081"));
+        assert!(!is_public_telegram_api_base("http://local-bot-api:8081"));
+        assert!(!is_public_telegram_api_base("https://tg-api.internal.lan"));
+
+        let pub_eng = TelegramEngine::new(EngineMode::Telegram, "https://api.telegram.org".to_string());
+        assert!(!pub_eng.is_local_bot_api());
+        assert_eq!(
+            pub_eng.effective_max_chunk_bytes(512 * 1024 * 1024, Some(256 * 1024 * 1024)),
+            PUBLIC_BOT_API_MAX_CHUNK_BYTES
+        );
+
+        let local_eng = TelegramEngine::new(EngineMode::Telegram, "http://127.0.0.1:8081".to_string());
+        assert!(local_eng.is_local_bot_api());
+        assert_eq!(
+            local_eng.effective_max_chunk_bytes(512 * 1024 * 1024, None),
+            DEFAULT_LOCAL_BOT_API_CHUNK_BYTES
+        );
+        assert_eq!(
+            local_eng.effective_max_chunk_bytes(512 * 1024 * 1024, Some(128 * 1024 * 1024)),
+            128 * 1024 * 1024
+        );
+    }
+
+    #[tokio::test]
+    async fn public_api_rejects_chunks_over_20_mib() {
+        let eng = TelegramEngine::new(EngineMode::Telegram, "https://api.telegram.org".to_string());
+        let oversized = Bytes::from(vec![0u8; PUBLIC_BOT_API_DOWNLOAD_HARD_LIMIT + 1]);
+        let err = eng
+            .upload_chunk("123:ABC", "-100123", "big.bin", oversized)
+            .await
+            .expect_err("must reject >20 MiB upload to public api.telegram.org");
+        match err {
+            TelegramError::BadRequest(msg) => {
+                assert!(msg.contains("20 MiB"), "unexpected error: {msg}");
+            }
+            other => panic!("expected BadRequest, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn local_disk_reader_supports_ranges_and_blocks_traversal() {
+        let allowed_dir = tempfile::tempdir().expect("allowed temp dir");
+        let outside_dir = tempfile::tempdir().expect("outside temp dir");
+
+        let allowed_file = allowed_dir.path().join("chunk_001.bin");
+        let outside_file = outside_dir.path().join("secret.txt");
+        tokio::fs::write(&allowed_file, b"0123456789ABCDEF").await.unwrap();
+        tokio::fs::write(&outside_file, b"TOP_SECRET").await.unwrap();
+
+        let eng = TelegramEngine::new(EngineMode::Telegram, "http://127.0.0.1:8081".to_string())
+            .with_local_files_dirs(vec![allowed_dir.path().to_path_buf()]);
+
+        // Full read inside allowlisted dir succeeds
+        let full = eng
+            .try_read_local_file(allowed_file.to_str().unwrap(), None)
+            .await
+            .unwrap()
+            .expect("allowed file readable");
+        assert_eq!(full.bytes.as_ref(), b"0123456789ABCDEF");
+        assert_eq!(full.total_size, 16);
+
+        // Partial byte-range seek reads only requested slice
+        let partial = eng
+            .try_read_local_file(allowed_file.to_str().unwrap(), Some("bytes=4-9"))
+            .await
+            .unwrap()
+            .expect("range readable");
+        assert_eq!(partial.bytes.as_ref(), b"456789");
+        assert_eq!(partial.total_size, 16);
+        assert_eq!(
+            partial.range,
+            Some(ByteRange {
+                start: 4,
+                end_inclusive: 9
+            })
+        );
+
+        // File outside allowlisted dir MUST return None (blocked!)
+        let blocked = eng
+            .try_read_local_file(outside_file.to_str().unwrap(), None)
+            .await
+            .unwrap();
+        assert!(blocked.is_none(), "outside file must never be read");
+
+        // Traversal path MUST also return None
+        let traversal = format!(
+            "{}/../{}",
+            allowed_dir.path().display(),
+            outside_file.file_name().unwrap().to_str().unwrap()
+        );
+        assert!(eng.try_read_local_file(&traversal, None).await.unwrap().is_none());
+    }
 }

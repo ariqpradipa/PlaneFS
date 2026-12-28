@@ -36,7 +36,11 @@ async fn main() {
     let auth_config = AuthConfig::from_env();
     let verifier = Arc::new(JwksVerifier::new(auth_config));
     let telegram = Arc::new(TelegramEngine::new(mode, telegram_api_base.clone()));
-    let state = AppState::new(verifier, telegram, max_body_bytes);
+    let requested_chunk = std::env::var("PLANEFS_MAX_CHUNK_BYTES")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok());
+    let effective_chunk_bytes = telegram.effective_max_chunk_bytes(max_body_bytes, requested_chunk);
+    let state = AppState::new(verifier, telegram.clone(), max_body_bytes);
 
     let app = build_router(state);
     let addr: SocketAddr = format!("{host}:{port}")
@@ -47,6 +51,9 @@ async fn main() {
         %addr,
         ?mode,
         telegram_api_base = %telegram_api_base,
+        is_local_bot_api = telegram.is_local_bot_api(),
+        max_chunk_bytes = effective_chunk_bytes,
+        max_body_bytes,
         version = env!("CARGO_PKG_VERSION"),
         "planefs-engine listening"
     );

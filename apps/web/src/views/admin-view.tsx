@@ -210,7 +210,7 @@ export function AdminView({ isAdmin, currentUserId, status }: AdminViewProps) {
   const [nodeCfSecret, setNodeCfSecret] = React.useState("");
   const [nodeMtproto, setNodeMtproto] = React.useState(true);
   const [nodeThumbs, setNodeThumbs] = React.useState(true);
-  const [nodeMaxChunkMb, setNodeMaxChunkMb] = React.useState("512");
+  const [nodeMaxChunkMb, setNodeMaxChunkMb] = React.useState("64");
   const [nodePriority, setNodePriority] = React.useState("10");
   const [addingNode, setAddingNode] = React.useState(false);
   const [probingNodeId, setProbingNodeId] = React.useState<string | null>(null);
@@ -436,7 +436,7 @@ export function AdminView({ isAdmin, currentUserId, status }: AdminViewProps) {
         cfAccessClientSecret: nodeCfSecret.trim() || null,
         supportsMtproto: nodeMtproto,
         supportsThumbnails: nodeThumbs,
-        maxChunkBytes: Math.max(16, Number(nodeMaxChunkMb) || 512) * 1024 * 1024,
+        maxChunkBytes: Math.max(16, Number(nodeMaxChunkMb) || 64) * 1024 * 1024,
         priority: Number(nodePriority) || 10,
       });
       toast.success(`Processor node "${nodeName.trim()}" registered`);
@@ -1477,7 +1477,9 @@ export function AdminView({ isAdmin, currentUserId, status }: AdminViewProps) {
                     value={nodeMaxChunkMb}
                     onChange={(e) => setNodeMaxChunkMb(e.target.value)}
                   />
-                  <FieldDescription>Up to 2048 MiB with MTProto.</FieldDescription>
+                  <FieldDescription>
+                    16 MiB on public api.telegram.org; 64 MiB recommended (up to 512–2000 MiB) with Local Bot API Server.
+                  </FieldDescription>
                 </Field>
                 <Field>
                   <FieldLabel htmlFor="node-prio">Priority (1 = highest)</FieldLabel>

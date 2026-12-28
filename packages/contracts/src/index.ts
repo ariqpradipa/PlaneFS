@@ -64,6 +64,18 @@ export const addTelegramChannelSchema = z.object({
   role: z.enum(["primary", "replica", "manifest"]).default("primary"),
 });
 
+export const updateStoragePoolSchema = z.object({
+  name: z.string().min(1).max(120).optional(),
+  /** 0 = Auto (follows transport limit: 16 MiB public Bot API / 64 MiB Local Bot API), or explicit bytes (1 MiB – 512 MiB) */
+  chunkSizeBytes: z
+    .number()
+    .int()
+    .refine((v) => v === 0 || (v >= 1024 * 1024 && v <= 512 * 1024 * 1024), {
+      message: "chunkSizeBytes must be 0 (auto) or between 1 MiB and 512 MiB",
+    })
+    .optional(),
+});
+
 export const addProcessorNodeSchema = z.object({
   name: z.string().min(1).max(100),
   kind: z.enum(["vps", "cloudflare-container", "local-bot-api", "docker-sidecar"]).default("vps"),
@@ -72,7 +84,7 @@ export const addProcessorNodeSchema = z.object({
   cfAccessClientSecret: z.string().optional().nullable(),
   supportsMtproto: z.boolean().default(true),
   supportsThumbnails: z.boolean().default(true),
-  maxChunkBytes: z.number().int().positive().default(512 * 1024 * 1024),
+  maxChunkBytes: z.number().int().min(64 * 1024).max(2000 * 1024 * 1024).default(64 * 1024 * 1024),
   priority: z.number().int().min(1).max(100).default(10),
 });
 
