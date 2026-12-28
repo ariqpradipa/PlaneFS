@@ -6,7 +6,7 @@
   </picture>
 </p>
 
-# PlaneFS — Enterprise S3-Compatible Object Storage Backed by Telegram
+# PlaneFS — Enterprise S3-Compatible Object Storage for Telegram
 
 **PlaneFS** is a production-grade, **multi-user, multi-tenant, fully S3-compatible** object storage platform using **Telegram** as the authoritative durable storage backend. It runs from a **single codebase** across **Cloudflare Workers (Free & Paid)**, **Cloudflare Free + External VPS Processor (`cloudflared`)**, and **Self-Hosted Docker**, powered by **Hono TypeScript**, **Better Auth (`v1.7.x`)**, an optional **Rust (`planefs-engine`)** native processor, and a **100% shadcn/ui (Base UI)** management console.
 

@@ -23,7 +23,7 @@ aws configure set aws_secret_access_key "${sk}" --profile planefs
 aws configure set region "${region}" --profile planefs
 aws configure set s3.addressing_style path --profile planefs
 
-# 2. List buckets and sync files to Telegram-backed S3
+# 2. List buckets and sync files to PlaneFS S3
 aws --profile planefs --endpoint-url "${endpoint}" s3 ls
 aws --profile planefs --endpoint-url "${endpoint}" s3 cp ./archive.tar.zst s3://${bucket}/backups/archive.tar.zst
 aws --profile planefs --endpoint-url "${endpoint}" s3 sync ./media s3://${bucket}/media/`,

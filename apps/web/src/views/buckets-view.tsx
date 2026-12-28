@@ -199,7 +199,7 @@ export function BucketsView() {
         <div>
           <h1 className="text-xl font-semibold tracking-tight">S3 Buckets</h1>
           <p className="text-sm text-muted-foreground">
-            Manage Telegram-backed S3 buckets, PFENC1 encryption, versioning, and replication policies.
+            Manage S3 buckets, PFENC1 encryption, versioning, and Telegram pool replication policies.
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -418,7 +418,7 @@ export function BucketsView() {
             <DialogHeader>
               <DialogTitle>Create S3 Bucket</DialogTitle>
               <DialogDescription>
-                Buckets are isolated namespaces backed by your active Telegram Storage Pool.
+                Buckets are isolated namespaces stored across your active Telegram Storage Pool.
               </DialogDescription>
             </DialogHeader>
             <FieldGroup className="my-4">

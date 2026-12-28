@@ -389,7 +389,7 @@ export function AuthView({ mode, status, isAuthenticated, userEmail, onAuthSucce
         <div className="my-auto max-w-md space-y-8 py-10">
           <div className="space-y-3">
             <h1 className="text-3xl font-semibold tracking-tight text-foreground">
-              S3-compatible object storage, backed by Telegram.
+              S3-compatible object storage for Telegram channels.
             </h1>
             <p className="text-sm leading-relaxed text-muted-foreground">
               Zero-trust multi-tenant object gateway with seekable AEAD chunk encryption, streaming media support,

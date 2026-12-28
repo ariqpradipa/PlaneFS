@@ -1,7 +1,7 @@
 {
   "name": "PlaneFS \u2014 S3-Compatible Telegram Object Storage",
   "short_name": "PlaneFS",
-  "description": "Enterprise, multi-tenant, S3-compatible object storage backed by Telegram with post-quantum encryption.",
+  "description": "Enterprise, multi-tenant, S3-compatible object storage for Telegram with post-quantum encryption.",
   "start_url": "/_planefs/",
   "scope": "/_planefs/",
   "display": "standalone",
