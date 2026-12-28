@@ -4,7 +4,7 @@
 import type { DeploymentProfile, SystemStatusDTO } from "@planefs/contracts";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
-import { createManagementApi } from "./api/management.js";
+import { createLiveTelemetryTracker, createManagementApi } from "./api/management.js";
 import { type BetterAuthSecondaryStorage, createPlanefsAuth } from "./auth/create-auth.js";
 import { normalizeMasterKey } from "./crypto/pfenc.js";
 import * as sqliteSchema from "./db/schema.sqlite.js";
@@ -154,6 +154,8 @@ export function createPlanefsApp(opts: PlanefsAppOptions) {
     opts.transport.setAuthTokenProvider(getEngineJwt);
   }
 
+  const telemetry = createLiveTelemetryTracker();
+
   const engine = new PlanefsStorageEngine({
     db: opts.db,
     masterEncryptionKey: opts.masterEncryptionKey,
@@ -162,10 +164,11 @@ export function createPlanefsApp(opts: PlanefsAppOptions) {
     microR2: opts.microR2,
     edgeCache: opts.edgeCache,
     getEngineJwt,
+    onMetricsEvent: (ev) => telemetry.recordEngineEvent(ev),
   });
 
   const s3BaseDomains = opts.s3BaseDomains ?? [];
-  const s3Handler = createS3Handler({
+  const rawS3Handler = createS3Handler({
     engine,
     masterEncryptionKey: opts.masterEncryptionKey,
     region: opts.s3Region ?? "us-east-1",
@@ -183,6 +186,10 @@ export function createPlanefsApp(opts: PlanefsAppOptions) {
       else void p;
     },
   });
+  const s3Handler: typeof rawS3Handler = async (c) => {
+    telemetry.recordS3Op();
+    return await rawS3Handler(c);
+  };
 
   const mgmtApi = createManagementApi({
     db: opts.db,
@@ -193,6 +200,7 @@ export function createPlanefsApp(opts: PlanefsAppOptions) {
     s3Region: opts.s3Region ?? "us-east-1",
     deploymentProfile: opts.deploymentProfile,
     capabilities: opts.capabilities,
+    telemetry,
   });
 
   const mediaStreamRouter = createMediaStreamRouter({

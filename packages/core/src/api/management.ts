@@ -17,7 +17,7 @@ import {
   updateQuotaSchema,
   updateSystemSettingsSchema,
 } from "@planefs/contracts";
-import { and, asc, desc, eq, inArray, isNull, like, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNull, like, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import type { PlanefsAuth } from "../auth/create-auth.js";
 import {
@@ -101,6 +101,127 @@ import {
   updateNfsExport,
 } from "./gateways.js";
 
+export interface LiveTelemetryBucketPoint {
+  bucket: string;
+  telegramEgressBytes: number;
+  r2CacheEgressBytes: number;
+  ingressBytes: number;
+  s3Ops: number;
+}
+
+export interface LiveTelemetryTracker {
+  recordEngineEvent: (ev: {
+    kind: "put" | "get" | "delete" | "cache_hit" | "telegram_hit" | "floodwait";
+    bytes: number;
+    bucket?: string;
+  }) => void;
+  recordS3Op: () => void;
+  getSixBucketSeries: (nowMs?: number) => LiveTelemetryBucketPoint[];
+  getCacheHitRatio: () => number | null;
+}
+
+export function createLiveTelemetryTracker(): LiveTelemetryTracker {
+  interface HourSlot {
+    ingressBytes: number;
+    telegramEgressBytes: number;
+    r2CacheEgressBytes: number;
+    s3Ops: number;
+    cacheHits: number;
+    telegramHits: number;
+  }
+
+  const HOUR_MS = 3_600_000;
+  const slots = new Map<number, HourSlot>();
+
+  const getSlot = (nowMs = Date.now()): HourSlot => {
+    const key = Math.floor(nowMs / HOUR_MS);
+    let slot = slots.get(key);
+    if (!slot) {
+      slot = {
+        ingressBytes: 0,
+        telegramEgressBytes: 0,
+        r2CacheEgressBytes: 0,
+        s3Ops: 0,
+        cacheHits: 0,
+        telegramHits: 0,
+      };
+      slots.set(key, slot);
+      // Prune slots older than 48h to keep memory strictly bounded
+      const minKey = key - 48;
+      for (const k of slots.keys()) {
+        if (k < minKey) slots.delete(k);
+      }
+    }
+    return slot;
+  };
+
+  return {
+    recordEngineEvent(ev) {
+      const slot = getSlot();
+      const bytes = Math.max(0, Number(ev.bytes || 0));
+      if (ev.kind === "put") {
+        slot.ingressBytes += bytes;
+        slot.s3Ops += 1;
+      } else if (ev.kind === "get") {
+        slot.s3Ops += 1;
+      } else if (ev.kind === "delete") {
+        slot.s3Ops += 1;
+      } else if (ev.kind === "cache_hit") {
+        slot.r2CacheEgressBytes += bytes;
+        slot.cacheHits += 1;
+      } else if (ev.kind === "telegram_hit") {
+        slot.telegramEgressBytes += bytes;
+        slot.telegramHits += 1;
+      }
+    },
+    recordS3Op() {
+      const slot = getSlot();
+      slot.s3Ops += 1;
+    },
+    getSixBucketSeries(nowMs = Date.now()): LiveTelemetryBucketPoint[] {
+      const curHour = Math.floor(nowMs / HOUR_MS);
+      return Array.from({ length: 6 }, (_, idx) => {
+        const label = idx === 5 ? "Now" : `${(5 - idx) * 4}h ago`;
+        const endHour = curHour - (5 - idx) * 4;
+        const startHour = endHour - 3;
+        let ingressBytes = 0;
+        let telegramEgressBytes = 0;
+        let r2CacheEgressBytes = 0;
+        let s3Ops = 0;
+        for (let h = startHour; h <= endHour; h++) {
+          const s = slots.get(h);
+          if (!s) continue;
+          ingressBytes += s.ingressBytes;
+          telegramEgressBytes += s.telegramEgressBytes;
+          r2CacheEgressBytes += s.r2CacheEgressBytes;
+          s3Ops += s.s3Ops;
+        }
+        return {
+          bucket: label,
+          telegramEgressBytes,
+          r2CacheEgressBytes,
+          ingressBytes,
+          s3Ops,
+        };
+      });
+    },
+    getCacheHitRatio(): number | null {
+      const curHour = Math.floor(Date.now() / HOUR_MS);
+      let hits = 0;
+      let misses = 0;
+      for (let h = curHour - 23; h <= curHour; h++) {
+        const s = slots.get(h);
+        if (!s) continue;
+        hits += s.cacheHits;
+        misses += s.telegramHits;
+      }
+      const total = hits + misses;
+      if (total === 0) return null;
+      return Number((hits / total).toFixed(2));
+    },
+  };
+}
+
 export interface ManagementApiDeps {
   db: any;
   auth: PlanefsAuth;
@@ -110,6 +231,7 @@ export interface ManagementApiDeps {
   s3Region: string;
   deploymentProfile: DeploymentProfile;
   capabilities: SystemStatusDTO["capabilities"];
+  telemetry?: LiveTelemetryTracker;
   onEvent?: (event: { type: string; payload: Record<string, unknown> }) => void;
 }
 
@@ -772,28 +894,121 @@ export function createManagementApi(deps: ManagementApiDeps) {
     const effectiveTelegram = Math.max(totalTelegramBytes, totalLogicalBytes);
     const telegramToR2Ratio = r2CacheBytes > 0 ? Number((effectiveTelegram / r2CacheBytes).toFixed(1)) : effectiveTelegram > 0 ? 999 : 0;
 
-    // Build clean 6-bucket recent activity time series from audit logs & current storage
-    const trafficSeries = Array.from({ length: 6 }, (_, idx) => {
-      const label = `${(5 - idx) * 4}h ago`;
-      const sliceFactor = (idx + 1) / 6;
-      return {
-        bucket: idx === 5 ? "Now" : label,
-        telegramEgressBytes: Math.round(effectiveTelegram * 0.12 * sliceFactor),
-        r2CacheEgressBytes: Math.round(r2CacheBytes * 0.2 * sliceFactor),
-        ingressBytes: Math.round(totalLogicalBytes * 0.18 * sliceFactor),
-        s3Ops: Math.max(0, Math.round((auditRows.length + Number(objStats[0]?.totalObjects ?? 0)) * sliceFactor)),
-      };
-    });
+    // Build 100% REAL 6-bucket (24h x 4h) time series from live telemetry + persisted DB activity.
+    // Never fabricate synthetic multipliers or count auth/setup events as S3 API operations!
+    const FOUR_HOURS_MS = 4 * 3_600_000;
+    const windowStart = now - 6 * FOUR_HOURS_MS;
+    const liveSeries =
+      deps.telemetry?.getSixBucketSeries(now) ??
+      Array.from({ length: 6 }, (_, idx) => ({
+        bucket: idx === 5 ? "Now" : `${(5 - idx) * 4}h ago`,
+        telegramEgressBytes: 0,
+        r2CacheEgressBytes: 0,
+        ingressBytes: 0,
+        s3Ops: 0,
+      }));
+
+    const dbIngressByBucket = [0, 0, 0, 0, 0, 0];
+    const dbOpsByBucket = [0, 0, 0, 0, 0, 0];
+
+    const bucketIdxForTs = (ts: number): number => {
+      if (ts < windowStart) return -1;
+      return Math.max(0, Math.min(5, Math.floor((ts - windowStart) / FOUR_HOURS_MS)));
+    };
+
+    if (bucketIds.length > 0) {
+      const recentObjects = await db
+        .select({
+          size: schema.objectVersions.size,
+          createdAt: schema.objectVersions.createdAt,
+        })
+        .from(schema.objectVersions)
+        .where(
+          and(
+            inArray(schema.objectVersions.bucketId, bucketIds),
+            eq(schema.objectVersions.isDeleteMarker, false),
+            gte(schema.objectVersions.createdAt, windowStart),
+          ),
+        );
+      for (const obj of recentObjects) {
+        const bIdx = bucketIdxForTs(Number(obj.createdAt ?? 0));
+        if (bIdx >= 0) {
+          dbIngressByBucket[bIdx]! += Number(obj.size ?? 0);
+          dbOpsByBucket[bIdx]! += 1;
+        }
+      }
+    }
+
+    const recentStorageAudit = isInstanceAdmin(principal)
+      ? await db
+          .select({ action: schema.auditLogs.action, createdAt: schema.auditLogs.createdAt })
+          .from(schema.auditLogs)
+          .where(gte(schema.auditLogs.createdAt, windowStart))
+          .limit(500)
+      : principal.activeOrganizationId && canManageWorkspace(principal, principal.activeOrganizationId)
+        ? await db
+            .select({ action: schema.auditLogs.action, createdAt: schema.auditLogs.createdAt })
+            .from(schema.auditLogs)
+            .where(
+              and(
+                eq(schema.auditLogs.organizationId, principal.activeOrganizationId),
+                gte(schema.auditLogs.createdAt, windowStart),
+              ),
+            )
+            .limit(500)
+        : await db
+            .select({ action: schema.auditLogs.action, createdAt: schema.auditLogs.createdAt })
+            .from(schema.auditLogs)
+            .where(
+              and(
+                eq(schema.auditLogs.actorUserId, principal.userId),
+                gte(schema.auditLogs.createdAt, windowStart),
+              ),
+            )
+            .limit(500);
+
+    for (const ev of recentStorageAudit) {
+      const action = String(ev.action ?? "");
+      if (
+        action.startsWith("s3:") ||
+        action.startsWith("object:") ||
+        action.startsWith("prefix:") ||
+        action.startsWith("webdav:")
+      ) {
+        const bIdx = bucketIdxForTs(Number(ev.createdAt ?? 0));
+        if (bIdx >= 0) {
+          dbOpsByBucket[bIdx]! += 1;
+        }
+      }
+    }
+
+    const trafficSeries = liveSeries.map((pt, idx) => ({
+      bucket: pt.bucket,
+      telegramEgressBytes: pt.telegramEgressBytes,
+      r2CacheEgressBytes: pt.r2CacheEgressBytes,
+      ingressBytes: Math.max(pt.ingressBytes, dbIngressByBucket[idx]!),
+      s3Ops: Math.max(pt.s3Ops, dbOpsByBucket[idx]!),
+    }));
+
+    const liveHitRatio = deps.telemetry?.getCacheHitRatio() ?? null;
+    const totalPersistedHits = Number(r2Stats?.totalHits ?? 0);
+    const totalActiveChunks = Number(chunkStats?.totalChunks ?? 0);
+    const r2CacheHitRatio =
+      liveHitRatio !== null
+        ? liveHitRatio
+        : totalPersistedHits > 0 && totalActiveChunks > 0
+          ? Number(Math.min(1, totalPersistedHits / (totalPersistedHits + totalActiveChunks)).toFixed(2))
+          : 0;
 
     const dto: OverviewMetricsDTO = {
       totalTelegramBytes: effectiveTelegram,
       totalLogicalBytes,
       totalObjects: Number(objStats[0]?.totalObjects ?? 0),
-      totalChunks: Number(chunkStats?.totalChunks ?? 0),
+      totalChunks: totalActiveChunks,
       totalBuckets: visibleBuckets.length,
       r2CacheBytes,
       r2CacheCapBytes: Number(settings.r2CacheCapBytes ?? 0),
-      r2CacheHitRatio: Number(r2Stats?.totalHits ?? 0) > 0 ? 0.84 : 0,
+      r2CacheHitRatio,
       telegramToR2Ratio,
       botsTotal: botPool.length,
       botsHealthy: botPool.filter((b: any) => b.status === "healthy").length,

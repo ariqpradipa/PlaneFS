@@ -163,6 +163,10 @@ export function OverviewView({ status }: OverviewViewProps) {
 
   const r2UsagePct =
     data.r2CacheCapBytes > 0 ? Math.min(100, Math.round((data.r2CacheBytes / data.r2CacheCapBytes) * 100)) : 0;
+  const hasTrafficData = data.trafficSeries.some(
+    (pt) => pt.ingressBytes > 0 || pt.telegramEgressBytes > 0 || pt.r2CacheEgressBytes > 0,
+  );
+  const hasS3OpsData = data.trafficSeries.some((pt) => pt.s3Ops > 0);
 
   return (
     <div className="space-y-6">
@@ -294,6 +298,13 @@ export function OverviewView({ status }: OverviewViewProps) {
             <CardDescription>{cacheLabels.trafficSubtitle}</CardDescription>
           </CardHeader>
           <CardContent>
+            {!hasTrafficData ? (
+              <div className="flex h-64 flex-col items-center justify-center gap-2 rounded-lg border border-dashed text-center text-xs text-muted-foreground">
+                <ActivityIcon className="size-5 opacity-50" />
+                <p className="font-medium text-foreground/80">No bandwidth traffic in the last 24 hours</p>
+                <p className="max-w-xs">Upload or stream objects via S3, WebDAV, SMB, NFS, or the Console to see live traffic.</p>
+              </div>
+            ) : (
             <ChartContainer config={dynamicTrafficChartConfig} className="h-64 w-full">
               <AreaChart data={data.trafficSeries} margin={{ left: 4, right: 8, top: 8 }}>
                 <defs>
@@ -324,7 +335,7 @@ export function OverviewView({ status }: OverviewViewProps) {
                       formatter={(value, name) => (
                         <div className="flex w-full items-center justify-between gap-4">
                           <span className="text-muted-foreground">
-                            {trafficChartConfig[name as keyof typeof trafficChartConfig]?.label ?? name}
+                            {dynamicTrafficChartConfig[name as keyof typeof trafficChartConfig]?.label ?? name}
                           </span>
                           <span className="font-mono font-medium tabular-nums">
                             {formatBytes(Number(value))}
@@ -358,6 +369,7 @@ export function OverviewView({ status }: OverviewViewProps) {
                 <ChartLegend content={<ChartLegendContent />} />
               </AreaChart>
             </ChartContainer>
+            )}
           </CardContent>
         </Card>
 
@@ -367,6 +379,13 @@ export function OverviewView({ status }: OverviewViewProps) {
             <CardDescription>SigV4 object reads, multipart commits, and metadata lookups</CardDescription>
           </CardHeader>
           <CardContent>
+            {!hasS3OpsData ? (
+              <div className="flex h-64 flex-col items-center justify-center gap-2 rounded-lg border border-dashed text-center text-xs text-muted-foreground">
+                <ServerIcon className="size-5 opacity-50" />
+                <p className="font-medium text-foreground/80">No S3 API operations in the last 24 hours</p>
+                <p className="max-w-xs">Operations appear here as soon as objects are read, written, or modified.</p>
+              </div>
+            ) : (
             <ChartContainer config={opsChartConfig} className="h-64 w-full">
               <BarChart data={data.trafficSeries} margin={{ left: 0, right: 8, top: 8 }}>
                 <CartesianGrid vertical={false} strokeDasharray="3 3" />
@@ -376,6 +395,7 @@ export function OverviewView({ status }: OverviewViewProps) {
                 <Bar dataKey="s3Ops" fill="var(--color-s3Ops)" radius={[6, 6, 0, 0]} />
               </BarChart>
             </ChartContainer>
+            )}
           </CardContent>
         </Card>
       </div>
