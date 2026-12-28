@@ -1,0 +1,192 @@
+// Unified Zero-Collision Hono Application Factory for BOTH Cloudflare Workers and Self-Hosted Bun Docker
+// Guarantees 0% collision between S3 buckets (RFC 1123 forbids underscores) and Console/Auth/API (/_telefs/*).
+
+import type { DeploymentProfile, SystemStatusDTO } from "@telefs/contracts";
+import { Hono } from "hono";
+import { cors } from "hono/cors";
+import { createManagementApi } from "./api/management.js";
+import { type BetterAuthSecondaryStorage, createTelefsAuth } from "./auth/create-auth.js";
+import * as sqliteSchema from "./db/schema.sqlite.js";
+import { createS3Handler } from "./s3/router.js";
+import { type EdgeCacheAdapter, type MicroR2Adapter, TelefsStorageEngine } from "./storage/engine.js";
+import type { BotPoolCoordinator, TelegramTransport } from "./telegram/types.js";
+
+export interface TelefsAppOptions {
+  db: any;
+  dialect: "sqlite" | "pg";
+  authSchema?: Record<string, any>;
+  baseURL: string;
+  authSecret: string;
+  masterEncryptionKey: string;
+  s3Region?: string;
+  s3BaseDomains?: string[];
+  deploymentProfile: DeploymentProfile;
+  capabilities: SystemStatusDTO["capabilities"];
+  transport: TelegramTransport;
+  coordinator?: BotPoolCoordinator;
+  microR2?: MicroR2Adapter;
+  edgeCache?: EdgeCacheAdapter;
+  secondaryStorage?: BetterAuthSecondaryStorage;
+  passwordAlgorithm?: "pbkdf2" | "argon2id";
+  waitUntil?: (p: Promise<unknown>) => void;
+  turnstileSecretKey?: string;
+  telegramOidc?: { clientId: string; clientSecret: string };
+  githubOAuth?: { clientId: string; clientSecret: string };
+  googleOAuth?: { clientId: string; clientSecret: string };
+  cfAccessOidc?: { teamDomain: string; clientId: string; clientSecret: string };
+  /** Serves /_telefs/* static SPA files & /_telefs/index.html fallback */
+  serveConsoleSpa?: (req: Request) => Promise<Response>;
+}
+
+function isVirtualHostedS3(req: Request, baseDomains: string[]): boolean {
+  if (baseDomains.length === 0) return false;
+  const url = new URL(req.url);
+  const hostNoPort = (req.headers.get("host") || url.host).toLowerCase().split(":")[0]!;
+  for (const base of baseDomains) {
+    const clean = base.toLowerCase().split(":")[0]!;
+    if (clean && hostNoPort.endsWith(`.${clean}`)) return true;
+  }
+  return false;
+}
+
+function isBrowserNavigation(req: Request): boolean {
+  if (req.method !== "GET") return false;
+  const accept = req.headers.get("accept") ?? "";
+  const mode = req.headers.get("sec-fetch-mode") ?? "";
+  return mode === "navigate" || accept.includes("text/html");
+}
+
+function hasS3Auth(req: Request): boolean {
+  if (req.headers.get("authorization")?.startsWith("AWS")) return true;
+  const url = new URL(req.url);
+  return url.searchParams.has("X-Amz-Algorithm") || url.searchParams.has("AWSAccessKeyId");
+}
+
+export function createTelefsApp(opts: TelefsAppOptions) {
+  const auth = createTelefsAuth({
+    db: opts.db,
+    dialect: opts.dialect,
+    authSchema: opts.authSchema ?? sqliteSchema.authSchemaSqlite,
+    baseURL: opts.baseURL,
+    authSecret: opts.authSecret,
+    masterEncryptionKey: opts.masterEncryptionKey,
+    passwordAlgorithm: opts.passwordAlgorithm ?? "pbkdf2",
+    secondaryStorage: opts.secondaryStorage,
+    waitUntil: opts.waitUntil,
+    turnstileSecretKey: opts.turnstileSecretKey,
+    telegramOidc: opts.telegramOidc,
+    githubOAuth: opts.githubOAuth,
+    googleOAuth: opts.googleOAuth,
+    cfAccessOidc: opts.cfAccessOidc,
+    onAuditEvent: async (ev) => {
+      try {
+        await opts.db.insert(sqliteSchema.auditLogs).values({
+          id: `aud_${crypto.randomUUID().slice(0, 12)}`,
+          actorUserId: ev.actorUserId ?? null,
+          actorEmail: ev.actorEmail ?? "system",
+          action: ev.action,
+          target: ev.target,
+          status: ev.status ?? "ok",
+          detailsJson: ev.details ? JSON.stringify(ev.details) : null,
+          createdAt: Date.now(),
+        });
+      } catch {
+        // non-fatal
+      }
+    },
+  });
+
+  const engine = new TelefsStorageEngine({
+    db: opts.db,
+    masterEncryptionKey: opts.masterEncryptionKey,
+    defaultTransport: opts.transport,
+    coordinator: opts.coordinator,
+    microR2: opts.microR2,
+    edgeCache: opts.edgeCache,
+  });
+
+  const s3BaseDomains = opts.s3BaseDomains ?? [];
+  const s3Handler = createS3Handler({
+    engine,
+    masterEncryptionKey: opts.masterEncryptionKey,
+    region: opts.s3Region ?? "us-east-1",
+    baseDomains: s3BaseDomains,
+  });
+
+  const mgmtApi = createManagementApi({
+    db: opts.db,
+    auth,
+    engine,
+    masterEncryptionKey: opts.masterEncryptionKey,
+    baseURL: opts.baseURL,
+    s3Region: opts.s3Region ?? "us-east-1",
+    deploymentProfile: opts.deploymentProfile,
+    capabilities: opts.capabilities,
+  });
+
+  const app = new Hono();
+
+  // CORS for Management API & Better Auth (supports separate Vite dev origin during local dev)
+  app.use(
+    "/_telefs/api/*",
+    cors({
+      origin: (origin) => {
+        if (!origin) return "";
+        try {
+          const allowed = new Set([new URL(opts.baseURL).origin, "http://localhost:5173", "http://localhost:9000", "http://localhost:8787"]);
+          return allowed.has(origin) ? origin : "";
+        } catch {
+          return origin;
+        }
+      },
+      allowHeaders: ["Content-Type", "Authorization", "x-api-key", "x-captcha-response"],
+      allowMethods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+      credentials: true,
+    }),
+  );
+
+  // Virtual-hosted S3 subdomains ALWAYS dispatch to S3 handler first
+  app.use("*", async (c, next) => {
+    if (isVirtualHostedS3(c.req.raw, s3BaseDomains)) {
+      return await s3Handler(c);
+    }
+    await next();
+  });
+
+  // 1. Better Auth routes (/_telefs/api/auth/*)
+  app.on(["GET", "POST", "OPTIONS"], "/_telefs/api/auth/*", (c) => {
+    return auth.handler(c.req.raw);
+  });
+
+  // 2. TeleFS Management REST API (/_telefs/api/v1/*)
+  app.route("/_telefs/api/v1", mgmtApi);
+
+  // 3. Console SPA (/_telefs & /_telefs/*)
+  app.get("/_telefs", async (c) => {
+    if (opts.serveConsoleSpa) {
+      return await opts.serveConsoleSpa(c.req.raw);
+    }
+    return c.redirect("/_telefs/", 302);
+  });
+  app.get("/_telefs/*", async (c) => {
+    if (opts.serveConsoleSpa) {
+      return await opts.serveConsoleSpa(c.req.raw);
+    }
+    return c.html(
+      `<!doctype html><html><body style="font-family:system-ui;padding:2rem;background:#0a0a0a;color:#fafafa"><h1>TeleFS API Running</h1><p>Build the Console UI with <code>pnpm build:web</code> to serve the shadcn/ui dashboard at <code>/_telefs/</code>.</p></body></html>`,
+    );
+  });
+
+  // 4. Plain browser visit to "/" without S3 auth -> redirect smoothly to Console UI!
+  app.get("/", async (c) => {
+    if (isBrowserNavigation(c.req.raw) && !hasS3Auth(c.req.raw)) {
+      return c.redirect("/_telefs/", 302);
+    }
+    return await s3Handler(c);
+  });
+
+  // 5. Everything else -> Full S3-Compatible Data Plane!
+  app.all("*", (c) => s3Handler(c));
+
+  return { app, auth, engine };
+}

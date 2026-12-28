@@ -1,0 +1,24 @@
+{
+  "name": "@telefs/server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "bun --watch src/index.ts",
+    "start": "bun src/index.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@telefs/contracts": "workspace:*",
+    "@telefs/core": "workspace:*",
+    "drizzle-orm": "^0.45.4",
+    "hono": "^5.0.6",
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.5.0",
+    "@types/node": "^26.6.12",
+    "@types/pg": "^8.15.5",
+    "typescript": "^5.9.3"
+  }
+}

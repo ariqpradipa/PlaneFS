@@ -1,0 +1,437 @@
+// Cloudflare Workers Native Entrypoint (Free Zero-Card, Free + Micro-R2, Free + VPS Processor, AND Paid + Containers!)
+// Utilizes runtime capability detection for D1, SQLite Durable Objects, KV, R2, Queues, Workflows, Containers, Assets & Cache API.
+
+import type { DeploymentProfile } from "@telefs/contracts";
+import {
+  type BetterAuthSecondaryStorage,
+  BotApiTransport,
+  type BotLease,
+  type BotPoolCoordinator,
+  createTelefsApp,
+  type DecryptedBot,
+  type EdgeCacheAdapter,
+  MemoryTelegramTransport,
+  type MicroR2Adapter,
+  RustEngineTransport,
+  sqliteSchema,
+  TelegramFloodWaitError,
+  type TelegramTransport,
+} from "@telefs/core";
+import { drizzle } from "drizzle-orm/d1";
+
+export interface CloudflareWorkerEnv {
+  DB: D1Database;
+  ASSETS?: Fetcher;
+  BOT_COORDINATOR?: DurableObjectNamespace;
+  AUTH_KV?: KVNamespace;
+  R2_MICRO?: R2Bucket;
+  GC_QUEUE?: Queue;
+  TELEFS_ENGINE_CONTAINER?: DurableObjectNamespace;
+  ANALYTICS?: AnalyticsEngineDataset;
+
+  // Required Secrets
+  BETTER_AUTH_SECRET: string;
+  BETTER_AUTH_URL?: string;
+  MASTER_ENCRYPTION_KEY: string;
+
+  // Optional Vars / Secrets
+  S3_REGION?: string;
+  S3_BASE_DOMAINS?: string;
+  TELEFS_PLAN?: "free" | "paid";
+  TELEFS_TRANSPORT_MODE?: "telegram" | "memory";
+  TELEFS_ENGINE_URL?: string;
+  TURNSTILE_SECRET_KEY?: string;
+  TELEGRAM_OIDC_CLIENT_ID?: string;
+  TELEGRAM_OIDC_CLIENT_SECRET?: string;
+  GITHUB_CLIENT_ID?: string;
+  GITHUB_CLIENT_SECRET?: string;
+  GOOGLE_CLIENT_ID?: string;
+  GOOGLE_CLIENT_SECRET?: string;
+  CF_ACCESS_TEAM_DOMAIN?: string;
+  CF_ACCESS_CLIENT_ID?: string;
+  CF_ACCESS_CLIENT_SECRET?: string;
+}
+
+// ============================================================================
+// SQLite-Backed Durable Object (Available on BOTH Cloudflare Free & Paid!)
+// Coordinates Telegram Bot Pool FloodWait token buckets & hibernating live WebSockets.
+// ============================================================================
+export class BotCoordinatorDO implements DurableObject {
+  private readonly state: DurableObjectState;
+  private readonly sql: SqlStorage;
+
+  constructor(state: DurableObjectState) {
+    this.state = state;
+    this.sql = state.storage.sql;
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS bot_state (
+        bot_id TEXT PRIMARY KEY,
+        flood_wait_until INTEGER NOT NULL DEFAULT 0,
+        active_streams INTEGER NOT NULL DEFAULT 0,
+        req_count_window INTEGER NOT NULL DEFAULT 0,
+        window_start INTEGER NOT NULL DEFAULT 0
+      );
+    `);
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+
+    // Hibernating WebSocket upgrade (0 idle GB-s duration cost!)
+    if (url.pathname === "/ws" && request.headers.get("upgrade") === "websocket") {
+      const pair = new WebSocketPair();
+      const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
+      this.state.acceptWebSocket(server);
+      return new Response(null, { status: 101, webSocket: client });
+    }
+
+    if (url.pathname === "/acquire" && request.method === "POST") {
+      const { bots, preferredBotId } = (await request.json()) as {
+        bots: Array<{ id: string; weight: number; floodWaitUntil: number }>;
+        preferredBotId?: string;
+      };
+      const now = Date.now();
+      const rows = this.sql.exec("SELECT * FROM bot_state").toArray() as Array<{
+        bot_id: string;
+        flood_wait_until: number;
+        active_streams: number;
+        req_count_window: number;
+        window_start: number;
+      }>;
+      const stateMap = new Map(rows.map((r) => [r.bot_id, r]));
+
+      const isAvailable = (b: { id: string; floodWaitUntil: number }) => {
+        const st = stateMap.get(b.id);
+        return Math.max(b.floodWaitUntil || 0, Number(st?.flood_wait_until || 0)) <= now;
+      };
+
+      let chosen = preferredBotId ? bots.find((b) => b.id === preferredBotId && isAvailable(b)) : undefined;
+      if (!chosen) {
+        const healthy = bots.filter(isAvailable);
+        if (healthy.length === 0) {
+          const soonest = Math.min(
+            ...bots.map((b) => Math.max(b.floodWaitUntil || 0, Number(stateMap.get(b.id)?.flood_wait_until || 0))),
+          );
+          const retryAfter = Math.max(1, Math.ceil((soonest - now) / 1000));
+          return Response.json({ ok: false, retryAfter }, { status: 429 });
+        }
+        healthy.sort((a, b) => {
+          const sa = stateMap.get(a.id);
+          const sb = stateMap.get(b.id);
+          return Number(sa?.active_streams || 0) / Math.max(1, a.weight) - Number(sb?.active_streams || 0) / Math.max(1, b.weight);
+        });
+        chosen = healthy[0]!;
+      }
+
+      const st = stateMap.get(chosen.id);
+      const resetWindow = !st || now - Number(st.window_start) > 60_000;
+      const nextCount = resetWindow ? 1 : Number(st.req_count_window) + 1;
+      const nextWindowStart = resetWindow ? now : Number(st.window_start);
+
+      this.sql.exec(
+        `INSERT INTO bot_state (bot_id, flood_wait_until, active_streams, req_count_window, window_start)
+         VALUES (?, 0, 1, ?, ?)
+         ON CONFLICT(bot_id) DO UPDATE SET
+           active_streams = active_streams + 1,
+           req_count_window = ?,
+           window_start = ?`,
+        chosen.id,
+        nextCount,
+        nextWindowStart,
+        nextCount,
+        nextWindowStart,
+      );
+
+      return Response.json({ ok: true, botId: chosen.id });
+    }
+
+    if (url.pathname === "/release" && request.method === "POST") {
+      const { botId } = (await request.json()) as { botId: string };
+      this.sql.exec(
+        `UPDATE bot_state SET active_streams = MAX(0, active_streams - 1) WHERE bot_id = ?`,
+        botId,
+      );
+      return Response.json({ ok: true });
+    }
+
+    if (url.pathname === "/floodwait" && request.method === "POST") {
+      const { botId, retryAfterSeconds } = (await request.json()) as { botId: string; retryAfterSeconds: number };
+      const until = Date.now() + Math.max(1, retryAfterSeconds) * 1000;
+      this.sql.exec(
+        `INSERT INTO bot_state (bot_id, flood_wait_until, active_streams, req_count_window, window_start)
+         VALUES (?, ?, 0, 0, ?)
+         ON CONFLICT(bot_id) DO UPDATE SET flood_wait_until = ?`,
+        botId,
+        until,
+        Date.now(),
+        until,
+      );
+      this.broadcast({ type: "bot.floodwait", botId, retryAfterSeconds, until });
+      return Response.json({ ok: true });
+    }
+
+    return new Response("Not Found", { status: 404 });
+  }
+
+  private broadcast(event: Record<string, unknown>) {
+    const msg = JSON.stringify(event);
+    for (const ws of this.state.getWebSockets()) {
+      try {
+        ws.send(msg);
+      } catch {
+        // closed socket
+      }
+    }
+  }
+
+  webSocketMessage(ws: WebSocket, message: string | ArrayBuffer) {
+    if (message === "ping") ws.send("pong");
+  }
+}
+
+class DurableObjectBotCoordinator implements BotPoolCoordinator {
+  constructor(private readonly stub: DurableObjectStub) {}
+
+  async acquireBot(bots: DecryptedBot[], preferredBotId?: string): Promise<BotLease> {
+    if (bots.length === 0) throw new Error("No enabled Telegram bots configured");
+    const resp = await this.stub.fetch("https://do/acquire", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        bots: bots.map((b) => ({ id: b.id, weight: b.weight, floodWaitUntil: b.floodWaitUntil })),
+        preferredBotId,
+      }),
+    });
+    if (resp.status === 429) {
+      const body = (await resp.json()) as { retryAfter?: number };
+      throw new TelegramFloodWaitError(body.retryAfter ?? 5);
+    }
+    const { botId } = (await resp.json()) as { botId: string };
+    const bot = bots.find((b) => b.id === botId) ?? bots[0]!;
+    let released = false;
+    return {
+      bot,
+      release: () => {
+        if (released) return;
+        released = true;
+        void this.stub.fetch("https://do/release", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ botId: bot.id }),
+        });
+      },
+      reportFloodWait: async (retryAfterSeconds: number) => {
+        await this.markFloodWait(bot.id, retryAfterSeconds);
+      },
+    };
+  }
+
+  async markFloodWait(botId: string, retryAfterSeconds: number): Promise<void> {
+    await this.stub.fetch("https://do/floodwait", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ botId, retryAfterSeconds }),
+    });
+  }
+
+  getBotStats(_botId: string) {
+    return { activeStreams: 0, requestsLastMinute: 0, floodWaitUntil: 0 };
+  }
+}
+
+function createR2Adapter(bucket: R2Bucket): MicroR2Adapter {
+  return {
+    async get(key) {
+      const obj = await bucket.get(key);
+      if (!obj) return null;
+      return new Uint8Array(await obj.arrayBuffer());
+    },
+    async put(key, value, customMetadata) {
+      await bucket.put(key, value, { customMetadata });
+    },
+    async delete(keys) {
+      await bucket.delete(keys);
+    },
+  };
+}
+
+function createEdgeCacheAdapter(origin: string): EdgeCacheAdapter {
+  const cache = (caches as unknown as { default?: Cache }).default;
+  return {
+    async get(key) {
+      if (!cache) return null;
+      try {
+        const res = await cache.match(new Request(`${origin}/__telefs_edge_cache__/${key}`));
+        if (!res) return null;
+        return new Uint8Array(await res.arrayBuffer());
+      } catch {
+        return null;
+      }
+    },
+    async put(key, value) {
+      if (!cache) return;
+      try {
+        await cache.put(
+          new Request(`${origin}/__telefs_edge_cache__/${key}`),
+          new Response(value.slice().buffer as ArrayBuffer, {
+            headers: {
+              "cache-control": "public, max-age=31536000, immutable",
+              "content-type": "application/octet-stream",
+            },
+          }),
+        );
+      } catch {
+        // caches.default silently no-ops on *.workers.dev
+      }
+    },
+  };
+}
+
+function createKvSecondaryStorage(kv: KVNamespace): BetterAuthSecondaryStorage {
+  return {
+    async get(key) {
+      return await kv.get(key);
+    },
+    async set(key, value, ttl) {
+      await kv.put(key, value, ttl ? { expirationTtl: Math.max(60, ttl) } : undefined);
+    },
+    async delete(key) {
+      await kv.delete(key);
+    },
+  };
+}
+
+function buildWorkerTelefs(env: CloudflareWorkerEnv, reqOrigin: string, waitUntil?: (p: Promise<unknown>) => void) {
+  const db = drizzle(env.DB, { schema: sqliteSchema.fullSchemaSqlite });
+  const baseURL = (env.BETTER_AUTH_URL || reqOrigin).replace(/\/$/, "");
+  const isPaid = env.TELEFS_PLAN === "paid" || Boolean(env.TELEFS_ENGINE_CONTAINER);
+  const hasR2 = Boolean(env.R2_MICRO);
+  const hasExternalProcessor = Boolean(env.TELEFS_ENGINE_URL);
+
+  const deploymentProfile: DeploymentProfile = isPaid
+    ? "cloudflare-paid"
+    : hasExternalProcessor
+      ? "cloudflare-free-vps"
+      : hasR2
+        ? "cloudflare-free-r2"
+        : "cloudflare-free";
+
+  let transport: TelegramTransport;
+  if (env.TELEFS_TRANSPORT_MODE === "memory") {
+    transport = new MemoryTelegramTransport();
+  } else if (env.TELEFS_ENGINE_URL) {
+    transport = new RustEngineTransport({
+      baseUrl: env.TELEFS_ENGINE_URL,
+      cfAccessClientId: env.CF_ACCESS_CLIENT_ID ?? null,
+      cfAccessClientSecret: env.CF_ACCESS_CLIENT_SECRET ?? null,
+    });
+  } else {
+    transport = new BotApiTransport();
+  }
+
+  const coordinator = env.BOT_COORDINATOR
+    ? new DurableObjectBotCoordinator(env.BOT_COORDINATOR.get(env.BOT_COORDINATOR.idFromName("global")))
+    : undefined;
+
+  // CRITICAL: Only attach KV secondaryStorage on Workers Paid (CF Free KV caps at 1,000 writes/day!)
+  const secondaryStorage = isPaid && env.AUTH_KV ? createKvSecondaryStorage(env.AUTH_KV) : undefined;
+
+  return createTelefsApp({
+    db,
+    dialect: "sqlite",
+    authSchema: sqliteSchema.authSchemaSqlite,
+    baseURL,
+    authSecret: env.BETTER_AUTH_SECRET || "dev-better-auth-secret-change-me-32-chars",
+    masterEncryptionKey: env.MASTER_ENCRYPTION_KEY || "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    s3Region: env.S3_REGION || "us-east-1",
+    s3BaseDomains: (env.S3_BASE_DOMAINS || "").split(",").map((s) => s.trim()).filter(Boolean),
+    deploymentProfile,
+    capabilities: {
+      hasD1: true,
+      hasDurableObjects: Boolean(env.BOT_COORDINATOR),
+      hasKv: Boolean(env.AUTH_KV),
+      hasR2,
+      hasQueues: Boolean(env.GC_QUEUE),
+      hasWorkflows: true,
+      hasContainers: Boolean(env.TELEFS_ENGINE_CONTAINER),
+      hasExternalProcessor,
+      hasTurnstile: Boolean(env.TURNSTILE_SECRET_KEY),
+      hasTelegramOidc: Boolean(env.TELEGRAM_OIDC_CLIENT_ID),
+      hasCfAccess: Boolean(env.CF_ACCESS_TEAM_DOMAIN),
+      maxSingleRequestBytes: 100 * 1024 * 1024, // Cloudflare Free/Pro 100 MB request cap (larger files use S3 Multipart!)
+      recommendedPartSizeBytes: 16 * 1024 * 1024,
+      databaseDialect: "sqlite",
+      transportMode: env.TELEFS_TRANSPORT_MODE === "memory" ? "memory" : "telegram",
+    },
+    transport,
+    coordinator,
+    microR2: env.R2_MICRO ? createR2Adapter(env.R2_MICRO) : undefined,
+    edgeCache: createEdgeCacheAdapter(baseURL),
+    secondaryStorage,
+    passwordAlgorithm: "pbkdf2", // Guaranteed <= 100k iterations in workerd C++ (< 5ms CPU on Free!)
+    waitUntil,
+    turnstileSecretKey: env.TURNSTILE_SECRET_KEY,
+    telegramOidc:
+      env.TELEGRAM_OIDC_CLIENT_ID && env.TELEGRAM_OIDC_CLIENT_SECRET
+        ? { clientId: env.TELEGRAM_OIDC_CLIENT_ID, clientSecret: env.TELEGRAM_OIDC_CLIENT_SECRET }
+        : undefined,
+    githubOAuth:
+      env.GITHUB_CLIENT_ID && env.GITHUB_CLIENT_SECRET
+        ? { clientId: env.GITHUB_CLIENT_ID, clientSecret: env.GITHUB_CLIENT_SECRET }
+        : undefined,
+    googleOAuth:
+      env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET
+        ? { clientId: env.GOOGLE_CLIENT_ID, clientSecret: env.GOOGLE_CLIENT_SECRET }
+        : undefined,
+    cfAccessOidc:
+      env.CF_ACCESS_TEAM_DOMAIN && env.CF_ACCESS_CLIENT_ID && env.CF_ACCESS_CLIENT_SECRET
+        ? {
+            teamDomain: env.CF_ACCESS_TEAM_DOMAIN,
+            clientId: env.CF_ACCESS_CLIENT_ID,
+            clientSecret: env.CF_ACCESS_CLIENT_SECRET,
+          }
+        : undefined,
+    serveConsoleSpa: async (req) => {
+      if (!env.ASSETS) {
+        return new Response("Static assets binding missing. Run `pnpm build:web` before deploying.", { status: 404 });
+      }
+      const url = new URL(req.url);
+      // Assets are built with Vite `base: "/_telefs/"` -> strip /_telefs prefix to match dist/ root
+      const assetPath = url.pathname.replace(/^\/_telefs\/?/, "/");
+      const assetReq = new Request(new URL(assetPath || "/index.html", url.origin), req);
+      const res = await env.ASSETS.fetch(assetReq);
+      if (res.status !== 404) return res;
+      // SPA client-side route fallback to /index.html
+      return await env.ASSETS.fetch(new Request(new URL("/index.html", url.origin), req));
+    },
+  });
+}
+
+export default {
+  async fetch(request: Request, env: CloudflareWorkerEnv, ctx: ExecutionContext): Promise<Response> {
+    const reqOrigin = new URL(request.url).origin;
+    const { app } = buildWorkerTelefs(env, reqOrigin, (p) => ctx.waitUntil(p));
+    return await app.fetch(request, env, ctx);
+  },
+
+  async scheduled(_event: ScheduledEvent, env: CloudflareWorkerEnv, ctx: ExecutionContext): Promise<void> {
+    const { engine } = buildWorkerTelefs(env, env.BETTER_AUTH_URL || "https://telefs.workers.dev", (p) => ctx.waitUntil(p));
+    ctx.waitUntil(engine.runGcSweep(false));
+  },
+
+  async queue(batch: MessageBatch<{ kind: string }>, env: CloudflareWorkerEnv, ctx: ExecutionContext): Promise<void> {
+    const { engine } = buildWorkerTelefs(env, env.BETTER_AUTH_URL || "https://telefs.workers.dev", (p) => ctx.waitUntil(p));
+    for (const msg of batch.messages) {
+      try {
+        if (msg.body?.kind === "gc_chunks") {
+          await engine.runGcSweep(false);
+        } else if (msg.body?.kind === "manifest_snapshot") {
+          await engine.createAndPinTelegramManifestSnapshot();
+        }
+        msg.ack();
+      } catch {
+        msg.retry();
+      }
+    }
+  },
+};
