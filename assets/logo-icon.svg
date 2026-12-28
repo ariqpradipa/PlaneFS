@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="tfs-bg" x1="32" y1="0" x2="32" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#121621"/>
+      <stop offset="100%" stop-color="#09090B"/>
+    </linearGradient>
+    <radialGradient id="tfs-glow" cx="65%" cy="22%" r="65%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="tfs-vault-l" x1="18" y1="25" x2="18" y2="54" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0284C7"/>
+      <stop offset="100%" stop-color="#0369A1"/>
+    </linearGradient>
+    <linearGradient id="tfs-vault-r" x1="35" y1="35" x2="35" y2="54" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0369A1"/>
+      <stop offset="100%" stop-color="#075985"/>
+    </linearGradient>
+    <linearGradient id="tfs-crease-l" x1="53" y1="10" x2="24" y2="43" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0EA5E9"/>
+    </linearGradient>
+    <linearGradient id="tfs-wing-l" x1="32" y1="10" x2="32" y2="33" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#F1F5F9"/>
+    </linearGradient>
+    <linearGradient id="tfs-wing-r" x1="41" y1="10" x2="41" y2="44" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F8FAFC"/>
+      <stop offset="100%" stop-color="#E2E8F0"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="14.5" fill="url(#tfs-bg)"/>
+  <rect width="64" height="64" rx="14.5" fill="url(#tfs-glow)"/>
+  <rect x="0.75" y="0.75" width="62.5" height="62.5" rx="13.75" fill="none" stroke="#FFFFFF" stroke-opacity="0.13" stroke-width="1.5"/>
+  <!-- Storage Vault Isometric Base -->
+  <polygon points="10.8,25.4 23.3,32.4 26.4,42.6 26.4,54.1 10.8,45.2" fill="url(#tfs-vault-l)"/>
+  <polygon points="26.4,42.6 29.2,35.7 44.0,44.0 26.4,54.1" fill="url(#tfs-vault-r)"/>
+  <!-- Aerodynamic Origami Fold -->
+  <polygon points="23.3,32.4 53.5,10.5 26.4,42.6" fill="url(#tfs-crease-l)"/>
+  <polygon points="26.4,42.6 53.5,10.5 29.2,35.7" fill="#0EA5E9"/>
+  <!-- Top & Right Delta Wings -->
+  <polygon points="10.8,25.4 53.5,10.5 23.3,32.4" fill="url(#tfs-wing-l)"/>
+  <polygon points="29.2,35.7 53.5,10.5 44.0,44.0" fill="url(#tfs-wing-r)"/>
+</svg>

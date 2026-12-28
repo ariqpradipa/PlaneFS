@@ -143,10 +143,13 @@ const MIME_MAP: Record<string, string> = {
   ".jpg": "image/jpeg",
   ".webp": "image/webp",
   ".ico": "image/x-icon",
+  ".webmanifest": "application/manifest+json; charset=utf-8",
   ".json": "application/json; charset=utf-8",
   ".woff2": "font/woff2",
   ".woff": "font/woff",
 };
+
+const STATIC_BRAND_EXTS = new Set([".ico", ".svg", ".png", ".jpg", ".webp", ".webmanifest"]);
 
 async function serveConsoleSpa(req: Request): Promise<Response> {
   const url = new URL(req.url);
@@ -164,12 +167,17 @@ async function serveConsoleSpa(req: Request): Promise<Response> {
 
   const ext = path.extname(safeTarget).toLowerCase();
   const isHashedAsset = safeTarget.includes(`${path.sep}assets${path.sep}`);
+  const cacheControl = isHashedAsset
+    ? "public, max-age=31536000, immutable"
+    : STATIC_BRAND_EXTS.has(ext)
+      ? "public, max-age=86400"
+      : "no-cache";
   const file = Bun.file(safeTarget);
   return new Response(file, {
     status: 200,
     headers: {
       "content-type": MIME_MAP[ext] ?? "application/octet-stream",
-      "cache-control": isHashedAsset ? "public, max-age=31536000, immutable" : "no-cache",
+      "cache-control": cacheControl,
     },
   });
 }

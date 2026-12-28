@@ -266,7 +266,25 @@ export function createTelefsApp(opts: TelefsAppOptions) {
     );
   });
 
-  // 4. Plain browser visit to "/" without S3 auth -> redirect smoothly to Console UI!
+  // 4. Root browser icon probes (/favicon.ico, /favicon.svg, /apple-touch-icon.png) without S3 auth -> serve Console icon
+  const ROOT_ICON_MAP: Record<string, string> = {
+    "/favicon.ico": "/_telefs/favicon.ico",
+    "/favicon.svg": "/_telefs/favicon.svg",
+    "/apple-touch-icon.png": "/_telefs/apple-touch-icon.png",
+    "/apple-touch-icon-precomposed.png": "/_telefs/apple-touch-icon.png",
+  };
+  for (const [rootPath, consoleAssetPath] of Object.entries(ROOT_ICON_MAP)) {
+    app.get(rootPath, async (c) => {
+      const url = new URL(c.req.url);
+      if (opts.serveConsoleSpa && !hasS3Auth(c.req.raw) && url.search === "") {
+        const assetUrl = new URL(consoleAssetPath, url.origin);
+        return await opts.serveConsoleSpa(new Request(assetUrl, { method: "GET", headers: c.req.raw.headers }));
+      }
+      return await s3Handler(c);
+    });
+  }
+
+  // 5. Plain browser visit to "/" without S3 auth -> redirect smoothly to Console UI!
   app.get("/", async (c) => {
     if (isBrowserNavigation(c.req.raw) && !hasS3Auth(c.req.raw)) {
       return c.redirect("/_telefs/", 302);
@@ -274,7 +292,7 @@ export function createTelefsApp(opts: TelefsAppOptions) {
     return await s3Handler(c);
   });
 
-  // 5. Everything else -> Full S3-Compatible Data Plane!
+  // 6. Everything else -> Full S3-Compatible Data Plane!
   app.all("*", (c) => s3Handler(c));
 
   return { app, auth, engine };
