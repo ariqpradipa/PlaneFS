@@ -359,6 +359,19 @@ export function applyHttpSecurityHeaders(res: Response, req: Request): void {
         "default-src 'none'; media-src 'self'; img-src 'self' data:; object-src 'self'; style-src 'unsafe-inline'",
       );
     }
+  } else if (path === "/_planefs/dav" || path.startsWith("/_planefs/dav/")) {
+    // Native WebDAV Gateway: allow cross-origin OS/media mounts (Finder, Explorer, Infuse, VLC, Kodi, Zotero),
+    // sandbox GET/HEAD file downloads against script execution, and preserve ETag/304 (no Cache-Control: no-store!).
+    if (!h.has("cross-origin-resource-policy")) h.set("cross-origin-resource-policy", "cross-origin");
+    const method = req.method.toUpperCase();
+    const ct = (h.get("content-type") ?? "").toLowerCase();
+    if (
+      (method === "GET" || method === "HEAD") &&
+      !ct.includes("application/xml") &&
+      !h.has("content-security-policy")
+    ) {
+      h.set("content-security-policy", "sandbox; default-src 'none'");
+    }
   } else if (path.startsWith("/_planefs")) {
     if (!h.has("x-frame-options")) h.set("x-frame-options", "DENY");
     if (!h.has("permissions-policy")) {

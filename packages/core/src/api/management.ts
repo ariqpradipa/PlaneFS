@@ -222,6 +222,15 @@ export function createManagementApi(deps: ManagementApiDeps) {
         authHeaders: ["Authorization: Bearer pfs_mcp_<token>", "x-api-key: pfs_mcp_<token>"],
         tiers: ["instance_admin", "workspace_admin", "member"],
       },
+      "x-planefs-webdav": {
+        endpoint: `${origin}/_planefs/dav/`,
+        rfcCompliance: ["RFC 4918 Class 2", "RFC 4331", "RFC 5397", "RFC 8144"],
+        authMethods: [
+          "HTTP Basic (pfs_dav_* gateway credential)",
+          "HTTP Basic (PFSA* S3 access key)",
+          "Authorization: Bearer pfs_mcp_* / pfs_mgmt_*",
+        ],
+      },
       paths: {
         "/whoami": { get: { summary: "Inspect authenticated identity, tier, workspace roles, and effective permissions" } },
         "/system/status": { get: { summary: "System deployment status, capabilities, and PQC security posture" } },
@@ -253,10 +262,10 @@ export function createManagementApi(deps: ManagementApiDeps) {
         "/admin/audit-logs": { get: { summary: "Instance Admin: list global signed audit logs" } },
         "/admin/audit-logs/verify": { get: { summary: "Instance Admin: cryptographically verify ML-DSA-65 audit hash chain" } },
         "/admin/rotate-kek": { post: { summary: "Instance Admin: rotate PQC ML-KEM-768 KEK" } },
-        "/gateways/summary": { get: { summary: "Deployment-profile-aware availability matrix and counts for FUSE, NFSv4.1, SMB3, and iSCSI gateways" } },
+        "/gateways/summary": { get: { summary: "Deployment-profile-aware availability matrix and counts for FUSE, native WebDAV, NFSv4.1, SMB3, and iSCSI gateways" } },
         "/gateways/credentials": {
-          get: { summary: "List scoped gateway credentials (SMB3 NT-hash, iSCSI Mutual CHAP, NFS mTLS)" },
-          post: { summary: "Create a gateway credential (returns one-time secret(s); wraps NT hash / Mutual CHAP JSON with pfk2)" },
+          get: { summary: "List scoped gateway credentials (WebDAV Basic, SMB3 NT-hash, iSCSI Mutual CHAP, NFS mTLS)" },
+          post: { summary: "Create a gateway credential (returns one-time secret(s); wraps WebDAV verifier / NT hash / Mutual CHAP JSON with pfk2)" },
         },
         "/gateways/credentials/{id}": {
           patch: { summary: "Update gateway credential enabled, readOnly, or allowedCidrs" },
@@ -1769,7 +1778,9 @@ export function createManagementApi(deps: ManagementApiDeps) {
     if (!principal) return c.json({ error: "Unauthorized" }, 401);
     const kindParam = c.req.query("kind");
     const kind: GatewayCredentialKind | undefined =
-      kindParam === "smb" || kindParam === "iscsi_chap" || kindParam === "nfs_mtls" ? kindParam : undefined;
+      kindParam === "webdav" || kindParam === "smb" || kindParam === "iscsi_chap" || kindParam === "nfs_mtls"
+        ? kindParam
+        : undefined;
     const includeRevoked = c.req.query("includeRevoked") === "true";
     const credentials = await listGatewayCredentials(gwDeps, principal, { kind, includeRevoked });
     return c.json({ credentials });

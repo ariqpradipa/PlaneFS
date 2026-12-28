@@ -313,11 +313,16 @@ describe("PlaneFS Multi-Protocol Gateway Control Plane (FUSE, NFSv4.1, SMB3, iSC
     expect(sumRes.status).toBe(200);
     const sum = (await sumRes.json()) as any;
     expect(sum.deploymentProfile).toBe("docker");
-    expect(sum.protocols).toHaveLength(4);
+    expect(sum.protocols).toHaveLength(5);
     const byProto = Object.fromEntries(sum.protocols.map((p: any) => [p.protocol, p]));
     expect(byProto.fuse.supported).toBe("client_side");
     expect(byProto.fuse.requiresVpsOrDocker).toBe(false);
     expect(byProto.fuse.defaultPort).toBeNull();
+    expect(byProto.webdav.supported).toBe("native");
+    expect(byProto.webdav.requiresVpsOrDocker).toBe(false);
+    expect(byProto.webdav.requiresLocalNvmeWal).toBe(false);
+    expect(byProto.webdav.defaultPort).toBe(443);
+    expect(byProto.webdav.transportHint).toBe("HTTPS (/_planefs/dav/*)");
     expect(byProto.nfs.supported).toBe("native");
     expect(byProto.nfs.defaultPort).toBe(2049);
     expect(byProto.smb.supported).toBe("native");
@@ -377,6 +382,9 @@ describe("PlaneFS Multi-Protocol Gateway Control Plane (FUSE, NFSv4.1, SMB3, iSC
       expect(cfSum.deploymentProfile).toBe("cloudflare-free");
       const cfMap = Object.fromEntries(cfSum.protocols.map((p: any) => [p.protocol, p]));
       expect(cfMap.fuse.supported).toBe("client_side");
+      expect(cfMap.webdav.supported).toBe("native");
+      expect(cfMap.webdav.requiresVpsOrDocker).toBe(false);
+      expect(cfMap.webdav.defaultPort).toBe(443);
       expect(cfMap.nfs.supported).toBe("requires_vps_or_docker");
       expect(cfMap.smb.supported).toBe("requires_vps_or_docker");
       expect(cfMap.iscsi.supported).toBe("requires_vps_or_docker");
@@ -865,7 +873,7 @@ describe("PlaneFS Multi-Protocol Gateway Control Plane (FUSE, NFSv4.1, SMB3, iSC
       arguments: {},
     });
     expect(carolSummary.body.result.isError).toBe(false);
-    expect(carolSummary.body.result.structuredContent.protocols).toHaveLength(4);
+    expect(carolSummary.body.result.structuredContent.protocols).toHaveLength(5);
 
     // Carol gets -32003 Forbidden if calling mutating or admin gateway tools directly!
     for (const blockedTool of [

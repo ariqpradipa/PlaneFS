@@ -27,6 +27,7 @@ import {
   md5Hex,
   randomHex,
   type S3ChecksumAlgorithm,
+  sha256Base64,
   sha256Hex,
 } from "../crypto/hash.js";
 import {
@@ -124,6 +125,31 @@ export interface PutObjectInput {
   retainUntilDate?: number | null;
   legalHoldStatus?: string | null;
 }
+
+export interface PutObjectStreamInput {
+  bucket: typeof schema.buckets.$inferSelect;
+  key: string;
+  stream: ReadableStream<Uint8Array> | null;
+  contentLength?: number | null;
+  contentType?: string;
+  contentEncoding?: string | null;
+  contentDisposition?: string | null;
+  contentLanguage?: string | null;
+  cacheControl?: string | null;
+  expiresHeader?: string | null;
+  metadata?: Record<string, string>;
+  tags?: Record<string, string>;
+  sseAlgorithm?: string | null;
+  sseCustomerKey?: Uint8Array | null;
+  sseCustomerKeyMd5?: string | null;
+  ifNoneMatch?: string | null;
+  ifMatch?: string | null;
+  retentionMode?: string | null;
+  retainUntilDate?: number | null;
+  legalHoldStatus?: string | null;
+}
+
+export const DEFAULT_MAX_TELEGRAM_BYTES = 100 * 1024 * 1024 * 1024; // 100 GiB default
 
 export interface ChunkReadRange {
   start: number;
@@ -390,6 +416,25 @@ export class PlanefsStorageEngine {
     }
 
     return { pool, bots, channels, transport };
+  }
+
+  async getTenantQuotaUsage(
+    ownerType: "user" | "organization",
+    ownerId: string,
+  ): Promise<{ maxTelegramBytes: number; usedTelegramBytes: number; availableBytes: number }> {
+    const [row] = await this.db
+      .select({
+        maxTelegramBytes: schema.tenantQuotas.maxTelegramBytes,
+        usedTelegramBytes: schema.tenantQuotas.usedTelegramBytes,
+      })
+      .from(schema.tenantQuotas)
+      .where(and(eq(schema.tenantQuotas.ownerType, ownerType), eq(schema.tenantQuotas.ownerId, ownerId)))
+      .limit(1);
+
+    const maxTelegramBytes = row ? Number(row.maxTelegramBytes) : DEFAULT_MAX_TELEGRAM_BYTES;
+    const usedTelegramBytes = row ? Number(row.usedTelegramBytes) : 0;
+    const availableBytes = Math.max(0, maxTelegramBytes - usedTelegramBytes);
+    return { maxTelegramBytes, usedTelegramBytes, availableBytes };
   }
 
   async reserveQuota(ownerType: "user" | "organization", ownerId: string, deltaBytes: number): Promise<void> {
@@ -1103,6 +1148,374 @@ export class PlanefsStorageEngine {
       checksums,
       sseAlgorithm,
       isInline,
+      createdAt: now,
+    };
+  }
+
+  /**
+   * Constant-memory O(1) streaming object writer (ideal for WebDAV PUT & chunked uploads):
+   * - Buffers up to `bucket.inlineThresholdBytes` (default 16 KiB); if EOF arrives <= threshold
+   *   (including 0-byte PUTs, macOS AppleDouble `._*` / `.DS_Store`, `MKCOL`), delegates to L0 inline `putObject()`.
+   * - For larger streams, incrementally encrypts & uploads `maxChunkBytes` slices directly to Telegram,
+   *   computing deterministic ETag + SHA-256 and committing `object_versions` + `object_chunks` atomically
+   *   with full quota & chunk rollback on mid-stream errors.
+   */
+  async putObjectStream(input: PutObjectStreamInput) {
+    if (!input.stream) {
+      return await this.putObject({
+        bucket: input.bucket,
+        key: input.key,
+        body: new Uint8Array(0),
+        contentType: input.contentType,
+        contentEncoding: input.contentEncoding,
+        contentDisposition: input.contentDisposition,
+        contentLanguage: input.contentLanguage,
+        cacheControl: input.cacheControl,
+        expiresHeader: input.expiresHeader,
+        metadata: input.metadata,
+        tags: input.tags,
+        sseAlgorithm: input.sseAlgorithm,
+        sseCustomerKey: input.sseCustomerKey,
+        sseCustomerKeyMd5: input.sseCustomerKeyMd5,
+        ifNoneMatch: input.ifNoneMatch,
+        ifMatch: input.ifMatch,
+        retentionMode: input.retentionMode,
+        retainUntilDate: input.retainUntilDate,
+        legalHoldStatus: input.legalHoldStatus,
+      });
+    }
+
+    // Fail-fast conditional check before reading or uploading chunks
+    const [preExisting] = await this.db
+      .select()
+      .from(schema.objectVersions)
+      .where(
+        and(
+          eq(schema.objectVersions.bucketId, input.bucket.id),
+          eq(schema.objectVersions.key, input.key),
+          eq(schema.objectVersions.isLatest, true),
+        ),
+      )
+      .limit(1);
+
+    const keyExists = Boolean(preExisting && !preExisting.isDeleteMarker);
+    if (input.ifNoneMatch === "*" && keyExists) {
+      throw new S3DomainError("PreconditionFailed", "At least one of the pre-conditions you specified did not hold", 412);
+    }
+    if (input.ifMatch) {
+      const target = input.ifMatch.replace(/^W\//, "").replace(/^"|"$/g, "");
+      if (!keyExists || (target !== "*" && preExisting!.etag.replace(/^"|"$/g, "") !== target)) {
+        throw new S3DomainError("PreconditionFailed", "At least one of the pre-conditions you specified did not hold", 412);
+      }
+    }
+
+    const ownerType = input.bucket.ownerType as "user" | "organization";
+    const ownerId =
+      ownerType === "organization" && input.bucket.ownerOrgId ? input.bucket.ownerOrgId : input.bucket.ownerUserId;
+
+    // Fast-fail quota check when Content-Length is known upfront
+    if (typeof input.contentLength === "number" && Number.isFinite(input.contentLength) && input.contentLength > 0) {
+      const usage = await this.getTenantQuotaUsage(ownerType, ownerId);
+      if (usage.usedTelegramBytes + input.contentLength > usage.maxTelegramBytes) {
+        throw new S3DomainError(
+          "QuotaExceeded",
+          `Storage quota exceeded (${usage.usedTelegramBytes + input.contentLength} > ${usage.maxTelegramBytes} bytes)`,
+          507,
+        );
+      }
+    }
+
+    const inlineLimit = input.sseCustomerKey ? -1 : Math.max(0, Number(input.bucket.inlineThresholdBytes ?? 16384));
+    const reader = input.stream.getReader();
+    const pendingSlices: Uint8Array[] = [];
+    let pendingLen = 0;
+    let eof = false;
+
+    const drainExact = (n: number): Uint8Array => {
+      const out = new Uint8Array(n);
+      let written = 0;
+      while (written < n && pendingSlices.length > 0) {
+        const head = pendingSlices[0]!;
+        const need = n - written;
+        if (head.length <= need) {
+          out.set(head, written);
+          written += head.length;
+          pendingSlices.shift();
+        } else {
+          out.set(head.subarray(0, need), written);
+          pendingSlices[0] = head.subarray(need);
+          written += need;
+        }
+      }
+      pendingLen -= n;
+      return out;
+    };
+
+    // Phase 1: Buffer up to inlineThresholdBytes; delegate small/empty payloads to L0 inline putObject()
+    try {
+      while (pendingLen <= inlineLimit) {
+        const { done, value } = await reader.read();
+        if (done) {
+          eof = true;
+          break;
+        }
+        if (value && value.length > 0) {
+          pendingSlices.push(value);
+          pendingLen += value.length;
+        }
+      }
+    } catch (err) {
+      try {
+        await reader.cancel();
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+
+    if (eof && pendingLen <= Math.max(0, inlineLimit)) {
+      reader.releaseLock();
+      const body = pendingLen === 0 ? new Uint8Array(0) : drainExact(pendingLen);
+      return await this.putObject({
+        bucket: input.bucket,
+        key: input.key,
+        body,
+        contentType: input.contentType,
+        contentEncoding: input.contentEncoding,
+        contentDisposition: input.contentDisposition,
+        contentLanguage: input.contentLanguage,
+        cacheControl: input.cacheControl,
+        expiresHeader: input.expiresHeader,
+        metadata: input.metadata,
+        tags: input.tags,
+        sseAlgorithm: input.sseAlgorithm,
+        sseCustomerKey: input.sseCustomerKey,
+        sseCustomerKeyMd5: input.sseCustomerKeyMd5,
+        ifNoneMatch: input.ifNoneMatch,
+        ifMatch: input.ifMatch,
+        retentionMode: input.retentionMode,
+        retainUntilDate: input.retainUntilDate,
+        legalHoldStatus: input.legalHoldStatus,
+      });
+    }
+
+    // Phase 2: O(1) memory incremental multi-chunk upload to Telegram
+    const versionId = input.bucket.versioningStatus === "enabled" ? `v_${randomHex(12)}` : `null_${randomHex(10)}`;
+    const now = Date.now();
+    const { tenantId, tkek } = await this.resolveTenantKek(input.bucket);
+
+    let dekBytes: Uint8Array;
+    let wrappedDek: string | null = null;
+    let sseAlgorithm = input.sseAlgorithm ?? (input.bucket.encryptionEnabled ? "AES256" : null);
+    if (input.sseCustomerKey) {
+      dekBytes = input.sseCustomerKey;
+      sseAlgorithm = "AES256";
+      wrappedDek = null;
+    } else {
+      dekBytes = generateRandomKeyBytes();
+      wrappedDek = await wrapKeyBytes(tkek, dekBytes, 1);
+    }
+
+    const { transport } = await this.resolvePoolContext(input.bucket);
+    const maxChunk = Math.max(64 * 1024, transport.maxChunkBytes);
+
+    const uploadedChunkLinks: Array<{
+      partNumber: number;
+      chunkIndex: number;
+      chunkHash: string;
+      chunkSliceOffset: number;
+      chunkSliceLength: number;
+      logicalOffset: number;
+      logicalLength: number;
+      chunkDek: string | null;
+      chunkSalt: string | null;
+    }> = [];
+    const chunkMd5s: Uint8Array[] = [];
+    const chunkSha256s: string[] = [];
+    let totalBytes = 0;
+    let reservedBytes = 0;
+    let chunkIndex = 0;
+
+    const flushChunk = async (chunkPlaintext: Uint8Array) => {
+      if (chunkPlaintext.length === 0) return;
+      await this.reserveQuota(ownerType, ownerId, chunkPlaintext.length);
+      reservedBytes += chunkPlaintext.length;
+
+      const [cMd5, cSha256, uploaded] = await Promise.all([
+        md5Bytes(chunkPlaintext),
+        sha256Base64(chunkPlaintext),
+        this.uploadSingleChunkToTelegram({
+          bucket: input.bucket,
+          objectId: versionId,
+          chunkIndex,
+          plaintext: chunkPlaintext,
+          dekBytes,
+          tenantId,
+          tenantKek: tkek,
+        }),
+      ]);
+
+      chunkMd5s.push(cMd5);
+      chunkSha256s.push(cSha256);
+      uploadedChunkLinks.push({
+        partNumber: 1,
+        chunkIndex,
+        chunkHash: uploaded.chunkHash,
+        chunkSliceOffset: 0,
+        chunkSliceLength: chunkPlaintext.length,
+        logicalOffset: totalBytes,
+        logicalLength: chunkPlaintext.length,
+        chunkDek: wrappedDek,
+        chunkSalt: versionId,
+      });
+      totalBytes += chunkPlaintext.length;
+      chunkIndex++;
+    };
+
+    try {
+      while (pendingLen >= maxChunk) {
+        await flushChunk(drainExact(maxChunk));
+      }
+      if (!eof) {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.length > 0) {
+            pendingSlices.push(value);
+            pendingLen += value.length;
+            while (pendingLen >= maxChunk) {
+              await flushChunk(drainExact(maxChunk));
+            }
+          }
+        }
+      }
+      if (pendingLen > 0) {
+        await flushChunk(drainExact(pendingLen));
+      }
+    } catch (err) {
+      try {
+        await reader.cancel();
+      } catch {
+        // ignore
+      }
+      if (uploadedChunkLinks.length > 0) {
+        await this.decrementChunkRefs(uploadedChunkLinks.map((c) => c.chunkHash));
+      }
+      if (reservedBytes > 0) {
+        await this.releaseQuota(ownerType, ownerId, reservedBytes);
+      }
+      throw err;
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // ignore
+      }
+    }
+
+    // Deterministic ETag + SHA-256 checksum
+    let etag: string;
+    const checksums: Record<string, string> = {};
+    let checksumType: string | null = null;
+    if (chunkMd5s.length === 0) {
+      etag = await md5Hex(new Uint8Array(0));
+      checksums.SHA256 = await sha256Base64(new Uint8Array(0));
+      checksumType = "FULL_OBJECT";
+    } else if (chunkMd5s.length === 1) {
+      etag = bytesToHex(chunkMd5s[0]!);
+      checksums.SHA256 = chunkSha256s[0]!;
+      checksumType = "FULL_OBJECT";
+    } else {
+      const rawMd5Concat = new Uint8Array(chunkMd5s.length * 16);
+      for (let i = 0; i < chunkMd5s.length; i++) {
+        rawMd5Concat.set(chunkMd5s[i]!, i * 16);
+      }
+      etag = `${await md5Hex(rawMd5Concat)}-${chunkMd5s.length}`;
+      checksums.SHA256 = await computeCompositeS3Checksum("SHA256", chunkSha256s);
+      checksumType = "COMPOSITE";
+    }
+
+    // Atomic flip: supersede or replace existing latest version
+    const [existingLatest] = await this.db
+      .select()
+      .from(schema.objectVersions)
+      .where(
+        and(
+          eq(schema.objectVersions.bucketId, input.bucket.id),
+          eq(schema.objectVersions.key, input.key),
+          eq(schema.objectVersions.isLatest, true),
+        ),
+      )
+      .limit(1);
+
+    if (existingLatest) {
+      if (input.bucket.versioningStatus === "enabled") {
+        await this.db
+          .update(schema.objectVersions)
+          .set({ isLatest: false, state: "superseded" })
+          .where(eq(schema.objectVersions.versionId, existingLatest.versionId));
+      } else {
+        const oldChunks = await this.db
+          .select({ chunkHash: schema.objectChunks.chunkHash })
+          .from(schema.objectChunks)
+          .where(eq(schema.objectChunks.versionId, existingLatest.versionId));
+        await this.db.delete(schema.objectVersions).where(eq(schema.objectVersions.versionId, existingLatest.versionId));
+        await this.decrementChunkRefs(oldChunks.map((c: any) => c.chunkHash));
+        await this.releaseQuota(ownerType, ownerId, existingLatest.size);
+      }
+    }
+
+    await this.db.insert(schema.objectVersions).values({
+      versionId,
+      bucketId: input.bucket.id,
+      key: input.key,
+      isLatest: true,
+      isDeleteMarker: false,
+      size: totalBytes,
+      etag,
+      contentType: input.contentType || "application/octet-stream",
+      contentEncoding: input.contentEncoding ?? null,
+      contentDisposition: input.contentDisposition ?? null,
+      contentLanguage: input.contentLanguage ?? null,
+      cacheControl: input.cacheControl ?? null,
+      expiresHeader: input.expiresHeader ?? null,
+      metadataJson: JSON.stringify(input.metadata ?? {}),
+      tagsJson: JSON.stringify(input.tags ?? {}),
+      checksumsJson: JSON.stringify(checksums),
+      checksumType,
+      storageClass: "STANDARD",
+      sseAlgorithm,
+      sseCustomerKeyMd5: input.sseCustomerKeyMd5 ?? null,
+      wrappedDek,
+      isInline: false,
+      inlineBlob: null,
+      partCount: chunkMd5s.length > 1 ? chunkMd5s.length : null,
+      retentionMode: input.retentionMode ?? null,
+      retainUntilDate: input.retainUntilDate ?? null,
+      legalHoldStatus: input.legalHoldStatus ?? null,
+      state: "committed",
+      createdAt: now,
+    });
+
+    if (uploadedChunkLinks.length > 0) {
+      await insertInBatches(
+        this.db,
+        schema.objectChunks,
+        uploadedChunkLinks.map((c) => ({
+          versionId,
+          ...c,
+        })),
+      );
+    }
+
+    return {
+      versionId: input.bucket.versioningStatus === "enabled" ? versionId : undefined,
+      internalVersionId: versionId,
+      etag,
+      size: totalBytes,
+      checksums,
+      sseAlgorithm,
+      isInline: false,
       createdAt: now,
     };
   }

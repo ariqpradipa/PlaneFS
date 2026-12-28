@@ -539,6 +539,27 @@ export const posixInodes = pgTable(
   ],
 );
 
+export const webdavLocks = pgTable(
+  "webdav_locks",
+  {
+    token: text("token").primaryKey(),
+    bucketId: text("bucket_id")
+      .notNull()
+      .references(() => buckets.id, { onDelete: "cascade" }),
+    path: text("path").notNull(),
+    scope: text("scope").notNull().default("exclusive"),
+    depth: text("depth").notNull().default("0"),
+    ownerXml: text("owner_xml"),
+    principalId: text("principal_id").notNull(),
+    expiresAt: bigint("expires_at", { mode: "number" }).notNull(),
+    createdAt: bigint("created_at", { mode: "number" }).notNull(),
+  },
+  (t) => [
+    index("webdav_locks_bucket_path_idx").on(t.bucketId, t.path),
+    index("webdav_locks_expires_idx").on(t.expiresAt),
+  ],
+);
+
 export const authSchemaPg = {
   user,
   session,
@@ -573,4 +594,5 @@ export const fullSchemaPg = {
   iscsiLuns,
   iscsiSnapshots,
   posixInodes,
+  webdavLocks,
 };

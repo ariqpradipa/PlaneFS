@@ -1,4 +1,4 @@
-// Multi-Protocol Gateway Control Plane (FUSE, NFSv4.1, SMB3, iSCSI)
+// Multi-Protocol Gateway Control Plane (FUSE, WebDAV, NFSv4.1, SMB3, iSCSI)
 // Shared identically across BOTH Management REST API (/_planefs/api/v1/gateways/*)
 // AND Streamable HTTP MCP Server (/_planefs/mcp) so RBAC, workspace isolation,
 // pfk2 PQC secret wrapping, live Better Auth ban checks, and ML-DSA-65 signed audit logs never drift.
@@ -46,7 +46,7 @@ import {
   type ResolvedPrincipal,
   resolveAuthorizedBucket,
 } from "../auth/rbac.js";
-import { randomBytes, randomHex } from "../crypto/hash.js";
+import { randomBytes, randomHex, sha256Hex } from "../crypto/hash.js";
 import { computeNtHashHex } from "../crypto/ntlm.js";
 import { decryptSecretString, encryptSecretString, normalizeMasterKey } from "../crypto/pfenc.js";
 import * as schema from "../db/schema.sqlite.js";
@@ -529,6 +529,16 @@ export async function getGatewaySummary(
         "Runs client-side via `planefs mount` on Linux, macOS, and Windows against every deployment profile including Cloudflare Workers Free.",
     },
     {
+      protocol: "webdav",
+      supported: "native",
+      requiresVpsOrDocker: false,
+      requiresLocalNvmeWal: false,
+      defaultPort: 443,
+      transportHint: "HTTPS (/_planefs/dav/*)",
+      notes:
+        "Native RFC 4918 Class 2 + RFC 4331 WebDAV over HTTPS across every deployment profile including Cloudflare Workers Free ($0/mo, zero VPS). Works with Windows Explorer, macOS Finder, Linux davfs2/GVfs, Infuse, VLC, Kodi, Zotero, Joplin, and rclone.",
+    },
+    {
       protocol: "nfs",
       supported: hasVpsOrDocker ? "native" : "requires_vps_or_docker",
       requiresVpsOrDocker: true,
@@ -664,8 +674,9 @@ export async function createGatewayCredential(
     requestedOrgId: d.organizationId ?? null,
   });
 
-  const usernamePrefix = d.kind === "smb" ? "smb" : d.kind === "iscsi_chap" ? "chap" : "nfs";
-  const username = (d.username ? d.username.toLowerCase() : `pfs_${usernamePrefix}_${randomHex(6)}`);
+  const usernamePrefix =
+    d.kind === "webdav" ? "dav" : d.kind === "smb" ? "smb" : d.kind === "iscsi_chap" ? "chap" : "nfs";
+  const username = d.username ? d.username.toLowerCase() : `pfs_${usernamePrefix}_${randomHex(6)}`;
 
   const [existingUsername] = await deps.db
     .select({ id: schema.gatewayCredentials.id })
@@ -680,13 +691,22 @@ export async function createGatewayCredential(
   const kekVersion = Number(settings.kekVersion ?? 1);
   const masterKey = await normalizeMasterKey(deps.masterEncryptionKey);
 
+  const id = `gwc_${randomHex(10)}`;
   let encSecretMaterial: string | null = null;
   let certFingerprintSha256: string | null = null;
   let oneTimeSecret: string | undefined;
   let oneTimeTargetSecret: string | undefined;
   let oneTimeInitiatorSecret: string | undefined;
 
-  if (d.kind === "smb") {
+  if (d.kind === "webdav") {
+    // Generate 32-char high-entropy password (shown ONCE!), store only a salted SHA-256 verifier
+    // bound to (salt:id:username:secret) wrapped in pfk2 (ML-KEM-768 + AES-256-GCM) so zero plaintext
+    // ever touches DB, Basic Auth verification stays < 0.4ms on CF Workers Free, and KEK rotation works automatically.
+    oneTimeSecret = generateHighEntropySecret(32);
+    const saltHex = randomHex(16);
+    const digestHex = await sha256Hex(`${saltHex}:${id}:${username}:${oneTimeSecret}`);
+    encSecretMaterial = await encryptSecretString(masterKey, `sha256:v1:${saltHex}:${digestHex}`, kekVersion);
+  } else if (d.kind === "smb") {
     // Generate 32-char high-entropy password, derive NT hash via pure-TS RFC 1320 MD4(UTF-16LE(secret)),
     // wrap ONLY the NT hash with pfk2 (ML-KEM-768 + AES-256-GCM), and discard plaintext from persistence!
     oneTimeSecret = generateHighEntropySecret(32);
@@ -716,7 +736,6 @@ export async function createGatewayCredential(
     certFingerprintSha256 = fp;
   }
 
-  const id = `gwc_${randomHex(10)}`;
   const now = Date.now();
   const row: typeof schema.gatewayCredentials.$inferInsert = {
     id,

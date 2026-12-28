@@ -1156,11 +1156,11 @@ export function createPlanefsMcpRouter(deps: McpServerDeps) {
       execute: async (args, { principal }) => await revokeScopedToken(cpDeps, principal, String(args.tokenId ?? "")),
     },
 
-    // --- MULTI-PROTOCOL GATEWAY TOOLS (FUSE, NFSv4.1, SMB3, iSCSI) ---
+    // --- MULTI-PROTOCOL GATEWAY TOOLS (FUSE, WebDAV, NFSv4.1, SMB3, iSCSI) ---
     {
       name: "planefs_get_gateway_summary",
       description:
-        "Inspect deployment-profile-aware availability matrix (FUSE, NFSv4.1, SMB3, iSCSI) and scoped counts of credentials, NFS exports, iSCSI LUNs, and CoW snapshots.",
+        "Inspect deployment-profile-aware availability matrix (FUSE, native WebDAV, NFSv4.1, SMB3, iSCSI) and scoped counts of credentials, NFS exports, iSCSI LUNs, and CoW snapshots.",
       minTier: "member",
       requiredPermissions: ["gateway:read"],
       idempotent: true,
@@ -1170,21 +1170,21 @@ export function createPlanefsMcpRouter(deps: McpServerDeps) {
     {
       name: "planefs_list_gateway_credentials",
       description:
-        "Workspace Admin+: list scoped SMB3, iSCSI Mutual CHAP, and NFS mTLS gateway credentials (never exposes wrapped secrets or NT hashes).",
+        "Workspace Admin+: list scoped WebDAV, SMB3, iSCSI Mutual CHAP, and NFS mTLS gateway credentials (never exposes wrapped secrets or NT hashes).",
       minTier: "workspace_admin",
       requiredPermissions: ["gateway:read"],
       idempotent: true,
       inputSchema: {
         type: "object",
         properties: {
-          kind: { type: "string", enum: ["smb", "iscsi_chap", "nfs_mtls"] },
+          kind: { type: "string", enum: ["webdav", "smb", "iscsi_chap", "nfs_mtls"] },
           includeRevoked: { type: "boolean", default: false },
         },
       },
       execute: async (args, { principal }) => ({
         credentials: await listGatewayCredentials(gwDeps, principal, {
           kind:
-            args.kind === "smb" || args.kind === "iscsi_chap" || args.kind === "nfs_mtls"
+            args.kind === "webdav" || args.kind === "smb" || args.kind === "iscsi_chap" || args.kind === "nfs_mtls"
               ? args.kind
               : undefined,
           includeRevoked: Boolean(args.includeRevoked),
@@ -1194,7 +1194,7 @@ export function createPlanefsMcpRouter(deps: McpServerDeps) {
     {
       name: "planefs_create_gateway_credential",
       description:
-        "Workspace Admin+: create a scoped SMB3 (pfk2-wrapped NT hash), iSCSI Mutual CHAP, or NFS mTLS gateway credential bound to an authorized bucket.",
+        "Workspace Admin+: create a scoped WebDAV (pfk2-wrapped verifier), SMB3 (pfk2-wrapped NT hash), iSCSI Mutual CHAP, or NFS mTLS gateway credential bound to an authorized bucket.",
       minTier: "workspace_admin",
       requiredPermissions: ["gateway:manage"],
       mutating: true,
@@ -1202,7 +1202,7 @@ export function createPlanefsMcpRouter(deps: McpServerDeps) {
         type: "object",
         required: ["kind", "label", "bucket"],
         properties: {
-          kind: { type: "string", enum: ["smb", "iscsi_chap", "nfs_mtls"] },
+          kind: { type: "string", enum: ["webdav", "smb", "iscsi_chap", "nfs_mtls"] },
           label: { type: "string" },
           username: { type: "string" },
           bucket: { type: "string" },

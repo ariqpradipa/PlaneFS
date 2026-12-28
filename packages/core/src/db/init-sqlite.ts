@@ -607,6 +607,19 @@ export const SQLITE_INIT_STATEMENTS: string[] = [
   )`,
   `CREATE UNIQUE INDEX IF NOT EXISTS posix_inodes_bucket_parent_name_uniq ON posix_inodes(bucket_id, parent_ino, name)`,
   `CREATE INDEX IF NOT EXISTS posix_inodes_bucket_parent_idx ON posix_inodes(bucket_id, parent_ino)`,
+  `CREATE TABLE IF NOT EXISTS webdav_locks (
+    token TEXT PRIMARY KEY NOT NULL,
+    bucket_id TEXT NOT NULL REFERENCES buckets(id) ON DELETE CASCADE,
+    path TEXT NOT NULL,
+    scope TEXT NOT NULL DEFAULT 'exclusive',
+    depth TEXT NOT NULL DEFAULT '0',
+    owner_xml TEXT,
+    principal_id TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS webdav_locks_bucket_path_idx ON webdav_locks(bucket_id, path)`,
+  `CREATE INDEX IF NOT EXISTS webdav_locks_expires_idx ON webdav_locks(expires_at)`,
 ];
 
 export function applySqliteSchemaSync(exec: (sql: string) => void): void {

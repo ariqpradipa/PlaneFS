@@ -694,17 +694,17 @@ export const manifestSnapshots = sqliteTable("manifest_snapshots", {
 });
 
 // ============================================================================
-// Multi-Protocol Gateway Tables (FUSE POSIX, NFSv4.1, SMB3, iSCSI)
+// Multi-Protocol Gateway Tables (FUSE POSIX, WebDAV, NFSv4.1, SMB3, iSCSI)
 // ============================================================================
 
 export const gatewayCredentials = sqliteTable(
   "gateway_credentials",
   {
     id: text("id").primaryKey(),
-    kind: text("kind").notNull(), // "smb" | "iscsi_chap" | "nfs_mtls"
+    kind: text("kind").notNull(), // "webdav" | "smb" | "iscsi_chap" | "nfs_mtls"
     label: text("label").notNull(),
     username: text("username").notNull().unique(),
-    encSecretMaterial: text("enc_secret_material"), // pfk2-wrapped NT hash (smb) or Mutual CHAP JSON (iscsi_chap), null for nfs_mtls
+    encSecretMaterial: text("enc_secret_material"), // pfk2-wrapped verifier (webdav), NT hash (smb), or Mutual CHAP JSON (iscsi_chap), null for nfs_mtls
     certFingerprintSha256: text("cert_fingerprint_sha256"),
     bucket: text("bucket").notNull(),
     prefix: text("prefix").notNull().default("/"),
@@ -837,6 +837,27 @@ export const posixInodes = sqliteTable(
   ],
 );
 
+export const webdavLocks = sqliteTable(
+  "webdav_locks",
+  {
+    token: text("token").primaryKey(),
+    bucketId: text("bucket_id")
+      .notNull()
+      .references(() => buckets.id, { onDelete: "cascade" }),
+    path: text("path").notNull(),
+    scope: text("scope").notNull().default("exclusive"), // "exclusive" | "shared"
+    depth: text("depth").notNull().default("0"), // "0" | "infinity"
+    ownerXml: text("owner_xml"),
+    principalId: text("principal_id").notNull(),
+    expiresAt: integer("expires_at").notNull(),
+    createdAt: integer("created_at").notNull(),
+  },
+  (t) => [
+    index("webdav_locks_bucket_path_idx").on(t.bucketId, t.path),
+    index("webdav_locks_expires_idx").on(t.expiresAt),
+  ],
+);
+
 export const authSchemaSqlite = {
   user,
   session,
@@ -884,4 +905,5 @@ export const fullSchemaSqlite = {
   iscsiLuns,
   iscsiSnapshots,
   posixInodes,
+  webdavLocks,
 };

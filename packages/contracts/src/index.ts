@@ -428,13 +428,13 @@ export interface OverviewMetricsDTO {
 }
 
 // ============================================================================
-// Multi-Protocol Gateway Control Plane (FUSE, NFSv4.1, SMB3, iSCSI)
+// Multi-Protocol Gateway Control Plane (FUSE, WebDAV, NFSv4.1, SMB3, iSCSI)
 // ============================================================================
 
-export const gatewayProtocolKindSchema = z.enum(["fuse", "nfs", "smb", "iscsi"]);
+export const gatewayProtocolKindSchema = z.enum(["fuse", "webdav", "nfs", "smb", "iscsi"]);
 export type GatewayProtocolKind = z.infer<typeof gatewayProtocolKindSchema>;
 
-export const gatewayCredentialKindSchema = z.enum(["smb", "iscsi_chap", "nfs_mtls"]);
+export const gatewayCredentialKindSchema = z.enum(["webdav", "smb", "iscsi_chap", "nfs_mtls"]);
 export type GatewayCredentialKind = z.infer<typeof gatewayCredentialKindSchema>;
 
 export const gatewaySupportLevelSchema = z.enum(["native", "client_side", "requires_vps_or_docker"]);

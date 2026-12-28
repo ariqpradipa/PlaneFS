@@ -14,6 +14,9 @@ import { createS3Handler } from "./s3/router.js";
 import { appendSignedAuditLog, applyHttpSecurityHeaders, isTrustedCsrfOrigin } from "./security/hardening.js";
 import { type EdgeCacheAdapter, type MicroR2Adapter, PlanefsStorageEngine } from "./storage/engine.js";
 import type { BotPoolCoordinator, TelegramTransport } from "./telegram/types.js";
+import { createWebDavRouter, DAV_MOUNT_PREFIX } from "./webdav/router.js";
+import { authenticateWebDavRequest, WEBDAV_WWW_AUTHENTICATE } from "./webdav/auth.js";
+import { buildMultistatusXml, DAV_NS } from "./webdav/xml.js";
 
 export interface PlanefsAppOptions {
   db: any;
@@ -40,6 +43,8 @@ export interface PlanefsAppOptions {
   cfAccessOidc?: { teamDomain: string; clientId: string; clientSecret: string };
   /** Serves /_planefs/* static SPA files & /_planefs/index.html fallback */
   serveConsoleSpa?: (req: Request) => Promise<Response>;
+  /** Allow HTTP Basic Auth on WebDAV over plain non-loopback HTTP (default: false -> 426 Upgrade Required) */
+  allowInsecureWebDavHttp?: boolean;
 }
 
 function isVirtualHostedS3(req: Request, baseDomains: string[]): boolean {
@@ -173,6 +178,16 @@ export function createPlanefsApp(opts: PlanefsAppOptions) {
     capabilities: opts.capabilities,
   });
 
+  const webdavRouter = createWebDavRouter({
+    db: opts.db,
+    auth,
+    engine,
+    masterEncryptionKey: opts.masterEncryptionKey,
+    baseURL: opts.baseURL,
+    deploymentProfile: opts.deploymentProfile,
+    allowInsecureHttp: opts.allowInsecureWebDavHttp,
+  });
+
   const app = new Hono();
 
   // Global Defense-in-Depth HTTP Security Headers (HSTS, CSP, nosniff, X-Frame-Options, Referrer-Policy, no-store on API)
@@ -249,6 +264,98 @@ export function createPlanefsApp(opts: PlanefsAppOptions) {
 
   // 2.6 Enterprise Scoped Streamable HTTP MCP Server (/_planefs/mcp)
   app.route("/_planefs/mcp", mcpRouter);
+
+  // 2.7 Native RFC 4918 Class 2 + RFC 4331 WebDAV Server (/_planefs/dav & /_planefs/dav/* — works on CF Free $0/mo!)
+  // Handle exact /_planefs/dav directly without any auth-stripping 302 redirect!
+  app.route("/_planefs/dav", webdavRouter);
+
+  // 2.8 Windows Explorer WebClient (MiniRedir) root probe compatibility hooks BEFORE SPA & S3 handlers:
+  // MiniRedir probes `OPTIONS /`, `PROPFIND /`, and `OPTIONS /_planefs/` when mapping `/_planefs/dav/`.
+  // S3 CORS preflights (Access-Control-Request-Method) and authenticated S3 requests remain 100% untouched!
+  const buildMiniRedirOptionsResponse = () =>
+    new Response(null, {
+      status: 200,
+      headers: {
+        DAV: "1, 2",
+        "MS-Author-Via": "DAV",
+        Allow: "OPTIONS, PROPFIND",
+        "Accept-Ranges": "bytes",
+        "Content-Length": "0",
+      },
+    });
+
+  app.on("OPTIONS", ["/_planefs", "/_planefs/"], (c) => {
+    if (!c.req.raw.headers.get("access-control-request-method")) {
+      return buildMiniRedirOptionsResponse();
+    }
+    return new Response(null, { status: 204 });
+  });
+
+  app.on("OPTIONS", "/", async (c) => {
+    if (!hasS3Auth(c.req.raw) && !c.req.raw.headers.get("access-control-request-method")) {
+      return buildMiniRedirOptionsResponse();
+    }
+    return await s3Handler(c);
+  });
+
+  app.on("PROPFIND", "/", async (c) => {
+    if (!hasS3Auth(c.req.raw)) {
+      const authRes = await authenticateWebDavRequest({
+        req: c.req.raw,
+        db: opts.db,
+        auth,
+        masterEncryptionKey: opts.masterEncryptionKey,
+        allowInsecureHttp: opts.allowInsecureWebDavHttp,
+      });
+      if (!authRes.ok) {
+        if (authRes.status === 426) {
+          return new Response(authRes.reason, {
+            status: 426,
+            headers: { Upgrade: "TLS/1.2, HTTP/1.1", Connection: "Upgrade" },
+          });
+        }
+        return new Response(authRes.reason, {
+          status: authRes.status,
+          headers: authRes.status === 401 ? { "WWW-Authenticate": WEBDAV_WWW_AUTHENTICATE } : undefined,
+        });
+      }
+      const xml = buildMultistatusXml([
+        {
+          href: "/",
+          propstats: [
+            {
+              status: "HTTP/1.1 200 OK",
+              props: [
+                { ns: DAV_NS, name: "resourcetype", rawXml: "<D:collection/>" },
+                { ns: DAV_NS, name: "displayname", text: "PlaneFS" },
+              ],
+            },
+          ],
+        },
+        {
+          href: `${DAV_MOUNT_PREFIX}/`,
+          propstats: [
+            {
+              status: "HTTP/1.1 200 OK",
+              props: [
+                { ns: DAV_NS, name: "resourcetype", rawXml: "<D:collection/>" },
+                { ns: DAV_NS, name: "displayname", text: "dav" },
+              ],
+            },
+          ],
+        },
+      ]);
+      return new Response(xml, {
+        status: 207,
+        headers: {
+          "content-type": "application/xml; charset=utf-8",
+          DAV: authRes.principal.readOnly ? "1" : "1, 2",
+          "MS-Author-Via": "DAV",
+        },
+      });
+    }
+    return await s3Handler(c);
+  });
 
   // 3. Console SPA (/_planefs & /_planefs/*)
   app.get("/_planefs", async (c) => {

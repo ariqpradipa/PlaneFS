@@ -28,3 +28,8 @@ export * from "./telegram/bot-api.js";
 export * from "./telegram/engine-client.js";
 export * from "./telegram/mock-transport.js";
 export * from "./telegram/types.js";
+export * from "./webdav/auth.js";
+export * from "./webdav/if-header.js";
+export * from "./webdav/locks.js";
+export * from "./webdav/router.js";
+export * from "./webdav/xml.js";
