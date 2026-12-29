@@ -4,6 +4,18 @@ All notable changes to **PlaneFS** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.1] - 2026-12-29
+
+### Added
+- **Telegram Storage Engine Console Overhaul & Full Pool/Bot/Channel Management:**
+  - Added safe **Storage Pool Deletion** (`DELETE /_planefs/api/v1/telegram/pools/:id`, MCP `delete_pool`, and Console UI trash button + confirmation) with guardrails blocking deletion of pools with live chunk replicas (`409`), active migrations (`409`), or the final remaining pool (`400`).
+  - Added **Edit Storage Pool** modal (rename, transport routing, chunk size, default pool promotion), **Edit Bot** modal (label, max concurrency, round-robin weight), **Live `getMe` Bot Health Probe** (`POST /telegram/bots/:id/probe`), **Edit Channel** modal (`PATCH /telegram/channels/:id` for title & role), and **Import Portable Metadata JSON** modal (`FileDropzone` + `ML-DSA-65` signature verification).
+  - Added a 4-card **Fleet KPI strip**, per-pool filtering across **Bot Pool** and **Storage Channels** tabs, **Pool** badge columns, channel **Chunks / Stored** telemetry, one-click Chat ID / SHA-256 copy buttons, inline quick-setup actions on empty pools, and **pool-scoped Cloud `logOut`** so Dual-Pool setups only log out bots in their Local Bot API pool.
+
+### Fixed
+- **Safe Channel Deletion Guardrail:** `DELETE /_planefs/api/v1/telegram/channels/:id` now blocks (`409`) removal if live chunk replicas are still stored in that channel (unless `?force=true`), preventing accidental data stranding.
+- **Rust Clippy Cleanliness & Base UI Select Labels:** Resolved `clippy::unnecessary_lazy_evaluations` in `planefs_mount.rs` under `-D warnings` and added explicit `items` mappings to all Base UI `<Select>` controls on the Telegram Engine page.
+
 ## [0.6.0] - 2026-12-29
 
 ### Added

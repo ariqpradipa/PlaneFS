@@ -116,8 +116,8 @@ jobs:
       - name: Dry-run piped bare-metal installer (prebuilt release & build-from-source)
         run: |
           cat deploy/systemd/install.sh | bash -s -- --profile minimal --domain storage.example.com --proxy caddy --dry-run
-          cat deploy/systemd/install.sh | bash -s -- --profile fullstack --version v0.6.0 --domain storage.example.com --bind-ip 10.66.0.1 --proxy nginx --dry-run
-          cat deploy/systemd/install.sh | bash -s -- --profile minimal --version v0.6.0 --local-bot-api --tg-api-id 12345 --tg-api-hash 0123456789abcdef --chunk-size-mb 64 --domain storage.example.com --proxy caddy --dry-run
+          cat deploy/systemd/install.sh | bash -s -- --profile fullstack --version v0.6.1 --domain storage.example.com --bind-ip 10.66.0.1 --proxy nginx --dry-run
+          cat deploy/systemd/install.sh | bash -s -- --profile minimal --version v0.6.1 --local-bot-api --tg-api-id 12345 --tg-api-hash 0123456789abcdef --chunk-size-mb 64 --domain storage.example.com --proxy caddy --dry-run
           cat deploy/systemd/install.sh | bash -s -- --profile minimal --build-from-source --domain storage.example.com --proxy caddy --dry-run
           cat deploy/systemd/install.sh | bash -s -- --profile fullstack --build-from-source --bind-ip 10.66.0.1 --dry-run
           cat deploy/systemd/uninstall.sh | bash -s -- --help

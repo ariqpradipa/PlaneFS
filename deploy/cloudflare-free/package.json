@@ -1,6 +1,6 @@
 {
   "name": "@planefs/deploy-cloudflare-free",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "private": true,
   "description": "Zero-card 1-click Cloudflare Workers Free ($0/mo) deployment kit for PlaneFS",
   "scripts": {
