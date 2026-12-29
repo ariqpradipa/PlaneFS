@@ -1012,6 +1012,10 @@ PLANEFS_SMB_ENCRYPT=required
 PLANEFS_SMB_PORTS="445 1445"
 PLANEFS_SMB_SYNC_INTERVAL=15
 PLANEFS_SMB_QUIC=0
+PLANEFS_MOUNT_CACHE_MODE=writes
+PLANEFS_MAX_READAHEAD_MB=32
+# Optional cap on uncommitted FUSE/NFS staging bytes on disk (0 = unlimited, e.g. 8589934592 for 8 GiB):
+# PLANEFS_MAX_CACHE_BYTES=0
 EOF
   chown planefs:planefs "$ENV_FILE"
   chmod 0600 "$ENV_FILE"

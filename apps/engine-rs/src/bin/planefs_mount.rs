@@ -80,6 +80,14 @@ struct Args {
     #[arg(long, env = "PLANEFS_CACHE_DIR")]
     cache_dir: Option<PathBuf>,
 
+    /// Maximum uncommitted staging cache bytes on disk (0 = unlimited; returns ENOSPC when exceeded)
+    #[arg(long, env = "PLANEFS_MAX_CACHE_BYTES", default_value_t = 0)]
+    max_cache_bytes: u64,
+
+    /// Maximum in-RAM sequential media read-ahead cache in MiB
+    #[arg(long, env = "PLANEFS_MAX_READAHEAD_MB", default_value_t = 32)]
+    max_readahead_mb: usize,
+
     /// Mount read-only
     #[arg(long, default_value_t = false)]
     read_only: bool,
@@ -163,13 +171,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             base_url: resolved_url,
             bearer_token: resolved_token,
             bucket: args.bucket.clone(),
-            timeout: Duration::from_secs(60),
+            timeout: Duration::from_secs(300),
         })?)
     };
 
     let mut vfs_cfg = VfsConfig::with_staging_dir(&args.bucket, cache_dir.clone());
     vfs_cfg.read_only = args.read_only;
     vfs_cfg.cache_mode = args.cache_mode.into();
+    vfs_cfg.max_staging_bytes = args.max_cache_bytes;
+    vfs_cfg.max_readahead_cache_bytes = args.max_readahead_mb.max(1) * 1024 * 1024;
+    // Clean unmount runs `destroy() -> flush_all()`. Any uncommitted staged files found on startup
+    // belong to an aborted/killed prior mount session and must be cleaned up rather than uploaded truncated.
+    vfs_cfg.discard_uncommitted_on_open = true;
     let vfs = Arc::new(PlaneFsVfs::open(vfs_backend, vfs_cfg)?);
 
     let effective = resolve_backend(args.backend);
@@ -178,6 +191,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         mountpoint = %args.mountpoint.display(),
         backend = ?effective,
         cache_mode = ?args.cache_mode,
+        max_cache_bytes = args.max_cache_bytes,
+        max_readahead_mb = args.max_readahead_mb,
         read_only = args.read_only,
         allow_other = args.allow_other,
         "starting planefs-mount"

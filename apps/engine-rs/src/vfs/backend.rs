@@ -198,6 +198,7 @@ fn read_file_window_zero_padded(file_path: &Path, offset: u64, len: usize) -> Vf
 impl PlaneFsHttpBackend {
     pub fn new(config: PlaneFsHttpBackendConfig) -> VfsResult<Self> {
         let client = Client::builder()
+            .connect_timeout(Duration::from_secs(15))
             .timeout(config.timeout)
             .build()
             .map_err(|e| VfsError::Backend(format!("failed to construct HTTP client: {e}")))?;

@@ -40,6 +40,7 @@ pub const NFS3ERR_EXIST: u32 = 17;
 pub const NFS3ERR_NOTDIR: u32 = 20;
 pub const NFS3ERR_ISDIR: u32 = 21;
 pub const NFS3ERR_INVAL: u32 = 22;
+pub const NFS3ERR_NOSPC: u32 = 28;
 pub const NFS3ERR_ROFS: u32 = 30;
 pub const NFS3ERR_NOTEMPTY: u32 = 66;
 pub const NFS3ERR_STALE: u32 = 70;
@@ -487,6 +488,7 @@ fn map_vfs_err(err: &VfsError) -> u32 {
         VfsError::InvalidHandle => NFS3ERR_BADHANDLE,
         VfsError::StaleHandle => NFS3ERR_STALE,
         VfsError::RateLimited { .. } => NFS3ERR_JUKEBOX,
+        VfsError::NoSpace(_) => NFS3ERR_NOSPC,
         VfsError::Io(_) | VfsError::Backend(_) => NFS3ERR_IO,
     }
 }

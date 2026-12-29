@@ -14,6 +14,9 @@ ExecStart=/usr/bin/env python3 /usr/local/bin/planefs-sync-smb
 Restart=on-failure
 RestartSec=5s
 TimeoutStopSec=30s
+# Keep the supervisor alive if a child `planefs-mount` ever hits OOM so it can immediately
+# close the affected SMB share, lock the mountpoint to 0000, and keep other shares healthy.
+OOMPolicy=continue
 
 LimitNOFILE=65536
 CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER CAP_SETUID CAP_SETGID CAP_KILL

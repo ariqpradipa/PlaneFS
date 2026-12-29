@@ -167,6 +167,7 @@ pub mod native {
             VfsError::InvalidArgument(_) => libc::EINVAL,
             VfsError::InvalidHandle | VfsError::StaleHandle => libc::ESTALE,
             VfsError::RateLimited { .. } => libc::EAGAIN,
+            VfsError::NoSpace(_) => libc::ENOSPC,
             VfsError::Io(_) | VfsError::Backend(_) => libc::EIO,
         }
     }
@@ -546,7 +547,7 @@ pub mod native {
             _lock_owner: u64,
             reply: ReplyEmpty,
         ) {
-            match self.rt.block_on(self.vfs.commit(ino)) {
+            match self.rt.block_on(self.vfs.flush_handle(ino)) {
                 Ok(_) => reply.ok(),
                 Err(e) => reply.error(map_err(e)),
             }

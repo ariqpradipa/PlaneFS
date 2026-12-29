@@ -158,6 +158,8 @@ class Config:
     state_file: str
     mount_bin: str
     cache_mode: str
+    max_cache_bytes: int = 0
+    max_readahead_mb: int = 32
     mount_extra_args: list[str] = field(default_factory=list)
     ca_bundle: str = ""
     disable_xattr_vfs: bool = False
@@ -617,6 +619,25 @@ def unmount_path(mountpoint: str) -> None:
             continue
 
 
+def lock_mountpoint(mountpoint: str, *, dry_run: bool = False) -> None:
+    """Create & lock an unmounted FUSE mountpoint to mode `0000` (fail-closed).
+
+    Root (`CAP_SYS_ADMIN` / `CAP_DAC_OVERRIDE`) mounts FUSE cleanly onto a `0000` directory,
+    and once mounted FUSE presents `0755`. If FUSE dies or unmounts, non-root `smbd` workers
+    receive `EACCES` instead of serving an empty or writable underlying VPS root filesystem.
+    """
+    if dry_run:
+        return
+    try:
+        os.makedirs(mountpoint, mode=0o000, exist_ok=True)
+    except FileExistsError:
+        pass
+    try:
+        os.chmod(mountpoint, 0o000)
+    except OSError as exc:
+        LOG.warning("Failed to chmod 0000 on unmounted mountpoint %s: %s", mountpoint, exc)
+
+
 class SmbSyncDaemon:
     def __init__(self, cfg: Config) -> None:
         self.cfg = cfg
@@ -849,6 +870,12 @@ class SmbSyncDaemon:
 
         cmd.extend(["--cache-mode", self.cfg.cache_mode, "--cache-dir", bucket_cache_dir])
 
+        if self.cfg.max_cache_bytes > 0 and ("--max-cache-bytes" in help_text or not help_text):
+            cmd.extend(["--max-cache-bytes", str(self.cfg.max_cache_bytes)])
+
+        if self.cfg.max_readahead_mb > 0 and ("--max-readahead-mb" in help_text or not help_text):
+            cmd.extend(["--max-readahead-mb", str(self.cfg.max_readahead_mb)])
+
         if "--allow-other" in help_text or not help_text:
             cmd.append("--allow-other")
 
@@ -872,6 +899,8 @@ class SmbSyncDaemon:
         env["PLANEFS_MOUNTPOINT"] = mountpoint
         env["PLANEFS_CACHE_MODE"] = self.cfg.cache_mode
         env["PLANEFS_CACHE_DIR"] = bucket_cache_dir
+        env["PLANEFS_MAX_CACHE_BYTES"] = str(self.cfg.max_cache_bytes)
+        env["PLANEFS_MAX_READAHEAD_MB"] = str(self.cfg.max_readahead_mb)
         if extras.s3_endpoint and not env.get("PLANEFS_S3_ENDPOINT"):
             env["PLANEFS_S3_ENDPOINT"] = extras.s3_endpoint
         if extras.engine_url and not env.get("PLANEFS_ENGINE_URL"):
@@ -882,7 +911,12 @@ class SmbSyncDaemon:
             env["PLANEFS_SECRET_ACCESS_KEY"] = extras.secret_access_key
         return env
 
-    def ensure_bucket_mount(self, bucket: str, extras: BundleExtras) -> None:
+    def ensure_bucket_mount(self, bucket: str, extras: BundleExtras) -> bool:
+        """Ensure the FUSE mount for `bucket` is alive and healthy.
+
+        Returns True iff the mount is verified active and ready for `smbd`, or False on failure/backoff
+        (in which case the underlying mountpoint is locked down to `0000` fail-closed).
+        """
         mount_root_norm = os.path.normpath(self.cfg.mount_root)
         cache_root_norm = os.path.normpath(self.cfg.cache_dir)
         mountpoint = os.path.normpath(os.path.join(mount_root_norm, bucket))
@@ -900,7 +934,7 @@ class SmbSyncDaemon:
             rc = managed.process.poll()
             if rc is None and mountpoint in active_mounts and not is_mount_stale(mountpoint):
                 managed.consecutive_failures = 0
-                return
+                return True
             if rc is not None:
                 LOG.warning(
                     "planefs-mount for bucket %r exited unexpectedly (rc=%d); will respawn",
@@ -909,9 +943,20 @@ class SmbSyncDaemon:
                 )
                 managed.process = None
                 managed.consecutive_failures += 1
+                if not self.cfg.dry_run:
+                    unmount_path(mountpoint)
+                    lock_mountpoint(mountpoint)
             elif is_mount_stale(mountpoint):
                 LOG.warning(
                     "Detected stale FUSE mount at %s for bucket %r; recycling",
+                    mountpoint,
+                    bucket,
+                )
+                self._stop_mount_process(managed)
+                managed.consecutive_failures += 1
+            else:
+                LOG.warning(
+                    "FUSE mount at %s for bucket %r disappeared from /proc/mounts; recycling",
                     mountpoint,
                     bucket,
                 )
@@ -931,18 +976,20 @@ class SmbSyncDaemon:
             backoff = min(60.0, float(2 ** min(managed.consecutive_failures, 6)))
             elapsed = time.monotonic() - managed.last_spawn_monotonic
             if elapsed < backoff:
-                return
+                if not self.cfg.dry_run and mountpoint not in list_active_mounts():
+                    lock_mountpoint(mountpoint)
+                return False
 
         if self.cfg.dry_run:
             cmd = self._build_mount_command(bucket, mountpoint, bucket_cache_dir)
             LOG.info("[dry-run] Would spawn FUSE mount: %s", redact_cmd(cmd))
-            return
+            return True
 
         if mountpoint in active_mounts or is_mount_stale(mountpoint):
             LOG.info("Cleaning up pre-existing/stale FUSE mount at %s", mountpoint)
             unmount_path(mountpoint)
 
-        os.makedirs(mountpoint, mode=0o755, exist_ok=True)
+        lock_mountpoint(mountpoint)
         os.makedirs(bucket_cache_dir, mode=0o750, exist_ok=True)
 
         cmd = self._build_mount_command(bucket, mountpoint, bucket_cache_dir)
@@ -957,7 +1004,7 @@ class SmbSyncDaemon:
         )
 
         # Wait briefly for FUSE mount to appear in /proc/mounts
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + 8.0
         while time.monotonic() < deadline and not self.stop_requested:
             if managed.process.poll() is not None:
                 LOG.error(
@@ -967,12 +1014,23 @@ class SmbSyncDaemon:
                 )
                 managed.consecutive_failures += 1
                 managed.process = None
-                return
-            if mountpoint in list_active_mounts():
+                unmount_path(mountpoint)
+                lock_mountpoint(mountpoint)
+                return False
+            if mountpoint in list_active_mounts() and not is_mount_stale(mountpoint):
                 LOG.info("FUSE mount ready for bucket %r at %s", bucket, mountpoint)
                 managed.consecutive_failures = 0
-                return
+                return True
             time.sleep(0.2)
+
+        LOG.error(
+            "planefs-mount for bucket %r did not mount at %s within startup window; cleaning up",
+            bucket,
+            mountpoint,
+        )
+        self._stop_mount_process(managed)
+        managed.consecutive_failures += 1
+        return False
 
     def _stop_mount_process(self, managed: ManagedMount) -> None:
         if self.cfg.dry_run:
@@ -998,6 +1056,35 @@ class SmbSyncDaemon:
                     pass
         managed.process = None
         unmount_path(managed.mountpoint)
+        lock_mountpoint(managed.mountpoint)
+
+    def _enforce_existing_mounts_fail_closed(self) -> None:
+        """Even if the control-plane sync-bundle fetch fails/times out, tear down any SMB
+        shares whose underlying FUSE mount died so `smbd` never serves the VPS rootfs."""
+        if self.cfg.dry_run or not self.mounts:
+            return
+        active_mounts = list_active_mounts()
+        dead_buckets: set[str] = set()
+        for bucket, managed in list(self.mounts.items()):
+            dead = (
+                managed.process is None
+                or managed.process.poll() is not None
+                or managed.mountpoint not in active_mounts
+                or is_mount_stale(managed.mountpoint)
+            )
+            if dead:
+                LOG.warning(
+                    "Detected dead/stale FUSE mount for bucket %r during offline cycle; locking mountpoint fail-closed",
+                    bucket,
+                )
+                self._stop_mount_process(managed)
+                dead_buckets.add(bucket)
+
+        if not dead_buckets:
+            return
+        for share_name, meta in list(self.managed_shares.items()):
+            if meta.get("bucket") in dead_buckets:
+                self.smbcontrol_close_share(share_name)
 
     def unmount_unused_buckets(self, required_buckets: set[str]) -> None:
         stale_buckets = [b for b in list(self.mounts.keys()) if b not in required_buckets]
@@ -1058,6 +1145,7 @@ class SmbSyncDaemon:
             return
         except Exception as exc:
             LOG.warning("Failed to fetch/parse SMB sync-bundle (keeping existing state): %s", exc)
+            self._enforce_existing_mounts_fail_closed()
             return
 
         credentials, extras = parse_credentials(payload)
@@ -1125,28 +1213,49 @@ class SmbSyncDaemon:
             except Exception as exc:
                 LOG.error("Failed to sync Samba user %r: %s", username, exc)
 
-        # 4. Ensure FUSE mounts are running for every active bucket
+        # 4. Ensure FUSE mounts are running & healthy for every active bucket
+        healthy_buckets: set[str] = set()
         for bucket in sorted(desired_buckets):
             try:
-                self.ensure_bucket_mount(bucket, extras)
+                if self.ensure_bucket_mount(bucket, extras):
+                    healthy_buckets.add(bucket)
             except Exception as exc:
                 LOG.error("Failed to ensure FUSE mount for bucket %r: %s", bucket, exc)
 
+        # Fail-closed: only publish SMB shares whose underlying FUSE mount is verified active;
+        # close any open SMB sessions on shares whose FUSE mount failed so `smbd` never exposes
+        # the empty underlying VPS root filesystem.
+        active_share_specs: list[ShareSpec] = []
+        for spec in share_specs:
+            if spec.bucket in healthy_buckets:
+                active_share_specs.append(spec)
+            else:
+                LOG.warning(
+                    "Withholding SMB share %r while FUSE mount for bucket %r is unhealthy",
+                    spec.name,
+                    spec.bucket,
+                )
+                shares_to_close.add(spec.name)
+
         # 5. Render and atomically replace /etc/samba/shares.conf
         rendered_conf = render_shares_conf(
-            share_specs, disable_xattr_vfs=self.cfg.disable_xattr_vfs
+            active_share_specs, disable_xattr_vfs=self.cfg.disable_xattr_vfs
         )
         conf_changed = False
         if self.cfg.dry_run:
-            LOG.info("[dry-run] Rendered %d share(s) for %s", len(share_specs), self.cfg.shares_conf)
+            LOG.info(
+                "[dry-run] Rendered %d share(s) for %s",
+                len(active_share_specs),
+                self.cfg.shares_conf,
+            )
         else:
             conf_changed = atomic_write_text(self.cfg.shares_conf, rendered_conf, mode=0o644)
 
-        # 6. Reload Samba config BEFORE closing sessions so revoked clients cannot race back in
+        # 6. Reload Samba config BEFORE closing sessions so revoked/unhealthy clients cannot race back in
         if conf_changed or shares_to_close or self.pending_reload:
             self.smbcontrol_reload()
 
-        # 7. Immediately disconnect active sessions on removed/tightened/rotated shares
+        # 7. Immediately disconnect active sessions on removed/tightened/rotated/unhealthy shares
         for share_name in sorted(shares_to_close):
             self.smbcontrol_close_share(share_name)
 
@@ -1155,11 +1264,14 @@ class SmbSyncDaemon:
 
         # 9. Persist reconciled state (never contains plaintext passwords or raw NT hashes)
         self.managed_shares = {
-            spec.name: spec.to_state_dict() for spec in share_specs
+            spec.name: spec.to_state_dict() for spec in active_share_specs
         }
         self._save_state()
 
     def shutdown(self) -> None:
+        # Close active SMB shares before unmounting FUSE so smbd releases open handles cleanly
+        for share_name in sorted(self.managed_shares.keys()):
+            self.smbcontrol_close_share(share_name)
         for bucket, managed in list(self.mounts.items()):
             LOG.info("Stopping FUSE mount for bucket %r (%s)", bucket, managed.mountpoint)
             self._stop_mount_process(managed)
@@ -1209,11 +1321,23 @@ def load_config(argv: list[str] | None = None) -> Config:
     except ValueError:
         sync_interval = 15.0
 
-    timeout_raw = os.environ.get("PLANEFS_SMB_HTTP_TIMEOUT", "15").strip() or "15"
+    timeout_raw = os.environ.get("PLANEFS_SMB_HTTP_TIMEOUT", "30").strip() or "30"
     try:
         http_timeout = max(2.0, float(timeout_raw))
     except ValueError:
-        http_timeout = 15.0
+        http_timeout = 30.0
+
+    max_cache_raw = os.environ.get("PLANEFS_MAX_CACHE_BYTES", "0").strip() or "0"
+    try:
+        max_cache_bytes = max(0, int(max_cache_raw))
+    except ValueError:
+        max_cache_bytes = 0
+
+    max_readahead_raw = os.environ.get("PLANEFS_MAX_READAHEAD_MB", "32").strip() or "32"
+    try:
+        max_readahead_mb = max(1, int(max_readahead_raw))
+    except ValueError:
+        max_readahead_mb = 32
 
     extra_raw = os.environ.get("PLANEFS_MOUNT_EXTRA_ARGS", "").strip()
     extra_args = shlex.split(extra_raw) if extra_raw else []
@@ -1231,7 +1355,9 @@ def load_config(argv: list[str] | None = None) -> Config:
             "PLANEFS_SMB_STATE_FILE", "/var/lib/samba/planefs-sync-state.json"
         ).strip(),
         mount_bin=os.environ.get("PLANEFS_MOUNT_BIN", "/usr/local/bin/planefs-mount").strip(),
-        cache_mode=os.environ.get("PLANEFS_MOUNT_CACHE_MODE", "full").strip() or "full",
+        cache_mode=os.environ.get("PLANEFS_MOUNT_CACHE_MODE", "writes").strip() or "writes",
+        max_cache_bytes=max_cache_bytes,
+        max_readahead_mb=max_readahead_mb,
         mount_extra_args=extra_args,
         ca_bundle=os.environ.get("PLANEFS_SMB_CA_BUNDLE", "").strip(),
         disable_xattr_vfs=os.environ.get("PLANEFS_SMB_DISABLE_XATTR_VFS", "").strip().lower()

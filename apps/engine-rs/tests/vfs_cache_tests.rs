@@ -591,3 +591,263 @@ async fn concurrent_commit_rename_truncate_remove_and_rmdir_leave_zero_zombie_ob
         Bytes::from_static(b"AAAAAAAAAA_CCCCCCCCCC")
     );
 }
+
+#[test]
+fn wal_write_meta_avoids_disk_amplification_and_streams_legacy_and_oversized_records() {
+    let tmp = TempDir::new().unwrap();
+    let mut cache = SparseWriteBackCache::open(tmp.path()).unwrap();
+
+    // 1. Write 8 MiB in 128 KiB chunks (64 writes) -> wal.log stays tiny (< 16 KiB) with zero 2x disk amplification!
+    let chunk_128k = vec![0xABu8; 128 * 1024];
+    for i in 0..64u64 {
+        cache
+            .stage_write(10, "tv/episode.mkv", 0, i * 128 * 1024, &chunk_128k, false)
+            .unwrap();
+    }
+    cache.sync_wal().unwrap();
+
+    let wal_path = cache.wal_path().to_path_buf();
+    let wal_len = std::fs::metadata(&wal_path).unwrap().len();
+    assert!(
+        wal_len < 16 * 1024,
+        "metadata-only WAL must stay tiny (< 16 KiB) for 8 MiB write, got {wal_len} bytes"
+    );
+    assert_eq!(cache.total_staged_bytes(), 8 * 1024 * 1024);
+
+    // Plant an orphan stage file AND append a corrupt oversized 3.14 GB record header at WAL tail
+    // (reproducing v0.4.2 SIGABRT startup crash loop: 3_135_862_182 bytes).
+    let orphan_stage = tmp.path().join("objs").join("999.stage");
+    std::fs::write(&orphan_stage, b"orphaned-crash-bytes").unwrap();
+    drop(cache);
+    {
+        let mut f = OpenOptions::new().append(true).open(&wal_path).unwrap();
+        let bogus_len: u32 = 3_135_862_182;
+        f.write_all(&bogus_len.to_le_bytes()).unwrap();
+        f.write_all(&0xCAFE_BABEu32.to_le_bytes()).unwrap();
+        f.sync_data().unwrap();
+    }
+
+    // Reopen via streaming BufReader: zero OOM, truncates corrupt 8-byte tail, sweeps orphan, recovers all 8 MiB!
+    let recovered = SparseWriteBackCache::open(tmp.path()).unwrap();
+    assert_eq!(recovered.recovery_stats().replayed_records, 64);
+    assert_eq!(recovered.recovery_stats().truncated_tail_bytes, 8);
+    assert_eq!(recovered.recovery_stats().cleaned_orphan_stage_files, 1);
+    assert!(!orphan_stage.exists());
+    let rec_10 = recovered.get_staged(10).expect("inode 10 recovered");
+    assert!(!rec_10.write_failed);
+    assert_eq!(rec_10.logical_size, 8 * 1024 * 1024);
+    assert_eq!(
+        recovered.read_staged_slice(10, 7 * 1024 * 1024, 16).unwrap().as_ref(),
+        &[0xABu8; 16]
+    );
+    drop(recovered);
+
+    // 2. Verify backward-compatible streaming replay of legacy WalOp::Write (= 1) inline payload records!
+    let legacy_dir = TempDir::new().unwrap();
+    let legacy_wal = legacy_dir.path().join("wal.log");
+    {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&legacy_wal)
+            .unwrap();
+        f.write_all(b"PFWAL001").unwrap();
+        let path_bytes = b"legacy/file.bin";
+        let payload = b"LEGACY-INLINE-WAL-DATA";
+        let mut body = Vec::new();
+        body.push(1u8); // Legacy WalOp::Write
+        body.extend_from_slice(&42u64.to_le_bytes());
+        body.extend_from_slice(&0u64.to_le_bytes());
+        body.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        body.extend_from_slice(&(path_bytes.len() as u16).to_le_bytes());
+        body.extend_from_slice(path_bytes);
+        body.extend_from_slice(payload);
+        let crc = crc32c::crc32c(&body);
+        f.write_all(&(body.len() as u32).to_le_bytes()).unwrap();
+        f.write_all(&crc.to_le_bytes()).unwrap();
+        f.write_all(&body).unwrap();
+        f.sync_data().unwrap();
+    }
+    let legacy_cache = SparseWriteBackCache::open(legacy_dir.path()).unwrap();
+    assert_eq!(legacy_cache.recovery_stats().replayed_records, 1);
+    assert_eq!(
+        legacy_cache.materialize_bytes(42, None).unwrap().as_ref(),
+        b"LEGACY-INLINE-WAL-DATA"
+    );
+}
+
+#[tokio::test]
+async fn streaming_patch_object_and_otrunc_avoid_oom_materialization() {
+    let tmp = TempDir::new().unwrap();
+    let backend = Arc::new(MemoryVfsBackend::new());
+
+    // Pre-populate a 10 MiB existing remote file
+    let ten_mib = 10 * 1024 * 1024usize;
+    let initial = vec![0x11u8; ten_mib];
+    backend.put_sync("movies/show.mkv", initial);
+
+    let vfs = PlaneFsVfs::open(
+        backend.clone(),
+        VfsConfig::with_staging_dir("arr-media", tmp.path().to_path_buf()),
+    )
+    .unwrap();
+
+    // 1. Patch 9 MiB (offsets 1 MiB..10 MiB, so needs_base == true) -> streams 3 batches (<= 4 MiB each)!
+    let movies = vfs.lookup(ROOT_INO, "movies").await.unwrap();
+    let show = vfs.lookup(movies.ino, "show.mkv").await.unwrap();
+    backend.clear_recorded_reads();
+
+    let patch_1m = vec![0x77u8; 1024 * 1024];
+    for i in 1..10u64 {
+        vfs.write(show.ino, i * 1024 * 1024, &patch_1m, SyncMode::Unstable)
+            .await
+            .unwrap();
+    }
+    vfs.commit(show.ino).await.unwrap();
+
+    assert!(backend.recorded_reads().is_empty());
+    let patches = backend.recorded_patches();
+    assert_eq!(patches.len(), 3, "9 MiB patch must stream in 3 <=4 MiB batches");
+    assert_eq!(patches[0].uploaded_bytes, 4 * 1024 * 1024);
+    assert_eq!(patches[1].uploaded_bytes, 4 * 1024 * 1024);
+    assert_eq!(patches[2].uploaded_bytes, 1024 * 1024);
+
+    let final_bytes = backend.get_sync("movies/show.mkv").unwrap();
+    assert_eq!(final_bytes.len(), ten_mib);
+    assert!(final_bytes[..1024 * 1024].iter().all(|&b| b == 0x11));
+    assert!(final_bytes[1024 * 1024..].iter().all(|&b| b == 0x77));
+
+    // 2. O_TRUNC (truncate to 0) followed by non-contiguous writes (> 4 MiB total) MUST stream via
+    //    put_object_from_file() rather than patch_object(), because truncated_to_zero == true!
+    vfs.setattr(
+        show.ino,
+        planefs_engine::vfs::inode::SetAttrReq {
+            size: Some(0),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let part_a = vec![0x33u8; 1024 * 1024];
+    let part_b = vec![0x44u8; 1024 * 1024];
+    vfs.write(show.ino, 0, &part_a, SyncMode::Unstable)
+        .await
+        .unwrap();
+    vfs.write(show.ino, 4 * 1024 * 1024, &part_b, SyncMode::Unstable)
+        .await
+        .unwrap();
+    vfs.commit(show.ino).await.unwrap();
+
+    // Patch count unchanged (3); used constant-RAM streaming multipart put_object_from_file instead!
+    assert_eq!(backend.recorded_patches().len(), 3);
+    assert_eq!(
+        backend.recorded_stream_puts(),
+        vec![("movies/show.mkv".to_string(), 5 * 1024 * 1024)]
+    );
+    let after_trunc = backend.get_sync("movies/show.mkv").unwrap();
+    assert_eq!(after_trunc.len(), 5 * 1024 * 1024);
+    assert!(after_trunc[..1024 * 1024].iter().all(|&b| b == 0x33));
+    assert!(after_trunc[1024 * 1024..4 * 1024 * 1024].iter().all(|&b| b == 0));
+    assert!(after_trunc[4 * 1024 * 1024..].iter().all(|&b| b == 0x44));
+}
+
+#[tokio::test]
+async fn open_handles_block_premature_debounced_flush_and_cache_cap_aborts_truncated_commits() {
+    use planefs_engine::vfs::VfsError;
+    use std::time::Duration;
+
+    // Sonarr/Radarr `.partial~` temp-file detection
+    assert!(is_ephemeral_temp_name("Show - S01E02.mkv.partial~"));
+
+    let tmp = TempDir::new().unwrap();
+    let backend = Arc::new(MemoryVfsBackend::new());
+    let mut cfg = VfsConfig::with_staging_dir("arr-media", tmp.path().to_path_buf());
+    cfg.flush_debounce = Duration::from_millis(20);
+    cfg.max_staging_bytes = 256 * 1024; // 256 KiB cap
+    let vfs = PlaneFsVfs::open(backend.clone(), cfg).unwrap();
+
+    // 1. Open FUSE/SMB handle prevents flush_debounced() from committing mid-copy!
+    let tv = vfs.mkdir(ROOT_INO, "tv", 0o755).await.unwrap();
+    let ep = vfs.create(tv.ino, "ep01.mkv", 0o644, true).await.unwrap();
+    vfs.open_inode(ep.ino).await.unwrap(); // writer handle (open_count = 1)
+    let data_128k = vec![0x99u8; 128 * 1024];
+    vfs.write(ep.ino, 0, &data_128k, SyncMode::Unstable)
+        .await
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(vfs.flush_debounced().await.unwrap(), 0);
+    assert!(
+        backend.get_sync("tv/ep01.mkv").is_none(),
+        "open handle must never be prematurely committed mid-copy"
+    );
+
+    // Secondary open handle closing (`flush_handle` while open_count == 2) also defers upload
+    vfs.open_inode(ep.ino).await.unwrap(); // secondary handle (open_count = 2)
+    vfs.flush_handle(ep.ino).await.unwrap();
+    assert!(backend.get_sync("tv/ep01.mkv").is_none());
+    vfs.release(ep.ino).await.unwrap(); // back to open_count = 1
+    assert!(backend.get_sync("tv/ep01.mkv").is_none());
+
+    // Final writer handle closing (`flush_handle` while open_count == 1) commits cleanly!
+    vfs.flush_handle(ep.ino).await.unwrap();
+    vfs.release(ep.ino).await.unwrap();
+    assert_eq!(backend.get_sync("tv/ep01.mkv").unwrap().len(), 128 * 1024);
+
+    // 2. Staging cache cap returns VfsError::NoSpace (ENOSPC) and aborts commit instead of
+    //    finalizing a truncated object to S3!
+    let big = vfs.create(tv.ino, "too_big.mkv", 0o644, true).await.unwrap();
+    vfs.open_inode(big.ino).await.unwrap();
+    vfs.write(big.ino, 0, &vec![0xCCu8; 200 * 1024], SyncMode::Unstable)
+        .await
+        .unwrap();
+    let err = vfs
+        .write(
+            big.ino,
+            200 * 1024,
+            &vec![0xDDu8; 128 * 1024],
+            SyncMode::Unstable,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, VfsError::NoSpace(_)),
+        "expected NoSpace when exceeding max_staging_bytes, got {err:?}"
+    );
+
+    // Closing after failed write MUST return error, discard stage, and NOT upload truncated 200 KiB object!
+    let flush_err = vfs.flush_handle(big.ino).await.unwrap_err();
+    assert!(matches!(flush_err, VfsError::Io(_)));
+    vfs.release(big.ino).await.unwrap();
+    assert!(
+        backend.get_sync("tv/too_big.mkv").is_none(),
+        "truncated file after write failure must never be committed to S3"
+    );
+
+    // 3. `discard_uncommitted_on_open` cleans up abandoned crash files instead of uploading truncated copies
+    let crash_tmp = TempDir::new().unwrap();
+    let crash_backend = Arc::new(MemoryVfsBackend::new());
+    {
+        let mut c1 = VfsConfig::with_staging_dir("arr-media", crash_tmp.path().to_path_buf());
+        c1.discard_uncommitted_on_open = true;
+        let v1 = PlaneFsVfs::open(crash_backend.clone(), c1).unwrap();
+        let f = v1.create(ROOT_INO, "aborted.mkv", 0o644, true).await.unwrap();
+        v1.open_inode(f.ino).await.unwrap();
+        v1.write(f.ino, 0, &vec![0xEEu8; 64 * 1024], SyncMode::Unstable)
+            .await
+            .unwrap();
+        // Simulated SIGKILL/OOM: drop without flush/release
+    }
+    let mut c2 = VfsConfig::with_staging_dir("arr-media", crash_tmp.path().to_path_buf());
+    c2.discard_uncommitted_on_open = true;
+    let v2 = PlaneFsVfs::open(crash_backend.clone(), c2).unwrap();
+    v2.flush_all().await.unwrap();
+    assert!(crash_backend.get_sync("aborted.mkv").is_none());
+    assert_eq!(
+        std::fs::metadata(crash_tmp.path().join("wal.log"))
+            .unwrap()
+            .len(),
+        8
+    );
+}

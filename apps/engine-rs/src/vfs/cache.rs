@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -17,16 +17,27 @@ use bytes::Bytes;
 use crate::vfs::{VfsError, VfsResult};
 
 const WAL_MAGIC: &[u8; 8] = b"PFWAL001";
+/// Hard upper bound on any single WAL record payload during streaming replay.
+/// Prevents a corrupted/oversized `rec_len` header (or legacy multi-GB WAL) from
+/// ever triggering an OOM allocation on startup.
+const MAX_WAL_RECORD_BYTES: usize = 16 * 1024 * 1024;
+/// Compact `wal.log` back to the 8-byte header once all staged objects are committed/discarded
+/// and the WAL exceeds 64 KiB.
+const WAL_COMPACT_THRESHOLD_BYTES: u64 = 64 * 1024;
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WalOp {
+    /// Legacy inline-payload write record (retained for backward-compatible startup replay).
     Write = 1,
     Truncate = 2,
     Commit = 3,
     Delete = 4,
     Rename = 5,
     Create = 6,
+    /// Metadata-only write intent record: payload is an 8-byte LE `u64` write length,
+    /// while raw file bytes live solely in `objs/<ino>.stage` (zero 2x WAL disk amplification).
+    WriteMeta = 7,
 }
 
 impl WalOp {
@@ -38,9 +49,37 @@ impl WalOp {
             4 => Some(Self::Delete),
             5 => Some(Self::Rename),
             6 => Some(Self::Create),
+            7 => Some(Self::WriteMeta),
             _ => None,
         }
     }
+}
+
+fn classify_io_error(err: std::io::Error) -> VfsError {
+    if err.raw_os_error() == Some(libc::ENOSPC) {
+        VfsError::NoSpace(err.to_string())
+    } else {
+        VfsError::Io(err.to_string())
+    }
+}
+
+fn additional_bytes_for_range(existing: &[Range<u64>], new_range: &Range<u64>) -> u64 {
+    if new_range.start >= new_range.end {
+        return 0;
+    }
+    let mut added = new_range.end - new_range.start;
+    for r in existing {
+        if r.end <= new_range.start {
+            continue;
+        }
+        if r.start >= new_range.end {
+            break;
+        }
+        let overlap_start = r.start.max(new_range.start);
+        let overlap_end = r.end.min(new_range.end);
+        added = added.saturating_sub(overlap_end.saturating_sub(overlap_start));
+    }
+    added
 }
 
 /// Identifies transient OS/editor temp files that should be absorbed locally rather than
@@ -63,6 +102,7 @@ pub fn is_ephemeral_temp_name(name: &str) -> bool {
         || base.ends_with(".swx")
         || base.ends_with(".crdownload")
         || base.ends_with(".part")
+        || base.ends_with(".partial~")
 }
 
 #[derive(Debug, Clone)]
@@ -71,9 +111,17 @@ pub struct StagedObject {
     pub path: String,
     pub logical_size: u64,
     pub dirty_ranges: Vec<Range<u64>>,
+    /// Coalesced byte ranges actually written to `objs/<ino>.stage` (excludes sparse `SetEndOfFile` holes).
+    pub written_ranges: Vec<Range<u64>>,
     pub created_locally: bool,
+    /// True once truncated to 0 bytes (`O_TRUNC`), meaning no untouched bytes from any prior remote
+    /// object remain even though `created_locally` stays false so `remove()` still deletes remote keys.
+    pub truncated_to_zero: bool,
     pub size_changed: bool,
     pub ephemeral_only: bool,
+    /// Set when a local stage write/truncate fails (e.g. `ENOSPC` / cache cap / crash payload loss)
+    /// so `commit()` aborts & discards instead of uploading a truncated/corrupt object to S3.
+    pub write_failed: bool,
     pub edit_seq: u64,
     pub last_modified: Instant,
 }
@@ -86,6 +134,10 @@ impl StagedObject {
     pub fn dirty_bytes(&self) -> u64 {
         self.dirty_ranges.iter().map(|r| r.end - r.start).sum()
     }
+
+    pub fn written_bytes(&self) -> u64 {
+        self.written_ranges.iter().map(|r| r.end - r.start).sum()
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -93,6 +145,7 @@ pub struct WalRecoveryStats {
     pub replayed_records: usize,
     pub recovered_inodes: usize,
     pub truncated_tail_bytes: u64,
+    pub cleaned_orphan_stage_files: usize,
 }
 
 pub struct SparseWriteBackCache {
@@ -101,14 +154,22 @@ pub struct SparseWriteBackCache {
     wal_path: PathBuf,
     wal_file: File,
     staged: HashMap<u64, StagedObject>,
+    max_staging_bytes: u64,
     recovery_stats: WalRecoveryStats,
 }
 
 impl SparseWriteBackCache {
     pub fn open(staging_dir: impl AsRef<Path>) -> VfsResult<Self> {
+        Self::open_with_limit(staging_dir, 0)
+    }
+
+    pub fn open_with_limit(
+        staging_dir: impl AsRef<Path>,
+        max_staging_bytes: u64,
+    ) -> VfsResult<Self> {
         let staging_dir = staging_dir.as_ref().to_path_buf();
         let objs_dir = staging_dir.join("objs");
-        fs::create_dir_all(&objs_dir).map_err(|e| VfsError::Io(e.to_string()))?;
+        fs::create_dir_all(&objs_dir).map_err(classify_io_error)?;
 
         let wal_path = staging_dir.join("wal.log");
         let mut wal_file = OpenOptions::new()
@@ -117,66 +178,99 @@ impl SparseWriteBackCache {
             .write(true)
             .truncate(false)
             .open(&wal_path)
-            .map_err(|e| VfsError::Io(e.to_string()))?;
+            .map_err(classify_io_error)?;
 
         let file_len = wal_file
             .metadata()
-            .map_err(|e| VfsError::Io(e.to_string()))?
+            .map_err(classify_io_error)?
             .len();
 
         let mut staged: HashMap<u64, StagedObject> = HashMap::new();
         let mut recovery_stats = WalRecoveryStats::default();
 
         if file_len == 0 {
-            wal_file
-                .write_all(WAL_MAGIC)
-                .map_err(|e| VfsError::Io(e.to_string()))?;
-            wal_file
-                .sync_data()
-                .map_err(|e| VfsError::Io(e.to_string()))?;
+            wal_file.write_all(WAL_MAGIC).map_err(classify_io_error)?;
+            wal_file.sync_data().map_err(classify_io_error)?;
         } else {
-            let mut buf = Vec::with_capacity(file_len as usize);
             wal_file
                 .seek(SeekFrom::Start(0))
-                .map_err(|e| VfsError::Io(e.to_string()))?;
-            wal_file
-                .read_to_end(&mut buf)
-                .map_err(|e| VfsError::Io(e.to_string()))?;
+                .map_err(classify_io_error)?;
+            let mut magic = [0u8; 8];
+            let header_valid = file_len >= WAL_MAGIC.len() as u64
+                && wal_file.read_exact(&mut magic).is_ok()
+                && &magic == WAL_MAGIC;
 
-            if buf.len() < WAL_MAGIC.len() || &buf[..8] != WAL_MAGIC {
+            if !header_valid {
                 // Reset corrupt/uninitialized header safely
-                wal_file
-                    .set_len(0)
-                    .map_err(|e| VfsError::Io(e.to_string()))?;
+                wal_file.set_len(0).map_err(classify_io_error)?;
                 wal_file
                     .seek(SeekFrom::Start(0))
-                    .map_err(|e| VfsError::Io(e.to_string()))?;
-                wal_file
-                    .write_all(WAL_MAGIC)
-                    .map_err(|e| VfsError::Io(e.to_string()))?;
-                wal_file
-                    .sync_data()
-                    .map_err(|e| VfsError::Io(e.to_string()))?;
+                    .map_err(classify_io_error)?;
+                wal_file.write_all(WAL_MAGIC).map_err(classify_io_error)?;
+                wal_file.sync_data().map_err(classify_io_error)?;
                 recovery_stats.truncated_tail_bytes = file_len;
             } else {
-                let valid_end = Self::replay_wal_bytes(
-                    &buf,
+                let valid_end = Self::replay_wal_stream(
+                    &mut wal_file,
+                    file_len,
                     &objs_dir,
                     &mut staged,
                     &mut recovery_stats,
                 )?;
-                if (valid_end as u64) < file_len {
-                    recovery_stats.truncated_tail_bytes = file_len - (valid_end as u64);
+                if valid_end < file_len {
+                    recovery_stats.truncated_tail_bytes = file_len - valid_end;
+                    wal_file.set_len(valid_end).map_err(classify_io_error)?;
+                    wal_file.sync_data().map_err(classify_io_error)?;
+                }
+                if staged.is_empty() && valid_end > WAL_MAGIC.len() as u64 {
+                    // Compact empty WAL back to 8-byte header on startup
+                    wal_file.set_len(0).map_err(classify_io_error)?;
                     wal_file
-                        .set_len(valid_end as u64)
-                        .map_err(|e| VfsError::Io(e.to_string()))?;
-                    wal_file
-                        .sync_data()
-                        .map_err(|e| VfsError::Io(e.to_string()))?;
+                        .seek(SeekFrom::Start(0))
+                        .map_err(classify_io_error)?;
+                    wal_file.write_all(WAL_MAGIC).map_err(classify_io_error)?;
+                    wal_file.sync_data().map_err(classify_io_error)?;
                 }
                 wal_file
                     .seek(SeekFrom::End(0))
-                    .map_err(|e| VfsError::Io(e.to_string()))?;
+                    .map_err(classify_io_error)?;
+            }
+        }
+
+        // Verify that every recovered inode with non-sparse `written_ranges` has its backing
+        // `objs/<ino>.stage` file intact on disk; if a hard crash dropped stage payload bytes,
+        // flag `write_failed = true` so `commit()` never uploads silent zeros to S3.
+        for entry in staged.values_mut() {
+            let max_written_end = entry
+                .written_ranges
+                .iter()
+                .map(|r| r.end)
+                .max()
+                .unwrap_or(0);
+            if max_written_end > 0 {
+                let stage_path = Self::stage_file_path_for(&objs_dir, entry.ino);
+                let disk_len = fs::metadata(&stage_path).map(|m| m.len()).unwrap_or(0);
+                if disk_len < max_written_end {
+                    entry.write_failed = true;
+                }
+            }
+        }
+
+        // Sweep any orphaned `objs/*.stage` files not referenced by `staged` (e.g. post-crash).
+        if let Ok(entries) = fs::read_dir(&objs_dir) {
+            for dir_entry in entries.flatten() {
+                let path = dir_entry.path();
+                if let Some(stem) = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(|s| s.strip_suffix(".stage"))
+                {
+                    if let Ok(ino) = stem.parse::<u64>() {
+                        if !staged.contains_key(&ino) && fs::remove_file(&path).is_ok() {
+                            recovery_stats.cleaned_orphan_stage_files += 1;
+                        }
+                    }
+                }
             }
         }
 
@@ -188,35 +282,52 @@ impl SparseWriteBackCache {
             wal_path,
             wal_file,
             staged,
+            max_staging_bytes,
             recovery_stats,
         })
     }
 
-    fn replay_wal_bytes(
-        buf: &[u8],
+    /// Streams CRC32C-framed WAL records directly from disk using a bounded reusable buffer
+    /// (`<= MAX_WAL_RECORD_BYTES`), preventing startup OOM/SIGABRT even on multi-GB legacy WALs.
+    fn replay_wal_stream(
+        wal_file: &mut File,
+        file_len: u64,
         objs_dir: &Path,
         staged: &mut HashMap<u64, StagedObject>,
         stats: &mut WalRecoveryStats,
-    ) -> VfsResult<usize> {
-        let mut pos = WAL_MAGIC.len();
-        while pos + 8 <= buf.len() {
-            let rec_len =
-                u32::from_le_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as usize;
-            let expected_crc =
-                u32::from_le_bytes([buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]]);
-            let body_start = pos + 8;
-            let body_end = match body_start.checked_add(rec_len) {
-                Some(end) if end <= buf.len() => end,
-                _ => break, // Torn tail record
-            };
-            let body = &buf[body_start..body_end];
-            if crc32c::crc32c(body) != expected_crc {
-                break; // Corrupted/torn tail record
-            }
-            // Minimum body: op(1) + ino(8) + offset(8) + payload_len(4) + path_len(2) = 23 bytes
-            if body.len() < 23 {
+    ) -> VfsResult<u64> {
+        wal_file
+            .seek(SeekFrom::Start(WAL_MAGIC.len() as u64))
+            .map_err(classify_io_error)?;
+        let mut reader = BufReader::with_capacity(64 * 1024, wal_file);
+        let mut pos: u64 = WAL_MAGIC.len() as u64;
+        let mut hdr = [0u8; 8];
+        let mut body: Vec<u8> = Vec::new();
+
+        while pos.saturating_add(8) <= file_len {
+            if reader.read_exact(&mut hdr).is_err() {
                 break;
             }
+            let rec_len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+            let expected_crc = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+
+            // Minimum body: op(1) + ino(8) + offset(8) + payload_len(4) + path_len(2) = 23 bytes
+            if !(23..=MAX_WAL_RECORD_BYTES).contains(&rec_len) {
+                break; // Corrupt/oversized or truncated tail record
+            }
+            let body_end = match pos.checked_add(8 + rec_len as u64) {
+                Some(end) if end <= file_len => end,
+                _ => break, // Torn tail record
+            };
+
+            body.resize(rec_len, 0);
+            if reader.read_exact(&mut body).is_err() {
+                break;
+            }
+            if crc32c::crc32c(&body) != expected_crc {
+                break; // Corrupted/torn tail record
+            }
+
             let Some(op) = WalOp::from_u8(body[0]) else {
                 break;
             };
@@ -224,7 +335,14 @@ impl SparseWriteBackCache {
             let offset = u64::from_le_bytes(body[9..17].try_into().unwrap());
             let payload_len = u32::from_le_bytes(body[17..21].try_into().unwrap()) as usize;
             let path_len = u16::from_le_bytes(body[21..23].try_into().unwrap()) as usize;
-            if 23 + path_len + payload_len != body.len() {
+            if 23usize
+                .checked_add(path_len)
+                .and_then(|n| n.checked_add(payload_len))
+                != Some(body.len())
+            {
+                break;
+            }
+            if op == WalOp::WriteMeta && payload_len != 8 {
                 break;
             }
             let path_str = match std::str::from_utf8(&body[23..23 + path_len]) {
@@ -256,19 +374,28 @@ impl SparseWriteBackCache {
                     path: path_str.to_string(),
                     logical_size: 0,
                     dirty_ranges: Vec::new(),
+                    written_ranges: Vec::new(),
                     created_locally: true,
+                    truncated_to_zero: false,
                     size_changed: false,
                     ephemeral_only: is_ephemeral_temp_name(path_str),
+                    write_failed: false,
                     edit_seq: 0,
                     last_modified: Instant::now(),
                 });
                 entry.path = path_str.to_string();
+                entry.logical_size = 0;
+                entry.dirty_ranges.clear();
+                entry.written_ranges.clear();
                 entry.created_locally = true;
+                entry.truncated_to_zero = false;
+                entry.write_failed = false;
                 entry.ephemeral_only = is_ephemeral_temp_name(path_str);
                 entry.edit_seq = entry.edit_seq.wrapping_add(1);
                 entry.last_modified = Instant::now();
             }
             WalOp::Write => {
+                // Legacy inline-payload write record (backward-compatible replay)
                 let stage_path = Self::stage_file_path_for(objs_dir, ino);
                 let mut f = OpenOptions::new()
                     .create(true)
@@ -276,11 +403,9 @@ impl SparseWriteBackCache {
                     .write(true)
                     .truncate(false)
                     .open(&stage_path)
-                    .map_err(|e| VfsError::Io(e.to_string()))?;
-                f.seek(SeekFrom::Start(offset))
-                    .map_err(|e| VfsError::Io(e.to_string()))?;
-                f.write_all(payload)
-                    .map_err(|e| VfsError::Io(e.to_string()))?;
+                    .map_err(classify_io_error)?;
+                f.seek(SeekFrom::Start(offset)).map_err(classify_io_error)?;
+                f.write_all(payload).map_err(classify_io_error)?;
 
                 let end = offset.saturating_add(payload.len() as u64);
                 let entry = staged.entry(ino).or_insert_with(|| StagedObject {
@@ -288,9 +413,12 @@ impl SparseWriteBackCache {
                     path: path_str.to_string(),
                     logical_size: end,
                     dirty_ranges: Vec::new(),
+                    written_ranges: Vec::new(),
                     created_locally: false,
+                    truncated_to_zero: false,
                     size_changed: false,
                     ephemeral_only: is_ephemeral_temp_name(path_str),
+                    write_failed: false,
                     edit_seq: 0,
                     last_modified: Instant::now(),
                 });
@@ -303,6 +431,43 @@ impl SparseWriteBackCache {
                 }
                 if !payload.is_empty() {
                     insert_and_coalesce_range(&mut entry.dirty_ranges, offset..end);
+                    insert_and_coalesce_range(&mut entry.written_ranges, offset..end);
+                }
+                entry.edit_seq = entry.edit_seq.wrapping_add(1);
+                entry.last_modified = Instant::now();
+            }
+            WalOp::WriteMeta => {
+                // Metadata-only write intent: bytes are already written directly to `objs/<ino>.stage`.
+                let write_len = if payload.len() == 8 {
+                    u64::from_le_bytes(payload.try_into().unwrap())
+                } else {
+                    return Err(VfsError::Io("malformed WriteMeta WAL record".into()));
+                };
+                let end = offset.saturating_add(write_len);
+                let entry = staged.entry(ino).or_insert_with(|| StagedObject {
+                    ino,
+                    path: path_str.to_string(),
+                    logical_size: end,
+                    dirty_ranges: Vec::new(),
+                    written_ranges: Vec::new(),
+                    created_locally: false,
+                    truncated_to_zero: false,
+                    size_changed: false,
+                    ephemeral_only: is_ephemeral_temp_name(path_str),
+                    write_failed: false,
+                    edit_seq: 0,
+                    last_modified: Instant::now(),
+                });
+                if !path_str.is_empty() {
+                    entry.path = path_str.to_string();
+                    entry.ephemeral_only = is_ephemeral_temp_name(path_str);
+                }
+                if end > entry.logical_size {
+                    entry.logical_size = end;
+                }
+                if write_len > 0 {
+                    insert_and_coalesce_range(&mut entry.dirty_ranges, offset..end);
+                    insert_and_coalesce_range(&mut entry.written_ranges, offset..end);
                 }
                 entry.edit_seq = entry.edit_seq.wrapping_add(1);
                 entry.last_modified = Instant::now();
@@ -316,46 +481,52 @@ impl SparseWriteBackCache {
                     .write(true)
                     .truncate(false)
                     .open(&stage_path)
-                    .map_err(|e| VfsError::Io(e.to_string()))?;
+                    .map_err(classify_io_error)?;
                 let cur_file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
                 if new_size < cur_file_len {
-                    f.set_len(new_size)
-                        .map_err(|e| VfsError::Io(e.to_string()))?;
+                    f.set_len(new_size).map_err(classify_io_error)?;
                 }
                 let entry = staged.entry(ino).or_insert_with(|| StagedObject {
                     ino,
                     path: path_str.to_string(),
                     logical_size: new_size,
                     dirty_ranges: Vec::new(),
+                    written_ranges: Vec::new(),
                     created_locally: false,
+                    truncated_to_zero: new_size == 0,
                     size_changed: true,
                     ephemeral_only: is_ephemeral_temp_name(path_str),
+                    write_failed: false,
                     edit_seq: 0,
                     last_modified: Instant::now(),
                 });
                 let old_size = entry.logical_size;
                 entry.logical_size = new_size;
                 if new_size < old_size {
-                    // Clip dirty ranges beyond new_size
-                    entry.dirty_ranges.retain_mut(|r| {
-                        if r.start >= new_size {
-                            false
-                        } else {
-                            if r.end > new_size {
-                                r.end = new_size;
+                    // Clip dirty & written ranges beyond new_size
+                    for ranges in [&mut entry.dirty_ranges, &mut entry.written_ranges] {
+                        ranges.retain_mut(|r| {
+                            if r.start >= new_size {
+                                false
+                            } else {
+                                if r.end > new_size {
+                                    r.end = new_size;
+                                }
+                                r.start < r.end
                             }
-                            r.start < r.end
-                        }
-                    });
+                        });
+                    }
                 } else if new_size > old_size {
                     // Sparse pre-allocation: mark extended region dirty without materializing zeros on disk
                     insert_and_coalesce_range(&mut entry.dirty_ranges, old_size..new_size);
                 }
+                if new_size == 0 {
+                    // Track full truncation separately from `created_locally` so `remove()` STILL
+                    // deletes existing remote keys while `needs_base_for_flush()` knows zero old bytes survive.
+                    entry.truncated_to_zero = true;
+                    entry.write_failed = false;
+                }
                 entry.size_changed = true;
-                // NOTE: Do NOT flip `created_locally = true` when `new_size == 0`!
-                // If an existing remote object is truncated to 0 and then unlinked before commit,
-                // `remove()` MUST still delete the remote object (`needs_base_for_flush()` already
-                // handles `logical_size == 0` and full-file dirty range coverage cleanly).
                 entry.edit_seq = entry.edit_seq.wrapping_add(1);
                 entry.last_modified = Instant::now();
             }
@@ -446,6 +617,10 @@ impl SparseWriteBackCache {
         Self::apply_wal_record(&self.objs_dir, &mut self.staged, WalOp::Create, ino, 0, path, &[])
     }
 
+    pub fn total_staged_bytes(&self) -> u64 {
+        self.staged.values().map(StagedObject::written_bytes).sum()
+    }
+
     pub fn stage_write(
         &mut self,
         ino: u64,
@@ -460,21 +635,78 @@ impl SparseWriteBackCache {
             path: path.to_string(),
             logical_size: base_size,
             dirty_ranges: Vec::new(),
+            written_ranges: Vec::new(),
             created_locally: false,
+            truncated_to_zero: false,
             size_changed: false,
             ephemeral_only: is_ephemeral_temp_name(path),
+            write_failed: false,
             edit_seq: 0,
             last_modified: Instant::now(),
         });
-        self.append_wal(WalOp::Write, ino, offset, path, data, sync)?;
+
+        let end = offset.saturating_add(data.len() as u64);
+        if self.max_staging_bytes > 0 && !data.is_empty() {
+            let added = self
+                .staged
+                .get(&ino)
+                .map(|s| additional_bytes_for_range(&s.written_ranges, &(offset..end)))
+                .unwrap_or(data.len() as u64);
+            if self.total_staged_bytes().saturating_add(added) > self.max_staging_bytes {
+                if let Some(entry) = self.staged.get_mut(&ino) {
+                    entry.write_failed = true;
+                }
+                return Err(VfsError::NoSpace(format!(
+                    "staging cache limit ({} bytes) exceeded while writing '{}' (+{} bytes)",
+                    self.max_staging_bytes, path, added
+                )));
+            }
+        }
+
+        // Write raw payload directly to `objs/<ino>.stage` FIRST, then log compact metadata-only
+        // `WalOp::WriteMeta` (8-byte length) to `wal.log`. Eliminates 2x disk write amplification
+        // and keeps `wal.log` kilobytes instead of gigabytes during multi-GB transfers!
+        if !data.is_empty() {
+            let stage_path = Self::stage_file_path_for(&self.objs_dir, ino);
+            let write_res: std::io::Result<()> = (|| {
+                let mut f = OpenOptions::new()
+                    .create(true)
+                    .read(true)
+                    .write(true)
+                    .truncate(false)
+                    .open(&stage_path)?;
+                f.seek(SeekFrom::Start(offset))?;
+                f.write_all(data)?;
+                if sync {
+                    f.sync_data()?;
+                }
+                Ok(())
+            })();
+            if let Err(err) = write_res {
+                if let Some(entry) = self.staged.get_mut(&ino) {
+                    entry.write_failed = true;
+                }
+                return Err(classify_io_error(err));
+            }
+        }
+
+        let len_payload = (data.len() as u64).to_le_bytes();
+        if let Err(err) =
+            self.append_wal(WalOp::WriteMeta, ino, offset, path, &len_payload, sync)
+        {
+            if let Some(entry) = self.staged.get_mut(&ino) {
+                entry.write_failed = true;
+            }
+            return Err(err);
+        }
         Self::apply_wal_record(
             &self.objs_dir,
             &mut self.staged,
-            WalOp::Write,
+            WalOp::WriteMeta,
             ino,
             offset,
             path,
-            data,
+            &len_payload,
         )?;
         Ok(self
             .staged
@@ -496,14 +728,22 @@ impl SparseWriteBackCache {
             path: path.to_string(),
             logical_size: base_size,
             dirty_ranges: Vec::new(),
+            written_ranges: Vec::new(),
             created_locally: false,
+            truncated_to_zero: false,
             size_changed: false,
             ephemeral_only: is_ephemeral_temp_name(path),
+            write_failed: false,
             edit_seq: 0,
             last_modified: Instant::now(),
         });
-        self.append_wal(WalOp::Truncate, ino, new_size, path, &[], sync)?;
-        Self::apply_wal_record(
+        if let Err(err) = self.append_wal(WalOp::Truncate, ino, new_size, path, &[], sync) {
+            if let Some(entry) = self.staged.get_mut(&ino) {
+                entry.write_failed = true;
+            }
+            return Err(err);
+        }
+        if let Err(err) = Self::apply_wal_record(
             &self.objs_dir,
             &mut self.staged,
             WalOp::Truncate,
@@ -511,7 +751,13 @@ impl SparseWriteBackCache {
             new_size,
             path,
             &[],
-        )
+        ) {
+            if let Some(entry) = self.staged.get_mut(&ino) {
+                entry.write_failed = true;
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 
     pub fn stage_rename(&mut self, ino: u64, new_path: &str, sync: bool) -> VfsResult<()> {
@@ -608,6 +854,23 @@ impl SparseWriteBackCache {
         }
     }
 
+    fn maybe_compact_wal(&mut self) -> VfsResult<()> {
+        if self.staged.is_empty() {
+            let wal_len = self.wal_file.metadata().map(|m| m.len()).unwrap_or(0);
+            if wal_len > WAL_COMPACT_THRESHOLD_BYTES {
+                self.wal_file.set_len(0).map_err(classify_io_error)?;
+                self.wal_file
+                    .seek(SeekFrom::Start(0))
+                    .map_err(classify_io_error)?;
+                self.wal_file
+                    .write_all(WAL_MAGIC)
+                    .map_err(classify_io_error)?;
+                self.wal_file.sync_data().map_err(classify_io_error)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn mark_committed(&mut self, ino: u64) -> VfsResult<()> {
         if self.staged.contains_key(&ino) {
             self.append_wal(WalOp::Commit, ino, 0, "", &[], true)?;
@@ -621,25 +884,7 @@ impl SparseWriteBackCache {
                 &[],
             )?;
         }
-        // Compact WAL when no dirty objects remain
-        if self.staged.is_empty() {
-            let wal_len = self.wal_file.metadata().map(|m| m.len()).unwrap_or(0);
-            if wal_len > 1024 * 1024 {
-                self.wal_file
-                    .set_len(0)
-                    .map_err(|e| VfsError::Io(e.to_string()))?;
-                self.wal_file
-                    .seek(SeekFrom::Start(0))
-                    .map_err(|e| VfsError::Io(e.to_string()))?;
-                self.wal_file
-                    .write_all(WAL_MAGIC)
-                    .map_err(|e| VfsError::Io(e.to_string()))?;
-                self.wal_file
-                    .sync_data()
-                    .map_err(|e| VfsError::Io(e.to_string()))?;
-            }
-        }
-        Ok(())
+        self.maybe_compact_wal()
     }
 
     pub fn discard(&mut self, ino: u64) -> VfsResult<()> {
@@ -655,6 +900,45 @@ impl SparseWriteBackCache {
                 &[],
             )?;
         }
+        self.maybe_compact_wal()
+    }
+
+    /// Discards all uncommitted staged entries, removes all `objs/*.stage` files,
+    /// and resets `wal.log` cleanly back to the 8-byte header.
+    pub fn discard_all(&mut self) -> VfsResult<usize> {
+        let count = self.staged.len();
+        let inos: Vec<u64> = self.staged.keys().copied().collect();
+        self.staged.clear();
+        for ino in inos {
+            let _ = fs::remove_file(Self::stage_file_path_for(&self.objs_dir, ino));
+        }
+        self.wal_file.set_len(0).map_err(classify_io_error)?;
+        self.wal_file
+            .seek(SeekFrom::Start(0))
+            .map_err(classify_io_error)?;
+        self.wal_file
+            .write_all(WAL_MAGIC)
+            .map_err(classify_io_error)?;
+        self.wal_file.sync_data().map_err(classify_io_error)?;
+        Ok(count)
+    }
+
+    /// Re-keys a recovered staged inode (and renames its `objs/<ino>.stage` file) to match
+    /// a newly assigned inode number in a freshly initialized `InodeTable`.
+    pub fn rekey_inode(&mut self, old_ino: u64, new_ino: u64) -> VfsResult<()> {
+        if old_ino == new_ino {
+            return Ok(());
+        }
+        let Some(mut entry) = self.staged.remove(&old_ino) else {
+            return Ok(());
+        };
+        let old_path = Self::stage_file_path_for(&self.objs_dir, old_ino);
+        let new_path = Self::stage_file_path_for(&self.objs_dir, new_ino);
+        if old_path.exists() {
+            fs::rename(&old_path, &new_path).map_err(classify_io_error)?;
+        }
+        entry.ino = new_ino;
+        self.staged.insert(new_ino, entry);
         Ok(())
     }
 
@@ -765,7 +1049,7 @@ impl SparseWriteBackCache {
         let Some(staged) = self.staged.get(&ino) else {
             return false;
         };
-        if staged.created_locally || staged.logical_size == 0 {
+        if staged.created_locally || staged.truncated_to_zero || staged.logical_size == 0 {
             return false;
         }
         // If a single dirty range covers 0..logical_size, no base read is needed

@@ -176,6 +176,14 @@ struct Args {
     #[arg(long, env = "PLANEFS_CACHE_DIR")]
     cache_dir: Option<PathBuf>,
 
+    /// Maximum uncommitted NFS staging cache bytes on disk (0 = unlimited)
+    #[arg(long, env = "PLANEFS_MAX_CACHE_BYTES", default_value_t = 0)]
+    max_cache_bytes: u64,
+
+    /// Maximum in-RAM NFS sequential read-ahead cache in MiB
+    #[arg(long, env = "PLANEFS_MAX_READAHEAD_MB", default_value_t = 32)]
+    max_readahead_mb: usize,
+
     /// Lightweight admin HTTP bind address for `/health` and `/metrics`
     #[arg(long, env = "PLANEFS_ADMIN_BIND")]
     admin_bind: Option<SocketAddr>,
@@ -628,7 +636,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 base_url: base_url.clone(),
                 bearer_token: effective_token.clone(),
                 bucket: nfs_cfg.bucket.clone(),
-                timeout: Duration::from_secs(60),
+                timeout: Duration::from_secs(300),
             })?)
         } else {
             Arc::new(MemoryVfsBackend::new())
@@ -637,6 +645,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut vcfg = VfsConfig::with_staging_dir(&nfs_cfg.bucket, cache_root.join("nfs-vfs"));
         vcfg.read_only = nfs_cfg.read_only;
         vcfg.cache_mode = CacheMode::Writes;
+        vcfg.max_staging_bytes = args.max_cache_bytes;
+        vcfg.max_readahead_cache_bytes = args.max_readahead_mb.max(1) * 1024 * 1024;
         let vfs = Arc::new(PlaneFsVfs::open(vfs_backend, vcfg)?);
 
         let mut scfg = NfsServerConfig::new(
@@ -701,7 +711,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         base_url: base_url.clone(),
                         bearer_token: effective_token.clone(),
                         bucket: lun.bucket.clone(),
-                        timeout: Duration::from_secs(60),
+                        timeout: Duration::from_secs(300),
                     })?);
                     Arc::new(PlaneFsHttpSlabBackend::new(http))
                 } else {

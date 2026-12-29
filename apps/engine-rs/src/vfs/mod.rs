@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 
 use crate::vfs::backend::{ByteRangePatch, VfsBackend};
 use crate::vfs::cache::{is_ephemeral_temp_name, uncovered_ranges, SparseWriteBackCache};
@@ -101,6 +101,8 @@ pub enum VfsError {
         retry_after_secs: u64,
         message: String,
     },
+    #[error("no space left in staging cache: {0}")]
+    NoSpace(String),
     #[error("I/O error: {0}")]
     Io(String),
     #[error("backend error: {0}")]
@@ -118,6 +120,13 @@ pub struct VfsConfig {
     pub dir_cache_ttl: Duration,
     pub flush_debounce: Duration,
     pub max_readahead_cache_bytes: usize,
+    /// Optional cap (in bytes) on total uncommitted staged payloads on disk (`0` = unlimited).
+    /// When exceeded, `write()` returns `VfsError::NoSpace` (`ENOSPC`) cleanly and marks the
+    /// inode failed so `commit()` aborts instead of filling the host root disk or committing a truncated object.
+    pub max_staging_bytes: u64,
+    /// When `true` (used by FUSE mounts), discard uncommitted crash-abandoned staged files on startup
+    /// instead of uploading partial pre-crash writes or leaving orphaned `.stage` files on disk.
+    pub discard_uncommitted_on_open: bool,
 }
 
 impl VfsConfig {
@@ -130,6 +139,8 @@ impl VfsConfig {
             dir_cache_ttl: Duration::from_secs(5),
             flush_debounce: Duration::from_secs(2),
             max_readahead_cache_bytes: prefetch::MAX_BUFFERED_AHEAD as usize,
+            max_staging_bytes: 0,
+            discard_uncommitted_on_open: false,
         }
     }
 }
@@ -149,6 +160,9 @@ pub struct PlaneFsVfs {
     /// background debounced flushes can never race with `NFS3_RENAME` / `NFS3_REMOVE` / `COMMIT3`
     /// and leave orphaned zombie objects in S3/Telegram.
     inode_io_locks: std::sync::Mutex<std::collections::HashMap<u64, Arc<Mutex<()>>>>,
+    /// Bounds concurrent multi-MiB upload commits so simultaneous large file transfers cannot
+    /// stack unbounded part buffers in RAM on low-memory edge VPS hosts.
+    upload_semaphore: Arc<Semaphore>,
 }
 
 impl PlaneFsVfs {
@@ -163,19 +177,58 @@ impl PlaneFsVfs {
     }
 
     pub fn open(backend: Arc<dyn VfsBackend>, config: VfsConfig) -> VfsResult<Self> {
-        let cache = SparseWriteBackCache::open(&config.staging_dir)?;
+        let mut cache =
+            SparseWriteBackCache::open_with_limit(&config.staging_dir, config.max_staging_bytes)?;
         let mut inodes = InodeTable::new();
-        // Rehydrate inodes for any WAL-recovered dirty staged objects
-        let now = Timestamp::now();
-        for staged in cache.all_staged() {
-            if !staged.path.is_empty() {
-                let _ = inodes.ensure_path(
+        if config.discard_uncommitted_on_open {
+            let discarded = cache.discard_all()?;
+            if discarded > 0 {
+                tracing::warn!(
+                    bucket = %config.bucket,
+                    discarded,
+                    "discarded uncommitted staged file(s) from prior unclean shutdown"
+                );
+            }
+        } else {
+            // Rehydrate inodes for valid WAL-recovered dirty staged objects and re-key cache
+            // entries so inode numbers stay aligned with the fresh `InodeTable` (discarding any
+            // entry whose stage payload was lost in a crash).
+            let now = Timestamp::now();
+            let recovered = cache.all_staged();
+            let mut rekeys: Vec<(u64, u64)> = Vec::new();
+            let mut to_discard: Vec<u64> = Vec::new();
+            for staged in recovered {
+                if staged.write_failed || staged.path.is_empty() {
+                    to_discard.push(staged.ino);
+                    continue;
+                }
+                match inodes.ensure_path(
                     &staged.path,
                     EntryKind::RegularFile,
                     staged.logical_size,
                     now,
                     None,
-                );
+                ) {
+                    Ok(attr) => {
+                        if attr.ino != staged.ino {
+                            rekeys.push((staged.ino, attr.ino));
+                        }
+                    }
+                    Err(_) => to_discard.push(staged.ino),
+                }
+            }
+            for ino in to_discard {
+                let _ = cache.discard(ino);
+            }
+            // Re-key via collision-free temporary high inodes first if sets overlap
+            if !rekeys.is_empty() {
+                let temp_base = u64::MAX - (rekeys.len() as u64) - 16;
+                for (idx, (old_ino, _)) in rekeys.iter().enumerate() {
+                    let _ = cache.rekey_inode(*old_ino, temp_base + idx as u64);
+                }
+                for (idx, (_, new_ino)) in rekeys.iter().enumerate() {
+                    let _ = cache.rekey_inode(temp_base + idx as u64, *new_ino);
+                }
             }
         }
         let prefetcher = MediaAdaptivePrefetcher::new(config.max_readahead_cache_bytes);
@@ -189,6 +242,7 @@ impl PlaneFsVfs {
                 dir_synced_at: std::collections::HashMap::new(),
             })),
             inode_io_locks: std::sync::Mutex::new(std::collections::HashMap::new()),
+            upload_semaphore: Arc::new(Semaphore::new(2)),
         })
     }
 
@@ -385,7 +439,7 @@ impl PlaneFsVfs {
             let is_dirty = state
                 .cache
                 .get_staged(ino)
-                .map(|s| s.is_dirty() && !s.ephemeral_only)
+                .map(|s| (s.is_dirty() && !s.ephemeral_only) || s.write_failed)
                 .unwrap_or(false);
             (rem, purge, rem == 0 && !purge && is_dirty)
         };
@@ -398,6 +452,36 @@ impl PlaneFsVfs {
             let _ = self.commit(ino).await;
         }
         Ok(())
+    }
+
+    /// Handle-aware FUSE `flush()` entrypoint:
+    /// - If a prior local write failed (`write_failed`), aborts & discards staged state immediately
+    ///   and returns an error to `close()` instead of uploading a truncated object.
+    /// - If multiple open handles still reference this inode (`open_count > 1`, e.g. Samba oplock/stat
+    ///   handle closing while the primary writer handle is still copying), syncs the WAL and defers
+    ///   the remote upload until the final handle closes.
+    /// - When this is the final handle (`open_count <= 1`), commits synchronously so `close()` sees
+    ///   any remote upload error.
+    pub async fn flush_handle(&self, ino: u64) -> VfsResult<InodeAttr> {
+        let (open_count, write_failed) = {
+            let state = self.state.lock().await;
+            let oc = state.inodes.open_count(ino);
+            let wf = state
+                .cache
+                .get_staged(ino)
+                .map(|s| s.write_failed)
+                .unwrap_or(false);
+            (oc, wf)
+        };
+        if write_failed || open_count <= 1 {
+            self.commit(ino).await
+        } else {
+            {
+                let state = self.state.lock().await;
+                state.cache.sync_wal()?;
+            }
+            self.getattr(ino).await
+        }
     }
 
     pub async fn read(&self, ino: u64, offset: u64, len: u32) -> VfsResult<(Vec<u8>, bool)> {
@@ -570,7 +654,18 @@ impl PlaneFsVfs {
         if self.config.read_only {
             return Err(VfsError::ReadOnly);
         }
-        let (path, needs_base, is_dirty, ephemeral_only, logical_size, dirty_ranges, stage_path, remote_size, edit_seq) = {
+        let (
+            path,
+            needs_base,
+            is_dirty,
+            ephemeral_only,
+            write_failed,
+            logical_size,
+            dirty_ranges,
+            stage_path,
+            remote_size,
+            edit_seq,
+        ) = {
             let state = self.state.lock().await;
             let attr = state
                 .inodes
@@ -588,6 +683,7 @@ impl PlaneFsVfs {
                 state.cache.needs_base_for_flush(ino),
                 staged.is_dirty(),
                 staged.ephemeral_only,
+                staged.write_failed,
                 staged.logical_size,
                 staged.dirty_ranges.clone(),
                 state.cache.stage_file_path(ino),
@@ -595,6 +691,17 @@ impl PlaneFsVfs {
                 staged.edit_seq,
             )
         };
+
+        if write_failed {
+            // Never finalize/upload a truncated or corrupted object after a prior write/cache failure!
+            let mut state = self.state.lock().await;
+            let _ = state.cache.discard(ino);
+            state.prefetcher.invalidate(ino);
+            return Err(VfsError::Io(format!(
+                "aborted commit of '{}' after prior staging write failure",
+                path
+            )));
+        }
 
         if !is_dirty {
             return self.getattr(ino).await;
@@ -609,67 +716,70 @@ impl PlaneFsVfs {
             return self.getattr(ino).await;
         }
 
+        let _upload_permit = self
+            .upload_semaphore
+            .acquire()
+            .await
+            .map_err(|_| VfsError::Io("upload semaphore closed".into()))?;
+
         let stat = if needs_base {
             // Zero-Download Chunk-Spliced Partial Update / Append / Truncate!
-            // Uploads ONLY dirty byte ranges (split into <= 4 MiB batches) and lets PlaneFS
-            // splice untouched Telegram chunks O(1) without downloading the existing object.
+            // Streams ONE <= 4 MiB batch at a time directly from `objs/<ino>.stage` to
+            // `patch_object()` and drops each batch immediately, keeping peak RAM strictly O(4 MiB)
+            // even for multi-GB partial updates!
             const MAX_PATCH_BATCH_BYTES: usize = 4 * 1024 * 1024;
-            let mut batches: Vec<Vec<ByteRangePatch>> = Vec::new();
-            let mut cur_batch: Vec<ByteRangePatch> = Vec::new();
-            let mut cur_bytes: usize = 0;
+            let mut remaining_dirty_bytes: u64 =
+                dirty_ranges.iter().map(|r| r.end.saturating_sub(r.start)).sum();
 
-            for range in &dirty_ranges {
-                let mut pos = range.start;
-                while pos < range.end {
-                    let room = MAX_PATCH_BATCH_BYTES.saturating_sub(cur_bytes);
-                    if room == 0 {
-                        batches.push(std::mem::take(&mut cur_batch));
-                        cur_bytes = 0;
-                        continue;
-                    }
-                    let take = ((range.end - pos) as usize).min(room);
-                    let slice = {
-                        let state = self.state.lock().await;
-                        state.cache.read_staged_slice(ino, pos, take)?
-                    };
-                    cur_batch.push(ByteRangePatch {
-                        offset: pos,
-                        data: slice,
-                    });
-                    cur_bytes += take;
-                    pos += take as u64;
-                }
-            }
-            if !cur_batch.is_empty() {
-                batches.push(cur_batch);
-            }
-
-            if batches.is_empty() {
+            if remaining_dirty_bytes == 0 {
                 // Pure truncate or sparse resize with no dirty payload bytes
                 self.backend
                     .patch_object(&path, logical_size, Vec::new(), None)
                     .await?
             } else {
-                let total_batches = batches.len();
                 let mut known_size = remote_size;
                 let mut last_stat: Option<ObjectStat> = None;
-                for (idx, batch) in batches.into_iter().enumerate() {
-                    let batch_max_end = batch
-                        .iter()
-                        .map(|p| p.offset.saturating_add(p.data.len() as u64))
-                        .max()
-                        .unwrap_or(0);
-                    let batch_new_size = if idx + 1 == total_batches {
-                        logical_size
-                    } else {
-                        known_size.max(batch_max_end).min(logical_size)
-                    };
-                    let st = self
-                        .backend
-                        .patch_object(&path, batch_new_size, batch, None)
-                        .await?;
-                    known_size = st.size;
-                    last_stat = Some(st);
+                let mut cur_batch: Vec<ByteRangePatch> = Vec::new();
+                let mut cur_bytes: usize = 0;
+
+                for range in &dirty_ranges {
+                    let mut pos = range.start;
+                    while pos < range.end {
+                        let room = MAX_PATCH_BATCH_BYTES.saturating_sub(cur_bytes);
+                        let take = ((range.end - pos) as usize).min(room);
+                        let slice = {
+                            let state = self.state.lock().await;
+                            state.cache.read_staged_slice(ino, pos, take)?
+                        };
+                        cur_batch.push(ByteRangePatch {
+                            offset: pos,
+                            data: slice,
+                        });
+                        cur_bytes += take;
+                        pos += take as u64;
+                        remaining_dirty_bytes = remaining_dirty_bytes.saturating_sub(take as u64);
+
+                        if cur_bytes >= MAX_PATCH_BATCH_BYTES || remaining_dirty_bytes == 0 {
+                            let batch = std::mem::take(&mut cur_batch);
+                            cur_bytes = 0;
+                            let batch_max_end = batch
+                                .iter()
+                                .map(|p| p.offset.saturating_add(p.data.len() as u64))
+                                .max()
+                                .unwrap_or(0);
+                            let batch_new_size = if remaining_dirty_bytes == 0 {
+                                logical_size
+                            } else {
+                                known_size.max(batch_max_end).min(logical_size)
+                            };
+                            let st = self
+                                .backend
+                                .patch_object(&path, batch_new_size, batch, None)
+                                .await?;
+                            known_size = st.size;
+                            last_stat = Some(st);
+                        }
+                    }
                 }
                 last_stat.unwrap()
             }
@@ -1029,9 +1139,16 @@ impl PlaneFsVfs {
     }
 
     pub async fn flush_debounced(&self) -> VfsResult<usize> {
-        let ready = {
+        let ready: Vec<u64> = {
             let state = self.state.lock().await;
-            state.cache.dirty_inodes_ready(self.config.flush_debounce)
+            state
+                .cache
+                .dirty_inodes_ready(self.config.flush_debounce)
+                .into_iter()
+                // Never prematurely commit an actively open FUSE/SMB file mid-transfer!
+                // Stateless NFSv3 keeps `open_count == 0` so NFS debounced flushes still run normally.
+                .filter(|&ino| state.inodes.open_count(ino) == 0)
+                .collect()
         };
         let mut flushed = 0usize;
         for ino in ready {
