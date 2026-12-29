@@ -23,7 +23,7 @@ import {
   updateStoragePoolSchema,
   updateSystemSettingsSchema,
 } from "@planefs/contracts";
-import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import type { PlanefsAuth } from "../auth/create-auth.js";
 import {
@@ -1661,6 +1661,7 @@ export function createPlanefsMcpRouter(deps: McpServerDeps) {
             enum: [
               "create_pool",
               "update_pool",
+              "delete_pool",
               "add_bot",
               "toggle_bot",
               "delete_bot",
@@ -1832,6 +1833,79 @@ export function createPlanefsMcpRouter(deps: McpServerDeps) {
             transportMaxChunkBytes: activeTransport.maxChunkBytes,
             transportKind: activeTransport.kind,
           };
+        }
+        if (action === "delete_pool") {
+          const poolId = String(args.poolId ?? "").trim();
+          if (!poolId) throw new ControlPlaneError("poolId is required for delete_pool", 400);
+          const [existing] = await db.select().from(schema.storagePools).where(eq(schema.storagePools.id, poolId)).limit(1);
+          if (!existing) throw new ControlPlaneError("Storage pool not found", 404);
+
+          const allPools = await db.select({ id: schema.storagePools.id }).from(schema.storagePools);
+          if (allPools.length <= 1) {
+            throw new ControlPlaneError("Cannot delete the only remaining storage pool.", 400);
+          }
+          const activeMigs = await db
+            .select({ id: schema.storageMigrationJobs.id })
+            .from(schema.storageMigrationJobs)
+            .where(
+              and(
+                inArray(schema.storageMigrationJobs.status, ["queued", "running", "paused"]),
+                or(
+                  eq(schema.storageMigrationJobs.sourcePoolId, poolId),
+                  eq(schema.storageMigrationJobs.targetPoolId, poolId),
+                ),
+              ),
+            )
+            .limit(1);
+          if (activeMigs.length > 0) {
+            throw new ControlPlaneError(
+              `Cannot delete storage pool '${existing.name}' while migration job '${activeMigs[0]!.id}' is active or paused.`,
+              409,
+            );
+          }
+          const poolChannels = await db
+            .select({ id: schema.telegramChannels.id })
+            .from(schema.telegramChannels)
+            .where(eq(schema.telegramChannels.poolId, poolId));
+          if (poolChannels.length > 0) {
+            const chanIds = poolChannels.map((ch: any) => ch.id as string);
+            const [repCountRow] = await db
+              .select({ total: sql<number>`COUNT(*)` })
+              .from(schema.chunkReplicas)
+              .where(inArray(schema.chunkReplicas.channelId, chanIds));
+            const liveReplicas = Number(repCountRow?.total ?? 0);
+            if (liveReplicas > 0) {
+              throw new ControlPlaneError(
+                `Cannot delete storage pool '${existing.name}': ${liveReplicas} chunk replica(s) are still stored in its channels. Migrate objects and run GC cleanup first.`,
+                409,
+              );
+            }
+          }
+          await db.update(schema.buckets).set({ storagePoolId: null }).where(eq(schema.buckets.storagePoolId, poolId));
+          await db
+            .update(schema.organization)
+            .set({ defaultStoragePoolId: null })
+            .where(eq(schema.organization.defaultStoragePoolId, poolId));
+          const wasDefault = Boolean(existing.isDefault);
+          await db.delete(schema.storagePools).where(eq(schema.storagePools.id, poolId));
+          let promotedDefaultPoolId: string | null = null;
+          if (wasDefault) {
+            const [fallback] = await db
+              .select({ id: schema.storagePools.id })
+              .from(schema.storagePools)
+              .orderBy(asc(schema.storagePools.createdAt))
+              .limit(1);
+            if (fallback) {
+              await db.update(schema.storagePools).set({ isDefault: true }).where(eq(schema.storagePools.id, fallback.id));
+              promotedDefaultPoolId = fallback.id;
+            }
+          }
+          await writeMcpAudit(principal, "telegram:delete_pool", existing.name, "warn", {
+            poolId,
+            wasDefault,
+            promotedDefaultPoolId,
+          });
+          return { ok: true, id: poolId, promotedDefaultPoolId };
         }
         if (action === "add_bot") {
           const parsed = addTelegramBotSchema.safeParse(args);

@@ -863,5 +863,35 @@ describe("Storage Migrations REST API & Scoped MCP RBAC", () => {
       action: "list",
     });
     expect(mcpDenied.json.error).toBeDefined();
+
+    // 5. Pool deletion safety guardrails:
+    //    - Deleting the default pool that STILL stores api-mig-bucket's chunks MUST fail with 409!
+    const deleteBusyPool = await apiReq("/telegram/pools/pool_system_default", {
+      method: "DELETE",
+      cookie: adminCookie,
+    });
+    expect(deleteBusyPool.status).toBe(409);
+
+    //    - Member cannot delete pools (403)
+    const memberDeletePool = await apiReq(`/telegram/pools/${createdPool.json.id}`, {
+      method: "DELETE",
+      cookie: memberCookie,
+    });
+    expect(memberDeletePool.status).toBe(403);
+
+    //    - Admin cleanly deletes the empty newly created pool (200)
+    const deleteEmptyPool = await apiReq(`/telegram/pools/${createdPool.json.id}`, {
+      method: "DELETE",
+      cookie: adminCookie,
+    });
+    expect(deleteEmptyPool.status).toBe(200);
+    expect(deleteEmptyPool.json.ok).toBe(true);
+
+    //    - Deleting the ONLY remaining pool MUST fail with 400!
+    const deleteLastPool = await apiReq("/telegram/pools/pool_system_default", {
+      method: "DELETE",
+      cookie: adminCookie,
+    });
+    expect(deleteLastPool.status).toBe(400);
   });
 });

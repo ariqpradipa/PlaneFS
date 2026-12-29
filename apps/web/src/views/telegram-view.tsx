@@ -69,10 +69,12 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   api,
   type BotProbeResultDTO,
   type ChannelProbeResultDTO,
+  type StoragePoolDTO,
   type TelegramBotDTO,
   type TelegramChannelDTO,
 } from "@/lib/api";
@@ -182,6 +184,8 @@ export function TelegramView({ isAdmin }: TelegramViewProps) {
   const [addingChannel, setAddingChannel] = React.useState(false);
 
   // Delete confirmations
+  const [deletePool, setDeletePool] = React.useState<StoragePoolDTO | null>(null);
+  const [deletingPool, setDeletingPool] = React.useState(false);
   const [deleteBot, setDeleteBot] = React.useState<TelegramBotDTO | null>(null);
   const [deleteChannel, setDeleteChannel] = React.useState<TelegramChannelDTO | null>(null);
 
@@ -432,6 +436,21 @@ export function TelegramView({ isAdmin }: TelegramViewProps) {
     }
   };
 
+  const handleDeletePool = async () => {
+    if (!deletePool) return;
+    setDeletingPool(true);
+    try {
+      await api.deleteTelegramPool(deletePool.id);
+      toast.success(`Storage pool "${deletePool.name}" deleted`);
+      setDeletePool(null);
+      invalidate();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to delete storage pool");
+    } finally {
+      setDeletingPool(false);
+    }
+  };
+
   const handleExportMetadata = async () => {
     setExportingMeta(true);
     try {
@@ -516,10 +535,36 @@ export function TelegramView({ isAdmin }: TelegramViewProps) {
               <Card key={p.id} size="sm" className="hover:ring-foreground/20">
                 <CardHeader className="pb-1">
                   <div className="flex items-center justify-between gap-2">
-                    <CardTitle className="text-sm">{p.name}</CardTitle>
-                    <Badge variant="outline" className="font-mono text-[10px]">
-                      {p.transportKind ?? p.transportMode}
-                    </Badge>
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <CardTitle className="truncate text-sm">{p.name}</CardTitle>
+                      {p.isDefault && (
+                        <Badge variant="secondary" className="shrink-0 text-[10px]">
+                          Default
+                        </Badge>
+                      )}
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <Badge variant="outline" className="font-mono text-[10px]">
+                        {p.transportKind ?? p.transportMode}
+                      </Badge>
+                      {isAdmin && pools.length > 1 && (
+                        <Tooltip>
+                          <TooltipTrigger
+                            render={
+                              <Button
+                                variant="ghost"
+                                size="icon-xs"
+                                aria-label={`Delete pool ${p.name}`}
+                                onClick={() => setDeletePool(p)}
+                              >
+                                <Trash2Icon className="size-3.5 text-destructive" />
+                              </Button>
+                            }
+                          />
+                          <TooltipContent>Delete storage pool</TooltipContent>
+                        </Tooltip>
+                      )}
+                    </div>
                   </div>
                   <CardDescription className="text-xs tabular-nums">
                     {p.bots.length} bot(s) · {p.channels.length} channel(s) · Effective{" "}
@@ -1361,6 +1406,32 @@ export function TelegramView({ isAdmin }: TelegramViewProps) {
           </form>
         </DialogContent>
       </Dialog>
+
+      {/* Delete Storage Pool AlertDialog */}
+      <AlertDialog open={Boolean(deletePool)} onOpenChange={(o) => !o && !deletingPool && setDeletePool(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Delete storage pool &quot;{deletePool?.name}&quot;?</AlertDialogTitle>
+            <AlertDialogDescription>
+              This removes the pool along with its {deletePool?.bots.length ?? 0} bot registration(s) and{" "}
+              {deletePool?.channels.length ?? 0} channel link(s) from PlaneFS (messages inside Telegram are not
+              deleted). Deletion is blocked automatically if any live chunk replicas or active migration jobs still
+              reference this pool.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={deletingPool}>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              variant="destructive"
+              disabled={deletingPool}
+              onClick={() => void handleDeletePool()}
+            >
+              {deletingPool && <Spinner className="size-3.5" />}
+              Delete Pool
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       {/* Delete Bot AlertDialog */}
       <AlertDialog open={Boolean(deleteBot)} onOpenChange={(o) => !o && setDeleteBot(null)}>

@@ -660,6 +660,11 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify(payload),
     }),
+  deleteTelegramPool: (id: string) =>
+    request<{ ok: boolean; id: string; promotedDefaultPoolId: string | null }>(
+      `/telegram/pools/${encodeURIComponent(id)}`,
+      { method: "DELETE" },
+    ),
 
   // Built-In Storage Migrations & Re-Chunking
   planStorageMigration: (payload: Partial<CreateStorageMigrationInput> & { kind: StorageMigrationKind; bucket: string }) =>
