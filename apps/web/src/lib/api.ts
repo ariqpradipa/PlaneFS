@@ -1,5 +1,6 @@
 import type {
   AccessTier,
+  BucketCorsRule,
   AdminUserDTO,
   GatewayCredentialDTO,
   GatewayCredentialKind,
@@ -80,10 +81,18 @@ export interface BucketSummaryDTO {
   dedupEnabled: boolean;
   inlineThresholdBytes: number;
   replicationFactor: number;
+  /** Stored S3 CORS rules (JSON) as returned by the bucket listing; use getBucketCors for parsed rules. */
+  corsJson?: string | null;
   createdAt: number;
   objectCount: number;
   totalBytes: number;
   r2CachedBytes: number;
+}
+
+export interface BucketCorsDTO {
+  bucket: string;
+  configured: boolean;
+  rules: BucketCorsRule[];
 }
 
 export interface ObjectListEntryDTO {
@@ -385,6 +394,14 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify(payload),
     }),
+  getBucketCors: (name: string) => request<BucketCorsDTO>(`/buckets/${encodeURIComponent(name)}/cors`),
+  putBucketCors: (name: string, rules: BucketCorsRule[]) =>
+    request<BucketCorsDTO>(`/buckets/${encodeURIComponent(name)}/cors`, {
+      method: "PUT",
+      body: JSON.stringify({ CORSRules: rules }),
+    }),
+  deleteBucketCors: (name: string) =>
+    request<BucketCorsDTO>(`/buckets/${encodeURIComponent(name)}/cors`, { method: "DELETE" }),
   deleteBucket: (name: string, force = false) =>
     request<{ ok: boolean }>(`/buckets/${encodeURIComponent(name)}${force ? "?force=true" : ""}`, {
       method: "DELETE",

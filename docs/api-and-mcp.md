@@ -34,6 +34,33 @@ Supported S3 features include:
 - `STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER`, `CRC32`, `CRC32C`, `CRC64NVME`, `SHA1`, `SHA256`, `Content-MD5`, and SigV4 Presigned Browser `POST`.
 - **Reverse-Proxy SigV4 & Origin Resilience (Nginx / Caddy / Cloudflare):** Automatically tolerates proxies that strip `Expect: 100-continue` (fixes `aws-sdk-go` / `rclone` retry `SignatureDoesNotMatch`), omit `Content-Length: 0` or `x-amz-decoded-content-length`, normalize `Host` default `:443`/`:80` ports or set `X-Forwarded-Host`, and handles RFC 3986 `+` -> `%2B` query encoding (Base64 `continuation-token`). Resolves public `https://` origins across S3 `<Location>`, presigned/stream URLs, OpenAPI, CORS, and WebDAV `Destination` via `X-Forwarded-Proto`, RFC 7239 `Forwarded`, and Cloudflare `CF-Visitor`. *(On Nginx, include `merge_slashes off;` and `chunked_transfer_encoding on;` — see [`deploy/systemd/proxy/nginx.conf.example`](../deploy/systemd/proxy/nginx.conf.example)).*
 
+### Bucket CORS (browser apps such as Ente Photos web)
+
+Browsers only let a web app on another origin read S3 responses (or upload with `PUT`/`POST`) when the bucket has a CORS rule for that origin. Manage rules in the console (**Buckets → ⋯ → CORS Rules**), with `aws s3api put-bucket-cors`, or with the Management API:
+
+| Method & Path | Permission | Description |
+| :--- | :--- | :--- |
+| `GET /_planefs/api/v1/buckets/:name/cors` | `buckets:read` | `{ bucket, configured, rules }` (rules in AWS `CORSRules` shape). |
+| `PUT /_planefs/api/v1/buckets/:name/cors` | `buckets:policy` | Replace all rules. Body `{ "CORSRules": [...] }` or a bare array. Invalid rules return `400` with the field path. |
+| `DELETE /_planefs/api/v1/buckets/:name/cors` | `buckets:policy` | Remove all rules. |
+
+Rules follow AWS S3: the first rule whose origin, method (`Access-Control-Request-Method`) and every requested header match wins; a preflight that no rule allows gets `403`. Allowed methods are `GET`, `PUT`, `POST`, `DELETE`, `HEAD`. Origins are written as `scheme://host[:port]` with no path, plus three wildcard forms: `*` (any origin), `https://*.example.com` (any subdomain, not `example.com` itself) and `http://localhost:*` (any port). Broader patterns such as `https://*example.com` or `https://*.com` are rejected. Buckets without rules keep the previous behaviour (permissive preflights and read-only CORS on presigned/public reads).
+
+```json
+{
+  "CORSRules": [
+    {
+      "ID": "ente-web",
+      "AllowedOrigins": ["https://photos.example.com"],
+      "AllowedMethods": ["GET", "HEAD", "PUT", "POST", "DELETE"],
+      "AllowedHeaders": ["*"],
+      "ExposeHeaders": ["ETag", "x-amz-version-id"],
+      "MaxAgeSeconds": 3600
+    }
+  ]
+}
+```
+
 ---
 
 ## 2. Native WebDAV Server (`/_planefs/dav/*`)

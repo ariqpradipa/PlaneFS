@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Building2Icon,
   FolderOpenIcon,
+  GlobeIcon,
   HardDriveIcon,
   LockIcon,
   MoreHorizontalIcon,
@@ -73,6 +74,8 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import type { SystemStatusDTO } from "@planefs/contracts";
+import { parseStoredCorsRules } from "@planefs/contracts/cors";
+import { BucketCorsSheet } from "@/components/bucket-cors-sheet";
 import { api, type BucketSummaryDTO } from "@/lib/api";
 import { cacheTierLabels, formatBytes, formatDate, validateBucketName } from "@/lib/format";
 import { useRouter } from "@/lib/router";
@@ -85,6 +88,7 @@ export function BucketsView({ status }: { status: SystemStatusDTO }) {
   const [search, setSearch] = React.useState("");
   const [createOpen, setCreateOpen] = React.useState(false);
   const [editBucket, setEditBucket] = React.useState<BucketSummaryDTO | null>(null);
+  const [corsBucket, setCorsBucket] = React.useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = React.useState<BucketSummaryDTO | null>(null);
   const [forceDelete, setForceDelete] = React.useState(false);
   const [deleting, setDeleting] = React.useState(false);
@@ -360,6 +364,12 @@ export function BucketsView({ status }: { status: SystemStatusDTO }) {
                           dedup
                         </Badge>
                       )}
+                      {Boolean(parseStoredCorsRules(b.corsJson)?.length) && (
+                        <Badge variant="outline" className="gap-1 text-[10px]">
+                          <GlobeIcon className="size-2.5 text-sky-500" />
+                          CORS
+                        </Badge>
+                      )}
                     </div>
                   </TableCell>
                   <TableCell className="text-xs text-muted-foreground tabular-nums">
@@ -390,6 +400,10 @@ export function BucketsView({ status }: { status: SystemStatusDTO }) {
                           <DropdownMenuItem onClick={() => openEdit(b)}>
                             <Settings2Icon className="size-4" />
                             <span>Bucket Settings</span>
+                          </DropdownMenuItem>
+                          <DropdownMenuItem onClick={() => setCorsBucket(b.name)}>
+                            <GlobeIcon className="size-4" />
+                            <span>CORS Rules</span>
                           </DropdownMenuItem>
                           <DropdownMenuSeparator />
                           <DropdownMenuItem
@@ -564,6 +578,27 @@ export function BucketsView({ status }: { status: SystemStatusDTO }) {
                 <span className="text-sm font-medium">Chunk Deduplication</span>
                 <Switch checked={editDedup} onCheckedChange={setEditDedup} />
               </div>
+              <div className="flex items-center justify-between rounded-lg border p-3">
+                <div>
+                  <div className="text-sm font-medium">CORS Rules</div>
+                  <div className="text-xs text-muted-foreground">
+                    {parseStoredCorsRules(editBucket?.corsJson)?.length ? "Configured for browser apps" : "Not configured"}
+                  </div>
+                </div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    const name = editBucket?.name ?? null;
+                    setEditBucket(null);
+                    setCorsBucket(name);
+                  }}
+                >
+                  <GlobeIcon className="size-3.5" />
+                  Manage
+                </Button>
+              </div>
             </FieldGroup>
             <DialogFooter>
               <Button type="button" variant="outline" onClick={() => setEditBucket(null)}>
@@ -577,6 +612,9 @@ export function BucketsView({ status }: { status: SystemStatusDTO }) {
           </form>
         </DialogContent>
       </Dialog>
+
+      {/* Bucket CORS rules (Access-Control-Allow-Origin) */}
+      <BucketCorsSheet bucket={corsBucket} onOpenChange={(o) => !o && setCorsBucket(null)} />
 
       {/* Delete Bucket AlertDialog */}
       <AlertDialog open={Boolean(deleteTarget)} onOpenChange={(o) => !o && setDeleteTarget(null)}>
