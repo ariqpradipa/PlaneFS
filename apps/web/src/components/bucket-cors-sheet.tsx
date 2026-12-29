@@ -17,6 +17,7 @@ import {
   CORS_METHODS,
   CORS_RULE_PRESETS,
   corsOriginError,
+  corsRequestOriginError,
   findMatchingCorsRule,
   normalizeCorsRules,
   parseRequestedHeaders,
@@ -101,13 +102,23 @@ interface RuleFormState {
 }
 
 function ruleToForm(rule?: BucketCorsRule): RuleFormState {
+  if (rule) {
+    return {
+      id: rule.ID ?? "",
+      origins: rule.AllowedOrigins.join("\n"),
+      methods: rule.AllowedMethods,
+      allowedHeaders: (rule.AllowedHeaders ?? []).join("\n"),
+      exposeHeaders: (rule.ExposeHeaders ?? []).join("\n"),
+      maxAge: rule.MaxAgeSeconds !== undefined ? String(rule.MaxAgeSeconds) : "",
+    };
+  }
   return {
-    id: rule?.ID ?? "",
-    origins: (rule?.AllowedOrigins ?? []).join("\n"),
-    methods: rule?.AllowedMethods ?? ["GET", "HEAD"],
-    allowedHeaders: (rule?.AllowedHeaders ?? []).join("\n"),
-    exposeHeaders: (rule?.ExposeHeaders ?? ["ETag"]).join("\n"),
-    maxAge: rule?.MaxAgeSeconds !== undefined ? String(rule.MaxAgeSeconds) : "3600",
+    id: "",
+    origins: "",
+    methods: ["GET", "HEAD"],
+    allowedHeaders: "",
+    exposeHeaders: "ETag",
+    maxAge: "3600",
   };
 }
 
@@ -372,7 +383,7 @@ function OriginTester({ rules }: { rules: BucketCorsRule[] }) {
   const [method, setMethod] = React.useState<CorsMethod>("PUT");
   const [headers, setHeaders] = React.useState("content-type");
   const trimmed = origin.trim();
-  const originError = trimmed && trimmed !== "*" ? corsOriginError(trimmed) : null;
+  const originError = trimmed ? corsRequestOriginError(trimmed) : null;
   const match = trimmed && !originError
     ? findMatchingCorsRule(rules, { origin: trimmed, method, requestHeaders: parseRequestedHeaders(headers) })
     : null;
@@ -533,8 +544,13 @@ function CorsRulesEditor({
 
   const handleTabChange = (value: unknown) => {
     const v = String(value);
-    // Leaving the JSON tab applies valid JSON to the rule list.
-    if (v === "rules" && tab === "json" && jsonCheck.rules) setDraft(jsonCheck.rules);
+    if (v === "rules" && tab === "json") {
+      if (!jsonCheck.rules) {
+        toast.error("Fix the JSON validation error before switching back to Rules.");
+        return;
+      }
+      setDraft(jsonCheck.rules);
+    }
     setTab(v);
   };
 

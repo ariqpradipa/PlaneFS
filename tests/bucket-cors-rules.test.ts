@@ -6,6 +6,7 @@ import {
   corsHeaderMatches,
   corsOriginError,
   corsOriginMatches,
+  corsRequestOriginError,
   findMatchingCorsRule,
   normalizeCorsOrigin,
   normalizeCorsRules,
@@ -43,6 +44,8 @@ describe("normalizeCorsOrigin", () => {
       "https://ex*ample.com",
       "*.example.com",
       "https://example.com:99999",
+      "https://example.com:0",
+      "http://localhost:080",
       "https://exa mple.com",
       "",
     ]) {
@@ -51,6 +54,14 @@ describe("normalizeCorsOrigin", () => {
     expect(corsOriginError("https://example.com/")).toContain("trailing");
     expect(corsOriginError("https://*.com")).toContain("too broad");
     expect(corsOriginError("https://ok.example.com")).toBeNull();
+
+    // Concrete browser request origin validator rejects wildcards and "*"
+    expect(corsRequestOriginError("https://photos.example.com")).toBeNull();
+    expect(corsRequestOriginError("http://localhost:5173")).toBeNull();
+    expect(corsRequestOriginError("*")).toContain("concrete browser origin");
+    expect(corsRequestOriginError("https://*.example.com")).toContain("wildcards belong in the rule");
+    expect(corsRequestOriginError("http://localhost:*")).toContain("wildcards belong in the rule");
+    expect(corsRequestOriginError("null")).toContain("null");
   });
 });
 
@@ -93,6 +104,7 @@ describe("corsOriginMatches", () => {
 describe("headers", () => {
   it("matches header names case-insensitively with one wildcard", () => {
     expect(corsHeaderMatches("*", "Authorization")).toBe(true);
+    expect(corsHeaderMatches("*", "bad header\t")).toBe(false);
     expect(corsHeaderMatches("x-amz-*", "X-Amz-Date")).toBe(true);
     expect(corsHeaderMatches("x-amz-*", "content-type")).toBe(false);
     expect(corsHeaderMatches("Content-Type", "content-type")).toBe(true);
@@ -197,8 +209,23 @@ describe("parseStoredCorsRules", () => {
     expect(parseStoredCorsRules("not json")).toBeNull();
     expect(
       parseStoredCorsRules(
-        JSON.stringify([{ AllowedOrigins: ["*"], AllowedMethods: ["get"], AllowedHeaders: [], ExposeHeaders: [], MaxAgeSeconds: undefined }]),
+        JSON.stringify([
+          {
+            AllowedOrigins: ["*"],
+            AllowedMethods: ["get"],
+            AllowedHeaders: ["content-type", 123, null],
+            ExposeHeaders: ["ETag", { bad: true }],
+            MaxAgeSeconds: undefined,
+          },
+        ]),
       ),
-    ).toEqual([{ AllowedOrigins: ["*"], AllowedMethods: ["GET"] }]);
+    ).toEqual([
+      {
+        AllowedOrigins: ["*"],
+        AllowedMethods: ["GET"],
+        AllowedHeaders: ["content-type"],
+        ExposeHeaders: ["ETag"],
+      },
+    ]);
   });
 });
