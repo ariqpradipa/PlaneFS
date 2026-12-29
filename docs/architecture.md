@@ -1,6 +1,6 @@
 # PlaneFS Architecture
 
-PlaneFS runs a **single unified TypeScript core (`@planefs/core`)** identically across **Cloudflare Workers (`workerd`)** and **Self-Hosted Docker (`Bun`)**, complemented by optional native **Rust daemons (`planefs-engine`, `planefs-gateway`, `planefs-mount`)** and a **hardened SMB 3.1.1 sidecar (`planefs-smb`)** for high-throughput streaming, cross-channel erasure coding, media thumbnails, and native OS file/block mounts.
+PlaneFS runs a **single unified TypeScript core (`@planefs/core`)** identically across **Cloudflare Workers (`workerd`)**, **Self-Hosted Docker (`Bun`)**, and **Bare-Metal Linux VMs (`systemd`, Alpine OpenRC, NixOS)**, complemented by optional native **Rust daemons (`planefs-engine`, `planefs-gateway`, `planefs-mount`)**, an optional **Local Telegram Bot API Server (`--local`)**, and a **hardened SMB 3.1.1 sidecar (`planefs-smb`)** for high-throughput streaming, cross-channel erasure coding, media thumbnails, and native OS file/block mounts.
 
 ---
 
@@ -41,9 +41,9 @@ PlaneFS strictly keeps **Telegram private channels** as the authoritative durabl
 
 ## 3. Multi-GB Sharding & O(1) Zero-Copy Operations
 
-- **Automatic Chunk Sharding:** Large uploads (including 10 GiB+ files) are split into encrypted Telegram chunks (`16 MiB` default on Bot API; up to `512 MiB–2 GiB` with `planefs-engine` + Local Bot API) tracked in `object_chunks` using D1-safe batched writes.
-- **Zero-Copy `CompleteMultipartUpload`, `CopyObject`, & `UploadPartCopy`:** Operations compose chunk pointer ranges inside the metadata database without re-uploading a single byte to Telegram (also leveraged by WebDAV `COPY` / `MOVE`).
-- **Deduplication & Garbage Collection:** Tenant-isolated HMAC chunk hashes (`computeTenantDedupHash`) enable safe per-tenant deduplication with reference-counted deferred GC via Cloudflare Queues/Cron or self-hosted interval sweepers.
+- **Automatic Chunk Sharding & Zero-Migration Local Bot API Upgrade:** Large uploads (including 10 GiB–5 TiB multipart uploads with dynamic >156 GiB part scaling) are split into encrypted Telegram chunks (`16 MiB` safe default on public `api.telegram.org`, hard-capped below Telegram's 20 MiB download ceiling; `64 MiB` recommended default and configurable up to `512 MiB`–`2,000 MiB` when paired with a self-hosted [Local Bot API Server (`--local`)](local-bot-api.md) with canonicalized O(1) direct-disk reads). Because every chunk's exact plaintext/ciphertext size is recorded in `chunks` & `object_chunks`, upgrading from `16 MiB` to `64–512 MiB` requires **zero data migration** — existing chunks remain readable alongside new larger chunks.
+- **Atomic Chunk Persistence & Zero-Copy Operations:** Every chunk is uploaded to Telegram **before** persisting its `chunks` metadata row (with automatic multi-bot failover), preventing zero-replica orphan chunks on transient upstream errors. `CompleteMultipartUpload`, `CopyObject`, `UploadPartCopy`, prefix/folder renames, and chunk-spliced `object-patch` compose pointer ranges inside the metadata database without re-uploading unchanged bytes to Telegram (also leveraged by WebDAV `COPY` / `MOVE`).
+- **Tenant-Isolated Convergent Encrypted Deduplication & GC:** On buckets with both deduplication and `PFENC1` encryption enabled (excluding SSE-C), PlaneFS derives a deterministic tenant+bucket-scoped convergent DEK (`HKDF-SHA-512` over Tenant TKEK + bucket + plaintext chunk hash) with chunk-scoped AAD so identical chunks uploaded across objects within the same bucket safely deduplicate while remaining cryptographically isolated across tenants and buckets, backed by reference-counted deferred GC via Cloudflare Queues/Cron or self-hosted interval sweepers.
 
 ---
 
@@ -71,7 +71,7 @@ Because every 64 KiB frame is independently authenticated with a deterministic X
 
 - The S3 Data Plane (`GET /:bucket/:key`), dedicated Media Streaming Gateway (`GET /_planefs/stream/:bucket/:key`), and Native WebDAV server (`GET /_planefs/dav/:bucket/*`) all support:
   - Exact `HTTP 206 Partial Content`, `Accept-Ranges: bytes`, `If-Range`, `If-None-Match` (`304 Not Modified`), and `416 Range Not Satisfiable` (`Content-Range: bytes */total`).
-  - **Cloudflare Workers Free Open-Range Windowing:** Automatically clamps open-ended player requests (`Range: bytes=0-`) into safe sliding windows (`8 MiB` on S3/Stream, `16 MiB` on WebDAV) so Workers Free never exceeds memory or subrequest caps during continuous scrubbing.
+  - **Cloudflare Workers Free Open-Range Windowing:** Automatically clamps open-ended player requests (`Range: bytes=0-`) into safe **`16 MiB` sliding windows** across S3, Media Streaming, and WebDAV so Workers Free never exceeds memory or subrequest caps during continuous scrubbing.
   - **Concurrent Lookahead Prefetch:** Streams multi-chunk objects with 3-chunk lookahead pipelining and partial-frame `PFENC1` seek decryption.
   - **HLS/DASH Playlist Rewriting:** Automatically appends short-lived HMAC playback tokens (`?token=...`) to relative `.m3u8` / `.mpd` segment references so media players (VLC, MPV, Safari, `hls.js`) play private encrypted streams seamlessly.
 

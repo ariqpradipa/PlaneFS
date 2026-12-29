@@ -16,9 +16,10 @@ import {
   type SystemStatusDTO,
   type PlanefsScopePermission,
   updateQuotaSchema,
+  updateStoragePoolSchema,
   updateSystemSettingsSchema,
 } from "@planefs/contracts";
-import { and, asc, desc, eq, isNull, like, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, like, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import type { PlanefsAuth } from "../auth/create-auth.js";
 import {
@@ -96,6 +97,7 @@ import {
   verifyAuditLogChain,
 } from "../security/hardening.js";
 import { S3DomainError, type PlanefsStorageEngine } from "../storage/engine.js";
+import { BotApiTransport, logOutFromCloudBotApi } from "../telegram/bot-api.js";
 import { RustEngineTransport } from "../telegram/engine-client.js";
 import type { DecryptedBot, StorageChannelInfo } from "../telegram/types.js";
 
@@ -1557,7 +1559,8 @@ export function createPlanefsMcpRouter(deps: McpServerDeps) {
     },
     {
       name: "planefs_list_telegram_pools",
-      description: "Instance Admin: inspect Telegram storage pools, bots (hints/health/FloodWait, never raw tokens), channels, and DR manifest snapshots.",
+      description:
+        "Instance Admin: inspect Telegram storage pools (including active transport and effective chunk size), bots (hints/health/FloodWait, never raw tokens), channels, and DR manifest snapshots.",
       minTier: "instance_admin",
       requiredPermissions: ["telegram:read"],
       idempotent: true,
@@ -1567,31 +1570,48 @@ export function createPlanefsMcpRouter(deps: McpServerDeps) {
         const bots = await db.select().from(schema.telegramBots);
         const channels = await db.select().from(schema.telegramChannels);
         const snapshots = await db.select().from(schema.manifestSnapshots).orderBy(desc(schema.manifestSnapshots.createdAt)).limit(10);
+        const { transport: activeTransport, hasActiveNode } = await deps.engine.resolveActiveTransport();
         return {
-          pools: pools.map((p: any) => ({
-            ...p,
-            bots: bots
-              .filter((b: any) => b.poolId === p.id)
-              .map((b: any) => ({
-                id: b.id,
-                label: b.label,
-                username: b.username,
-                tokenHint: b.tokenHint,
-                enabled: Boolean(b.enabled),
-                weight: b.weight,
-                maxConcurrency: b.maxConcurrency,
-                floodWaitUntil: b.floodWaitUntil,
-                lastHealthStatus: b.lastHealthStatus,
-              })),
-            channels: channels.filter((ch: any) => ch.poolId === p.id),
-          })),
+          pools: pools.map((p: any) => {
+            const effectiveChunkSizeBytes =
+              p.transportMode === "memory"
+                ? deps.engine.resolveEffectiveChunkBytes(p.chunkSizeBytes, deps.engine.defaultTransport, false)
+                : deps.engine.resolveEffectiveChunkBytes(p.chunkSizeBytes, activeTransport, hasActiveNode);
+            const transportMaxChunkBytes =
+              p.transportMode === "memory" ? deps.engine.defaultTransport.maxChunkBytes : activeTransport.maxChunkBytes;
+            const transportKind =
+              p.transportMode === "memory" ? deps.engine.defaultTransport.kind : activeTransport.kind;
+            return {
+              ...p,
+              effectiveChunkSizeBytes,
+              transportMaxChunkBytes,
+              transportKind,
+              bots: bots
+                .filter((b: any) => b.poolId === p.id)
+                .map((b: any) => ({
+                  id: b.id,
+                  label: b.label,
+                  username: b.username,
+                  tokenHint: b.tokenHint,
+                  enabled: Boolean(b.enabled),
+                  weight: b.weight,
+                  maxConcurrency: b.maxConcurrency,
+                  floodWaitUntil: b.floodWaitUntil,
+                  totalBytesTransferred: b.totalBytesTransferred,
+                  lastHealthStatus: b.lastHealthStatus,
+                  lastHealthCheckAt: b.lastHealthCheckAt,
+                })),
+              channels: channels.filter((ch: any) => ch.poolId === p.id),
+            };
+          }),
           snapshots,
         };
       },
     },
     {
       name: "planefs_manage_telegram_pool",
-      description: "Instance Admin: add/toggle/delete Telegram bots or channels, probe a channel, or pin a DR manifest snapshot.",
+      description:
+        "Instance Admin: update a pool's name or chunkSizeBytes (0 = Auto, or 1 MiB–512 MiB), add/toggle/delete Telegram bots or channels, probe a channel via the active transport, log bots out of Telegram Cloud Bot API for Local Bot API migration, or pin a DR manifest snapshot.",
       minTier: "instance_admin",
       requiredPermissions: ["telegram:manage"],
       mutating: true,
@@ -1599,26 +1619,93 @@ export function createPlanefsMcpRouter(deps: McpServerDeps) {
         type: "object",
         required: ["action"],
         properties: {
-          action: { type: "string", enum: ["add_bot", "toggle_bot", "delete_bot", "add_channel", "probe_channel", "delete_channel", "pin_snapshot"] },
+          action: {
+            type: "string",
+            enum: [
+              "update_pool",
+              "add_bot",
+              "toggle_bot",
+              "delete_bot",
+              "logout_cloud",
+              "add_channel",
+              "probe_channel",
+              "delete_channel",
+              "pin_snapshot",
+            ],
+          },
           poolId: { type: "string" },
+          name: { type: "string", description: "Pool display name (for update_pool)" },
+          chunkSizeBytes: {
+            type: "integer",
+            minimum: 0,
+            description: "Target chunk size in bytes for update_pool (0 = Auto, or 1 MiB–512 MiB; clamped to active transport cap)",
+          },
           botId: { type: "string" },
+          botIds: {
+            type: "array",
+            items: { type: "string" },
+            description: "Optional list of bot IDs to log out from api.telegram.org (defaults to all enabled bots)",
+          },
           channelId: { type: "string" },
           token: { type: "string" },
           label: { type: "string" },
+          weight: { type: "integer", minimum: 1 },
+          maxConcurrency: { type: "integer", minimum: 1 },
           enabled: { type: "boolean" },
           chatId: { type: "string" },
           title: { type: "string" },
           role: { type: "string", enum: ["primary", "replica", "manifest"] },
         },
       },
-      execute: async (args) => {
+      execute: async (args, { principal }) => {
         const action = String(args.action ?? "");
         const masterKey = await masterKeyPromise;
+        if (action === "update_pool") {
+          const poolId = String(args.poolId ?? "").trim();
+          if (!poolId) throw new ControlPlaneError("poolId is required for update_pool", 400);
+          const parsed = updateStoragePoolSchema.safeParse({
+            ...(args.name !== undefined ? { name: args.name } : {}),
+            ...(args.chunkSizeBytes !== undefined ? { chunkSizeBytes: args.chunkSizeBytes } : {}),
+          });
+          if (!parsed.success) throw new ControlPlaneError(parsed.error.issues[0]?.message ?? "Invalid pool update", 400);
+          const [existing] = await db.select().from(schema.storagePools).where(eq(schema.storagePools.id, poolId)).limit(1);
+          if (!existing) throw new ControlPlaneError("Storage pool not found", 404);
+          const nextName = parsed.data.name?.trim() || existing.name;
+          const nextChunkSizeBytes =
+            typeof parsed.data.chunkSizeBytes === "number" ? parsed.data.chunkSizeBytes : existing.chunkSizeBytes;
+          await db
+            .update(schema.storagePools)
+            .set({ name: nextName, chunkSizeBytes: nextChunkSizeBytes })
+            .where(eq(schema.storagePools.id, poolId));
+          const { transport: activeTransport, hasActiveNode } = await deps.engine.resolveActiveTransport(existing.transportMode);
+          const effectiveChunkSizeBytes = deps.engine.resolveEffectiveChunkBytes(
+            nextChunkSizeBytes,
+            activeTransport,
+            hasActiveNode,
+          );
+          await writeMcpAudit(principal, "telegram:update_pool", nextName, "ok", {
+            poolId,
+            chunkSizeBytes: nextChunkSizeBytes,
+            effectiveChunkSizeBytes,
+            transportMaxChunkBytes: activeTransport.maxChunkBytes,
+          });
+          return {
+            ok: true,
+            id: poolId,
+            name: nextName,
+            chunkSizeBytes: nextChunkSizeBytes,
+            effectiveChunkSizeBytes,
+            transportMaxChunkBytes: activeTransport.maxChunkBytes,
+            transportKind: activeTransport.kind,
+          };
+        }
         if (action === "add_bot") {
           const parsed = addTelegramBotSchema.safeParse(args);
           if (!parsed.success) throw new ControlPlaneError(parsed.error.issues[0]?.message ?? "Invalid bot payload", 400);
           const d = parsed.data;
-          const probe = await deps.engine.defaultTransport.testBot(d.token.trim());
+          const cleanToken = d.token.trim().replace(/^bot(?=\d+:)/i, "");
+          const { transport } = await deps.engine.resolveActiveTransport();
+          const probe = await transport.testBot(cleanToken);
           const id = `bot_${randomHex(8)}`;
           const now = Date.now();
           await db.insert(schema.telegramBots).values({
@@ -1627,8 +1714,8 @@ export function createPlanefsMcpRouter(deps: McpServerDeps) {
             label: d.label || probe.username || "Telegram Bot",
             username: probe.username ?? "unknown_bot",
             telegramBotId: probe.botId ?? null,
-            encToken: await encryptSecretString(masterKey, d.token.trim(), 1),
-            tokenHint: `${d.token.slice(0, 6)}...${d.token.slice(-4)}`,
+            encToken: await encryptSecretString(masterKey, cleanToken, 1),
+            tokenHint: `${cleanToken.slice(0, 6)}...${cleanToken.slice(-4)}`,
             enabled: true,
             weight: d.weight,
             maxConcurrency: d.maxConcurrency,
@@ -1645,6 +1732,34 @@ export function createPlanefsMcpRouter(deps: McpServerDeps) {
         if (action === "delete_bot") {
           await db.delete(schema.telegramBots).where(eq(schema.telegramBots.id, String(args.botId ?? "")));
           return { ok: true };
+        }
+        if (action === "logout_cloud") {
+          const filterIds =
+            Array.isArray(args.botIds) && args.botIds.length > 0 ? new Set(args.botIds.map(String)) : null;
+          const allBots = await db.select().from(schema.telegramBots);
+          const targetBots = allBots.filter((b: any) => (filterIds ? filterIds.has(b.id) : Boolean(b.enabled)));
+          if (targetBots.length === 0) {
+            return { ok: true, migratedCount: 0, results: [] };
+          }
+          const results: Array<{ botId: string; username: string; ok: boolean; detail: string }> = [];
+          const loggedOutBotIds: string[] = [];
+          for (const bot of targetBots) {
+            const token = await decryptSecretString(masterKey, bot.encToken);
+            const res = await logOutFromCloudBotApi(token);
+            results.push({ botId: bot.id, username: bot.username, ok: res.ok, detail: res.detail });
+            if (res.ok) loggedOutBotIds.push(bot.id);
+          }
+          if (loggedOutBotIds.length > 0) {
+            await db
+              .update(schema.chunkReplicas)
+              .set({ cachedFilePath: null, filePathExpiresAt: null })
+              .where(inArray(schema.chunkReplicas.uploaderBotId, loggedOutBotIds));
+          }
+          const allOk = results.every((r) => r.ok);
+          await writeMcpAudit(principal, "telegram:bots_logout_cloud", `${loggedOutBotIds.length}/${results.length} bot(s)`, allOk ? "ok" : "warn", {
+            results: results.map((r) => ({ botId: r.botId, username: r.username, ok: r.ok })),
+          });
+          return { ok: allOk, migratedCount: loggedOutBotIds.length, results };
         }
         if (action === "add_channel") {
           const parsed = addTelegramChannelSchema.safeParse(args);
@@ -1674,7 +1789,12 @@ export function createPlanefsMcpRouter(deps: McpServerDeps) {
             floodWaitUntil: botRow.floodWaitUntil,
           };
           const channel: StorageChannelInfo = { id: ch.id, poolId: ch.poolId, chatId: ch.chatId, title: ch.title, role: ch.role as any };
-          return await deps.engine.defaultTransport.probeChannel(bot, channel);
+          const { transport } = await deps.engine.resolveActiveTransport();
+          const res = await transport.probeChannel(bot, channel);
+          if (res.ok) {
+            await db.update(schema.telegramChannels).set({ lastVerifiedAt: Date.now() }).where(eq(schema.telegramChannels.id, ch.id));
+          }
+          return res;
         }
         if (action === "delete_channel") {
           await db.delete(schema.telegramChannels).where(eq(schema.telegramChannels.id, String(args.channelId ?? "")));
@@ -1688,7 +1808,8 @@ export function createPlanefsMcpRouter(deps: McpServerDeps) {
     },
     {
       name: "planefs_manage_processor_nodes",
-      description: "Instance Admin: list, add (with SSRF guard), probe, or delete Rust planefs-engine VPS/Container processor nodes.",
+      description:
+        "Instance Admin: list, add (with SSRF guard & optional CF Access credentials), probe (supports both planefs-engine JWT and local-bot-api endpoints), or delete processor nodes.",
       minTier: "instance_admin",
       requiredPermissions: ["infra:manage"],
       mutating: true,
@@ -1701,6 +1822,12 @@ export function createPlanefsMcpRouter(deps: McpServerDeps) {
           name: { type: "string" },
           kind: { type: "string", enum: ["vps", "cloudflare-container", "local-bot-api", "docker-sidecar"] },
           baseUrl: { type: "string" },
+          maxChunkBytes: { type: "integer", minimum: 1048576 },
+          priority: { type: "integer", minimum: 1 },
+          supportsMtproto: { type: "boolean" },
+          supportsThumbnails: { type: "boolean" },
+          cfAccessClientId: { type: "string" },
+          cfAccessClientSecret: { type: "string" },
         },
       },
       execute: async (args) => {
@@ -1715,8 +1842,14 @@ export function createPlanefsMcpRouter(deps: McpServerDeps) {
               kind: n.kind,
               baseUrl: n.baseUrl,
               enabled: Boolean(n.enabled),
+              supportsMtproto: Boolean(n.supportsMtproto),
+              supportsThumbnails: Boolean(n.supportsThumbnails),
+              maxChunkBytes: n.maxChunkBytes,
+              priority: n.priority,
               lastStatus: n.lastStatus,
               lastLatencyMs: n.lastLatencyMs,
+              lastCheckedAt: n.lastCheckedAt,
+              hasCfAccessAuth: Boolean(n.encCfAccessId),
             })),
           };
         }
@@ -1731,6 +1864,12 @@ export function createPlanefsMcpRouter(deps: McpServerDeps) {
             name: parsed.data.name,
             kind: parsed.data.kind,
             baseUrl: ssrf.normalizedUrl,
+            encCfAccessId: parsed.data.cfAccessClientId
+              ? await encryptSecretString(masterKey, parsed.data.cfAccessClientId, 1)
+              : null,
+            encCfAccessSecret: parsed.data.cfAccessClientSecret
+              ? await encryptSecretString(masterKey, parsed.data.cfAccessClientSecret, 1)
+              : null,
             enabled: true,
             supportsMtproto: parsed.data.supportsMtproto,
             supportsThumbnails: parsed.data.supportsThumbnails,
@@ -1739,19 +1878,27 @@ export function createPlanefsMcpRouter(deps: McpServerDeps) {
             lastStatus: "unknown",
             createdAt: Date.now(),
           });
-          return { id, baseUrl: ssrf.normalizedUrl };
+          return { id, baseUrl: ssrf.normalizedUrl, kind: parsed.data.kind, maxChunkBytes: parsed.data.maxChunkBytes };
         }
         if (action === "probe") {
           const [node] = await db.select().from(schema.processorNodes).where(eq(schema.processorNodes.id, String(args.nodeId ?? ""))).limit(1);
           if (!node) throw new ControlPlaneError("Processor node not found", 404);
           const ssrf = validateOutboundUrlForSsrf(node.baseUrl);
           if (!ssrf.ok) throw new ControlPlaneError(`SSRF guard rejected URL: ${ssrf.reason}`, 400, "SSRF_BLOCKED");
-          const client = new RustEngineTransport({
-            baseUrl: ssrf.normalizedUrl,
-            cfAccessClientId: node.encCfAccessId ? await decryptSecretString(masterKey, node.encCfAccessId) : null,
-            cfAccessClientSecret: node.encCfAccessSecret ? await decryptSecretString(masterKey, node.encCfAccessSecret) : null,
-          });
-          const health = await client.checkHealth();
+          const health =
+            node.kind === "local-bot-api"
+              ? await new BotApiTransport({
+                  apiBaseUrl: ssrf.normalizedUrl,
+                  isLocalBotApi: true,
+                  maxChunkBytes: node.maxChunkBytes,
+                }).checkHealth()
+              : await new RustEngineTransport({
+                  baseUrl: ssrf.normalizedUrl,
+                  getAuthToken: () => deps.engine.getEngineAuthToken(),
+                  cfAccessClientId: node.encCfAccessId ? await decryptSecretString(masterKey, node.encCfAccessId) : null,
+                  cfAccessClientSecret: node.encCfAccessSecret ? await decryptSecretString(masterKey, node.encCfAccessSecret) : null,
+                  maxChunkBytes: node.maxChunkBytes,
+                }).checkHealth();
           await db
             .update(schema.processorNodes)
             .set({ lastStatus: health.ok ? "healthy" : "error", lastLatencyMs: health.latencyMs, lastCheckedAt: Date.now() })
@@ -1806,6 +1953,37 @@ export function createPlanefsMcpRouter(deps: McpServerDeps) {
             const tkek = org.wrappedTkek ? await unwrapKeyBytes(masterKey, org.wrappedTkek) : generateRandomKeyBytes();
             await db.update(schema.organization).set({ wrappedTkek: await wrapKeyBytes(masterKey, tkek, nextVer) }).where(eq(schema.organization.id, org.id));
             rotated++;
+          }
+          for (const bot of await db.select().from(schema.telegramBots)) {
+            const token = await decryptSecretString(masterKey, bot.encToken);
+            await db
+              .update(schema.telegramBots)
+              .set({ encToken: await encryptSecretString(masterKey, token, nextVer) })
+              .where(eq(schema.telegramBots.id, bot.id));
+            rotated++;
+          }
+          for (const keyRow of await db.select().from(schema.s3AccessKeys)) {
+            const secret = await decryptSecretString(masterKey, keyRow.encSecretKey);
+            await db
+              .update(schema.s3AccessKeys)
+              .set({ encSecretKey: await encryptSecretString(masterKey, secret, nextVer) })
+              .where(eq(schema.s3AccessKeys.accessKeyId, keyRow.accessKeyId));
+            rotated++;
+          }
+          for (const node of await db.select().from(schema.processorNodes)) {
+            if (node.encCfAccessId || node.encCfAccessSecret) {
+              const nextId = node.encCfAccessId
+                ? await encryptSecretString(masterKey, await decryptSecretString(masterKey, node.encCfAccessId), nextVer)
+                : null;
+              const nextSec = node.encCfAccessSecret
+                ? await encryptSecretString(masterKey, await decryptSecretString(masterKey, node.encCfAccessSecret), nextVer)
+                : null;
+              await db
+                .update(schema.processorNodes)
+                .set({ encCfAccessId: nextId, encCfAccessSecret: nextSec })
+                .where(eq(schema.processorNodes.id, node.id));
+              rotated++;
+            }
           }
           for (const cred of await db.select().from(schema.gatewayCredentials)) {
             if (cred.encSecretMaterial) {

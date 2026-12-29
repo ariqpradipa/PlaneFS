@@ -11,12 +11,12 @@
   <img alt="TypeScript + Rust" src="https://img.shields.io/badge/Stack-Hono%20TS%20%2B%20Rust-0ea5e9.svg?style=flat-square" />
   <img alt="Multi-Protocol" src="https://img.shields.io/badge/Protocols-S3%20%7C%20WebDAV%20%7C%20FUSE%20%7C%20NFS%20%7C%20SMB3%20%7C%20iSCSI-0369a1.svg?style=flat-square" />
   <img alt="Post-Quantum Ready" src="https://img.shields.io/badge/Crypto-ML--KEM--768%20%2B%20PFENC1-10b981.svg?style=flat-square" />
-  <img alt="Deployment" src="https://img.shields.io/badge/Deploy-Cloudflare%20Free%2FPaid%20%7C%20Docker-18181b.svg?style=flat-square" />
+  <img alt="Deployment" src="https://img.shields.io/badge/Deploy-Cloudflare%20Free%2FPaid%20%7C%20Docker%20%7C%20systemd-18181b.svg?style=flat-square" />
 </p>
 
 # PlaneFS — Enterprise Multi-Protocol Object, File & Block Storage for Telegram
 
-**PlaneFS** is an open-source, **multi-user, multi-tenant, S3-compatible** and **multi-protocol** storage platform (**S3, WebDAV, FUSE, NFSv3+TLS, SMB 3.1.1, and iSCSI**) that uses your own **Telegram private channels** as the authoritative durable storage tier. Built from a **single unified codebase**, it runs identically on **Cloudflare Workers (Free & Paid)**, **Cloudflare Free + External VPS Processor (`cloudflared`)**, and **Self-Hosted Docker**, powered by **Hono TypeScript**, **Better Auth**, **NIST Post-Quantum Cryptography (`ML-KEM-768` + `ML-DSA-65`)**, optional **Rust (`planefs-engine`, `planefs-gateway`, `planefs-mount`)** & **hardened SMB 3.1.1 (`planefs-smb`)** daemons, a **Scoped Streamable HTTP MCP Server**, and a **100% shadcn/ui (Base UI)** management console.
+**PlaneFS** is an open-source, **multi-user, multi-tenant, S3-compatible** and **multi-protocol** storage platform (**S3, WebDAV, FUSE, NFSv3+TLS, SMB 3.1.1, and iSCSI**) that uses your own **Telegram private channels** as the authoritative durable storage tier. Built from a **single unified codebase**, it runs identically on **Cloudflare Workers (Free & Paid)**, **Cloudflare Free + External VPS Processor (`cloudflared`)**, **Self-Hosted Docker**, and **Bare-Metal Linux VMs (`systemd`, Alpine OpenRC, NixOS)**, powered by **Hono TypeScript**, **Better Auth**, **NIST Post-Quantum Cryptography (`ML-KEM-768` + `ML-DSA-65`)**, optional **Rust (`planefs-engine`, `planefs-gateway`, `planefs-mount`)**, **Local Telegram Bot API Server (`--local`)**, & **hardened SMB 3.1.1 (`planefs-smb`)** daemons, a **Scoped Streamable HTTP MCP Server**, and a **100% shadcn/ui (Base UI)** management console.
 
 > [!IMPORTANT]
 > **Independent Project — Not Affiliated with Telegram:** PlaneFS is an independent, community open-source project and is **not affiliated with, endorsed by, sponsored by, or officially connected to Telegram FZ-LLC or Telegram Messenger Inc.** Use strictly at your own risk—see the [Disclaimer & Risk Notice](#disclaimer--use-at-your-own-risk) below.
@@ -51,7 +51,7 @@
 
 | Protocol | 1. Cloudflare Free Only ($0/mo) | 2. Cloudflare Free + VPS Processor | 3. Cloudflare Paid Pro ($5/mo+) | 4. Self-Hosted Docker / VPS |
 | :--- | :--- | :--- | :--- | :--- |
-| **S3 API / Media Stream / MCP** | **Native** *(HTTPS `443`)* | **Native** *(512 MiB–2 GiB chunks)* | **Native** *(Rust Container + KV + Micro-R2)* | **Native** *(unlimited streaming)* |
+| **S3 API / Media Stream / MCP** | **Native** *(HTTPS `443`, `16 MiB` chunks)* | **Native** *(16 MiB public Bot API, or 64–512 MiB / 2 GiB via [Local Bot API](docs/local-bot-api.md))* | **Native** *(Rust Container + KV + Micro-R2)* | **Native** *(unlimited streaming + optional [Local Bot API](docs/local-bot-api.md))* |
 | **WebDAV (`/_planefs/dav/*`)** | **Native** *(HTTPS; 100 MiB edge PUT cap, unlimited 4K movie playback)* | **Native** *(accelerated reads via VPS engine)* | **Native** *(100 MiB edge PUT cap, Container + Micro-R2 reads)* | **Native** *(unlimited streaming PUT & playback)* |
 | **FUSE (`planefs mount`)** | **Client-Side Native** *(HTTPS; Linux FUSE3, macOS zero-kext loopback, WinFsp)* | **Client-Side Native** *(accelerated reads via VPS engine)* | **Client-Side Native** *(accelerated reads via Container)* | **Client-Side Native** *(direct LAN/HTTPS)* |
 | **NFSv3 + RFC 9289 TLS (`:2049`)** | Requires VPS / LAN `planefs-gateway` | **Native on VPS** *(`--profile nfs`)* | Requires VPS / LAN sidecar *(not in CF Containers)* | **Native** *(`--profile nfs`)* |
@@ -65,9 +65,9 @@ Read the complete protocol setup, client mount commands, security rules, and iSC
 ## Key Capabilities
 
 - **Full S3-Compatible Data Plane (Tier 1–3):**
-  - AWS SigV4 (headers, presigned URLs, and Presigned Browser `POST`), Path-Style & Virtual-Hosted-Style addressing (`0%` collision with `/_planefs/*`).
+  - AWS SigV4 (headers, presigned URLs, and Presigned Browser `POST`) with **reverse-proxy resilience** (tolerates Nginx/Caddy/Cloudflare stripping `Expect: 100-continue` on `rclone`/`aws-sdk-go` retries, `Content-Length: 0`, and default `:443`/`:80` ports, plus automatic `X-Forwarded-Proto`/`Forwarded`/`CF-Visitor` HTTPS origin resolution), Path-Style & Virtual-Hosted-Style addressing (`0%` collision with `/_planefs/*`).
   - **2025/2026 AWS SDK Default Checksums:** Native support for `STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER`, `STREAMING-UNSIGNED-PAYLOAD-TRAILER`, `CRC32`, `CRC32C`, `CRC64NVME`, `SHA1`, `SHA256`, `Content-MD5`, and algebraic `FULL_OBJECT`/`COMPOSITE` multipart checksum combination (`aws-cli`, `@aws-sdk/client-s3` v3, `boto3`, `rclone`, `restic`, `minio-mc`, `Cyberduck`, `Immich`, `Nextcloud`, `s3fs-fuse`).
-  - **Multi-GB Sharding & O(1) Zero-Copy Operations:** Automatic chunk sharding for 10 GiB+ multipart uploads; zero-copy `CompleteMultipartUpload`, `CopyObject`, and `UploadPartCopy` (with byte ranges) with zero bytes re-uploaded to Telegram.
+  - **Multi-GB/TB Sharding, Local Bot API & O(1) Zero-Copy Operations:** Automatic chunk sharding (`16 MiB` safe default on public Bot API; `64–512 MiB` up to `2,000 MiB` with optional [Local Bot API Server (`--local`)](docs/local-bot-api.md) and zero-migration chunk-size upgrades) with dynamic >156 GiB multipart part scaling; zero-copy `CompleteMultipartUpload`, `CopyObject`, `UploadPartCopy`, folder renames, and chunk-spliced `object-patch` without re-uploading unchanged bytes to Telegram.
   - Bucket Versioning + DeleteMarkers, CORS, Tagging, Lifecycle rules, JSON Bucket Policies, Object Lock (WORM), Conditional Writes (`If-None-Match` / `If-Match`), `HEAD ?partNumber=N`, `416 Content-Range`, `304 Not Modified`, and Telegram `FloodWait` -> S3 `503 SlowDown`.
 - **Native Multi-Protocol Access (WebDAV, FUSE, NFSv3+TLS, SMB 3.1.1 & iSCSI):**
   - **WebDAV (`/_planefs/dav/*`):** RFC 4918 Class 2 locking (`webdav_locks`), RFC 4331 quotas, `pfs_dav_*` + `PFSA*` + Bearer auth, Windows Explorer MiniRedir support, macOS Finder, Linux `davfs2`, Infuse/VLC/Kodi, Obsidian/Joplin/Zotero — works natively even on **Cloudflare Free ($0/mo)** with a 16 MiB open-range streaming window!
@@ -179,6 +179,10 @@ curl -fsSL https://raw.githubusercontent.com/ariqpradipa/PlaneFS/main/deploy/sys
 
 # Install Fullstack (1 GB RAM ready — adds pre-built Rust engine, NFSv3+TLS, native SMB 3.1.1 & iSCSI):
 curl -fsSL https://raw.githubusercontent.com/ariqpradipa/PlaneFS/main/deploy/systemd/install.sh | sudo bash -s -- --profile fullstack --domain storage.example.com --bind-ip 10.66.0.1 --proxy caddy
+
+# Optional: Enable Local Telegram Bot API Server (--local, 64–512 MiB chunks, zero-migration upgrade):
+# Add `--local-bot-api --tg-api-id YOUR_ID --tg-api-hash YOUR_HASH --chunk-size-mb 64` to either install command,
+# then run `planefs telegram logout-cloud` once if migrating existing bots from api.telegram.org.
 
 # Upgrade later to latest release (atomic binary swap, preserves /etc/planefs & /var/lib/planefs):
 curl -fsSL https://raw.githubusercontent.com/ariqpradipa/PlaneFS/main/deploy/systemd/install.sh | sudo bash -s -- --profile minimal

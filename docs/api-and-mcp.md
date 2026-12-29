@@ -32,6 +32,7 @@ Supported S3 features include:
 - `PutObject`, `GetObject` (`Range`, `If-Range`, `If-None-Match`, `If-Match`, `?partNumber=N`), `HeadObject`, `DeleteObject`, `DeleteObjects` (batch XML with CRC32), `CopyObject` (O(1) zero-copy).
 - `CreateMultipartUpload`, `UploadPart`, `UploadPartCopy` (zero-copy with ranges), `CompleteMultipartUpload` (zero-copy), `AbortMultipartUpload`, `ListParts`, `ListMultipartUploads`.
 - `STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER`, `CRC32`, `CRC32C`, `CRC64NVME`, `SHA1`, `SHA256`, `Content-MD5`, and SigV4 Presigned Browser `POST`.
+- **Reverse-Proxy SigV4 & Origin Resilience (Nginx / Caddy / Cloudflare):** Automatically tolerates proxies that strip `Expect: 100-continue` (fixes `aws-sdk-go` / `rclone` retry `SignatureDoesNotMatch`), omit `Content-Length: 0` or `x-amz-decoded-content-length`, normalize `Host` default `:443`/`:80` ports or set `X-Forwarded-Host`, and handles RFC 3986 `+` -> `%2B` query encoding (Base64 `continuation-token`). Resolves public `https://` origins across S3 `<Location>`, presigned/stream URLs, OpenAPI, CORS, and WebDAV `Destination` via `X-Forwarded-Proto`, RFC 7239 `Forwarded`, and Cloudflare `CF-Visitor`. *(On Nginx, include `merge_slashes off;` and `chunked_transfer_encoding on;` — see [`deploy/systemd/proxy/nginx.conf.example`](../deploy/systemd/proxy/nginx.conf.example)).*
 
 ---
 
@@ -42,7 +43,7 @@ Runs natively across **all 4 deployment modes** (including **Cloudflare Workers 
 - **Methods Supported:** `OPTIONS`, `GET`, `HEAD`, `PUT`, `DELETE`, `PROPFIND`, `PROPPATCH`, `MKCOL`, `COPY`, `MOVE`, `LOCK`, `UNLOCK` (read-only credentials expose `DAV: 1` and `OPTIONS, GET, HEAD, PROPFIND`).
 - **Standards:** RFC 4918 Class 2 locking (`webdav_locks` table across D1/SQLite/PostgreSQL), RFC 4331 quotas (`quota-available-bytes`, `quota-used-bytes`), RFC 5397 (`current-user-principal`), RFC 8144 (`Prefer: return=minimal`), Win32 live properties, and Windows MiniRedir root `OPTIONS /` / `PROPFIND /` hooks.
 - **Security:** Rejects HTTP Basic Auth over non-loopback plain HTTP with `426 Upgrade Required`; enforces live Better Auth ban checks (`401`), IPv4/IPv6 CIDR allowlists (`403`), and bucket/prefix sandboxing.
-- **Streaming & Size Limits:** Unlimited movie playback via `HTTP 206` (`16 MiB` open-range sliding window on Cloudflare Free without VPS); `100 MiB` single-`PUT` cap on Cloudflare Free/Pro edge vs unlimited streaming `PUT` on Self-Hosted Docker.
+- **Streaming & Size Limits:** Unlimited movie playback via `HTTP 206` (`16 MiB` open-range sliding window on Cloudflare Free without VPS); `100 MiB` single-`PUT` cap on Cloudflare Free/Pro edge vs unlimited streaming `PUT` on Self-Hosted Docker and bare-metal `systemd`/OpenRC/NixOS.
 
 ```bash
 # Test WebDAV discovery and bucket listing with a scoped pfs_dav_* credential
@@ -62,7 +63,7 @@ Generate a short-lived HMAC-signed playback URL via `POST /_planefs/api/v1/objec
 curl -X POST https://storage.example.com/_planefs/api/v1/objects/stream-url \
   -H "Authorization: Bearer pfs_mgmt_YOUR_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"bucket":"media-vault","key":"movies/movie-4k.mp4","expiresInSeconds":3600}'
+  -d '{"bucket":"media-vault","key":"movies/movie-4k.mp4","expiresSeconds":3600}'
 ```
 
 Returned stream URLs work directly in `<video>`, `<audio>`, `<img>`, `<iframe src="...pdf">`, VLC, MPV, `ffplay`, and `hls.js` with full byte-range timestamp scrubbing, ETag `304` caching, and `?download=1` attachment mode.
@@ -110,6 +111,21 @@ curl -s https://storage.example.com/_planefs/api/v1/openapi.json | jq .
 | `DELETE /_planefs/api/v1/gateways/iscsi/luns/:id/snapshots/:snapId` | `workspace_admin` (`gateway:manage`) | Delete an iSCSI snapshot. |
 | `POST /_planefs/api/v1/gateways/iscsi/luns/:id/lease` | `workspace_admin` (`gateway:manage`) | `acquire`, `renew`, or `release` an exclusive single-writer RW lease (`409 Conflict` on contention) and report WAL telemetry. |
 
+### Telegram Storage Pools, Local Bot API & Processor Endpoints (`/_planefs/api/v1/telegram/*`, `/admin/processor-nodes/*`)
+
+| Method & Path | Minimum Tier / Permission | Description |
+| :--- | :--- | :--- |
+| `GET /_planefs/api/v1/telegram/pools` | `member` / `instance_admin` (`telegram:read`) | Inspect storage pools (including resolved `effectiveChunkSizeBytes`, `transportMaxChunkBytes`, and `transportKind`), bots (hints & health, never raw tokens), channels, and DR manifest snapshots. |
+| `PATCH /_planefs/api/v1/telegram/pools/:id` | `instance_admin` (`telegram:manage`) | Update a pool's display `name` or target `chunkSizeBytes` (`0` = Auto, or `1 MiB`–`512 MiB`; automatically clamped to the active transport ceiling — `16 MiB` on public `api.telegram.org`, `64 MiB`–`512 MiB` with Local Bot API Server). Zero migration required when switching chunk sizes. |
+| `POST /_planefs/api/v1/telegram/bots/logout-cloud` | `instance_admin` (`telegram:manage`) | Call Telegram's Cloud Bot API `logOut` for selected (`botIds`) or all enabled bots before cutting over to a self-hosted Local Bot API Server (`--local`), and clear stale `chunk_replicas.cachedFilePath` entries. |
+| `POST /_planefs/api/v1/telegram/channels/:id/probe` | `instance_admin` (`telegram:manage`) | Run a real 5-step end-to-end verification probe (`health` -> `getMe` -> encrypted 4 KiB upload -> download & SHA-256 check -> cleanup delete) via the active transport. |
+| `GET /_planefs/api/v1/admin/processor-nodes` | `instance_admin` (`infra:read`) | List registered `planefs-engine` (`vps`, `cloudflare-container`, `docker-sidecar`) and `local-bot-api` nodes, plus the public Better Auth JWKS URL. |
+| `POST /_planefs/api/v1/admin/processor-nodes` | `instance_admin` (`infra:manage`) | Register an SSRF-guarded processor or Local Bot API node (with optional `pfk2`-encrypted Cloudflare Access Service Token headers). |
+| `POST /_planefs/api/v1/admin/processor-nodes/:id/probe` | `instance_admin` (`infra:manage`) | Health-probe a `planefs-engine` node (with signed EdDSA JWT) or a `local-bot-api` server directly. |
+| `POST /_planefs/api/v1/uploads/initiate` | `member` (`objects:write`) | Initiate a resumable multipart upload with automatic >156 GiB part-size scaling (up to 960 GiB on Cloudflare Workers / 5 TiB self-hosted within S3's 10,000-part limit). |
+
+See [`docs/local-bot-api.md`](local-bot-api.md) for deploying the self-hosted Telegram Local Bot API Server (`--local`) and zero-migration chunk-size upgrades.
+
 ---
 
 ## 5. Scoped Streamable HTTP MCP Server (`/_planefs/mcp`)
@@ -133,9 +149,9 @@ PlaneFS ships a native **Model Context Protocol (MCP)** server using Streamable 
 
 ### Scoped Tool Matrix
 
-- **Member Tools (`member`+):** `planefs_whoami`, `planefs_list_buckets`, `planefs_list_objects`, `planefs_get_object_info`, `planefs_upload_object`, `planefs_read_object`, `planefs_copy_object`, `planefs_create_folder`, `planefs_update_object_metadata`, `planefs_delete_objects`, `planefs_create_presigned_url`, `planefs_create_stream_url`, `planefs_verify_object_integrity`, `planefs_get_gateway_summary`.
+- **Member Tools (`member`+):** `planefs_whoami`, `planefs_list_buckets`, `planefs_list_objects`, `planefs_get_object_info`, `planefs_upload_object`, `planefs_read_object`, `planefs_copy_object`, `planefs_create_folder`, `planefs_rename_folder`, `planefs_update_object_metadata`, `planefs_delete_objects`, `planefs_create_presigned_url`, `planefs_create_stream_url`, `planefs_verify_object_integrity`, `planefs_get_gateway_summary`.
 - **Workspace Admin Tools (`workspace_admin`+):** `planefs_get_workspace`, `planefs_create_bucket`, `planefs_update_bucket`, `planefs_delete_bucket`, `planefs_list_workspace_members`, `planefs_manage_workspace_member`, `planefs_list_s3_keys`, `planefs_create_s3_key`, `planefs_revoke_s3_key`, `planefs_list_tokens`, `planefs_create_token`, `planefs_revoke_token`, `planefs_list_audit_logs`, `planefs_list_gateway_credentials`, `planefs_create_gateway_credential`, `planefs_revoke_gateway_credential`, `planefs_manage_nfs_exports`, `planefs_manage_iscsi_luns`.
-- **Instance Admin Tools (`instance_admin` only):** `planefs_get_system_status`, `planefs_update_system_settings`, `planefs_list_users`, `planefs_manage_user`, `planefs_list_workspaces`, `planefs_create_workspace`, `planefs_manage_quotas`, `planefs_list_telegram_pools`, `planefs_manage_telegram_pool`, `planefs_manage_processor_nodes`, `planefs_run_maintenance`.
+- **Instance Admin Tools (`instance_admin` only):** `planefs_get_system_status`, `planefs_update_system_settings`, `planefs_list_users`, `planefs_manage_user`, `planefs_list_workspaces`, `planefs_create_workspace`, `planefs_manage_quotas`, `planefs_list_telegram_pools` *(includes active transport & effective chunk size)*, `planefs_manage_telegram_pool` *(`update_pool`, `add_bot`, `toggle_bot`, `delete_bot`, `logout_cloud`, `add_channel`, `probe_channel`, `delete_channel`, `pin_snapshot`)*, `planefs_manage_processor_nodes` *(supports `vps`, `cloudflare-container`, `docker-sidecar`, and `local-bot-api` nodes + CF Access headers + live probing)*, `planefs_run_maintenance` *(`gc_sweep`, `r2_purge`, `verify_audit_chain`, `rotate_kek`)*.
 
 ### Multi-Protocol Gateway MCP Tools
 

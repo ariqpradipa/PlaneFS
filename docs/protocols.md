@@ -31,9 +31,9 @@ PlaneFS exposes your encrypted **Telegram channel storage** through **six cohesi
 
 ## 1. Master Protocol × Deployment Mode Compatibility Matrix
 
-| Protocol | Default Port / Path | 1. Cloudflare Free Only ($0/mo) | 2. Cloudflare Free + VPS Processor | 3. Cloudflare Paid Pro ($5/mo+) | 4. Self-Hosted Docker / VPS |
+| Protocol | Default Port / Path | 1. Cloudflare Free Only ($0/mo) | 2. Cloudflare Free + VPS Processor | 3. Cloudflare Paid Pro ($5/mo+) | 4. Self-Hosted Docker / Bare-Metal VM |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **S3 API / Media Stream / MCP** | HTTPS `443` (`/`, `/_planefs/stream/*`, `/_planefs/mcp`) | **Native** *(16 MiB chunks, zero-R2 default)* | **Native** *(512 MiB–2 GiB chunks via VPS `planefs-engine`)* | **Native** *(Rust Container + KV + Micro-R2)* | **Native** *(unlimited streaming, local LRU + Rust sidecar)* |
+| **S3 API / Media Stream / MCP** | HTTPS `443` (`/`, `/_planefs/stream/*`, `/_planefs/mcp`) | **Native** *(16 MiB chunks, zero-R2 default)* | **Native** *(16 MiB public Bot API, or 64–512 MiB / up to 2 GiB with VPS [Local Bot API](local-bot-api.md))* | **Native** *(Rust Container + KV + Micro-R2)* | **Native** *(unlimited streaming, local LRU + Rust sidecar + optional Local Bot API)* |
 | **WebDAV (RFC 4918 Class 2)** | HTTPS `443` (`/_planefs/dav/*`) | **Native** *(100 MiB edge PUT cap; unlimited movie playback via 16 MiB sliding window)* | **Native** *(100 MiB edge PUT cap; accelerated reads via VPS engine)* | **Native** *(100 MiB edge PUT cap; accelerated reads via Container + Micro-R2)* | **Native** *(unlimited streaming PUT & playback)* |
 | **FUSE (`planefs mount`)** | Client-side over HTTPS `443` *(zero server TCP ports)* | **Client-Side Native** *(Linux FUSE3, macOS zero-kext loopback, Windows WinFsp)* | **Client-Side Native** *(accelerated reads via VPS engine)* | **Client-Side Native** *(accelerated reads via Container + Micro-R2)* | **Client-Side Native** *(direct LAN/HTTPS, lowest latency)* |
 | **NFSv3 + RFC 9289 TLS** | TCP `2049` *(opt-in PORTMAP `111`)* | **Not Supported on Edge** *(attach VPS/LAN `planefs-gateway`)* | **Native on VPS** *(`--profile nfs` / `--profile gateway`)* | **Requires VPS/LAN Sidecar** *(do NOT run in CF Containers)* | **Native** *(`--profile nfs` / `--profile gateway`)* |

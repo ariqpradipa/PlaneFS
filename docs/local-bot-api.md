@@ -157,6 +157,7 @@ Telegram forbids running the same bot token concurrently on `api.telegram.org` a
      curl -X POST https://storage.example.com/_planefs/api/v1/telegram/bots/logout-cloud \
        -H "Authorization: Bearer pfs_mgmt_YOUR_ADMIN_TOKEN"
      ```
+   - **MCP Server (`instance_admin`):** Call `planefs_manage_telegram_pool` with `{"action": "logout_cloud"}` (and `{"action": "update_pool", "poolId": "...", "chunkSizeBytes": 67108864}` to tune chunk sizes).
 3. **Switch `TELEGRAM_API_BASE` & restart** (Docker `--profile local-bot-api up -d`, or `install.sh --local-bot-api`, or register the Processor Node in Console).
 4. **Optional:** Pick your preferred chunk size (**Auto**, **64 MiB**, **128 MiB**, etc.) right on your pool card in **Console → Telegram Storage Engine**.
 

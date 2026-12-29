@@ -575,6 +575,221 @@ describe("Management REST API, Scoped Streamable HTTP MCP Server, & Three-Tier Z
     expect(carolRestUpload.status).toBe(403);
   });
 
+  it("exposes complete OpenAPI 3.1 discovery, reverse-proxy JWKS URL, and full MCP parity for Telegram pools, Local Bot API nodes, logout_cloud, and KEK rotation", async () => {
+    // 1. OpenAPI 3.1 discovery advertises all Telegram, upload, and processor routes and honors forwarded HTTPS origin
+    const openapiRes = await fetch(`${baseURL}/_planefs/api/v1/openapi.json`, {
+      headers: {
+        "x-forwarded-proto": "https",
+        "x-forwarded-host": "storage.example.com",
+      },
+    });
+    expect(openapiRes.status).toBe(200);
+    const openapi = (await openapiRes.json()) as any;
+    expect(openapi.servers[0].url).toBe("https://storage.example.com/_planefs/api/v1");
+    expect(openapi["x-planefs-mcp"].endpoint).toBe("https://storage.example.com/_planefs/mcp");
+    for (const expectedPath of [
+      "/uploads/initiate",
+      "/uploads/presign-parts",
+      "/uploads/complete",
+      "/uploads/abort",
+      "/telegram/pools",
+      "/telegram/pools/{id}",
+      "/telegram/bots/logout-cloud",
+      "/telegram/channels/{id}/probe",
+      "/admin/processor-nodes/{id}/probe",
+      "/admin/processor-nodes/{id}",
+      "/events",
+    ]) {
+      expect(openapi.paths[expectedPath]).toBeDefined();
+    }
+
+    // 2. GET /admin/processor-nodes returns reverse-proxy-aware HTTPS jwksUrl
+    const procListRes = await fetch(`${baseURL}/_planefs/api/v1/admin/processor-nodes`, {
+      headers: {
+        cookie: adminCookie,
+        "x-forwarded-proto": "https",
+        "x-forwarded-host": "storage.example.com",
+      },
+    });
+    expect(procListRes.status).toBe(200);
+    const procList = (await procListRes.json()) as { jwksUrl: string };
+    expect(procList.jwksUrl).toBe("https://storage.example.com/_planefs/api/auth/jwks");
+
+    // 3. POST /objects/stream-url accepts canonical expiresSeconds and legacy expiresInSeconds
+    const streamCompatRes = await fetch(`${baseURL}/_planefs/api/v1/objects/stream-url`, {
+      method: "POST",
+      headers: { "content-type": "application/json", cookie: adminCookie },
+      body: JSON.stringify({ bucket: "acme-media", key: "private/payroll.txt", expiresInSeconds: 1800 }),
+    });
+    expect(streamCompatRes.status).toBe(200);
+    const streamCompat = (await streamCompatRes.json()) as { expiresSeconds: number; streamUrl: string };
+    expect(streamCompat.expiresSeconds).toBe(1800);
+    expect(streamCompat.streamUrl).toContain("/_planefs/stream/acme-media/private/payroll.txt");
+
+    // 4. Seed a default storage pool & verify MCP planefs_list_telegram_pools returns effectiveChunkSizeBytes, transportMaxChunkBytes, transportKind
+    await db.insert(sqliteSchema.storagePools).values({
+      id: "pool_mcp_parity",
+      name: "Primary Pool",
+      scope: "system",
+      organizationId: null,
+      transportMode: "memory",
+      chunkSizeBytes: 0,
+      createdAt: Date.now(),
+    });
+    const poolsBefore = await mcpRpc(baseURL, instanceAdminMcpToken, "tools/call", {
+      name: "planefs_list_telegram_pools",
+      arguments: {},
+    });
+    expect(poolsBefore.body.result.isError).toBe(false);
+    const pool = poolsBefore.body.result.structuredContent.pools[0];
+    expect(pool).toBeDefined();
+    expect(typeof pool.effectiveChunkSizeBytes).toBe("number");
+    expect(typeof pool.transportMaxChunkBytes).toBe("number");
+    expect(pool.transportKind).toBe("memory");
+
+    // Non-admin CANNOT invoke planefs_manage_telegram_pool(update_pool)
+    const deniedUpdate = await mcpRpc(baseURL, wsAdminAMcpToken, "tools/call", {
+      name: "planefs_manage_telegram_pool",
+      arguments: { action: "update_pool", poolId: pool.id, chunkSizeBytes: 8 * 1024 * 1024 },
+    });
+    expect(deniedUpdate.body.error.code).toBe(-32003);
+
+    // Instance Admin CAN update pool name & chunkSizeBytes via MCP
+    const updatedPool = await mcpRpc(baseURL, instanceAdminMcpToken, "tools/call", {
+      name: "planefs_manage_telegram_pool",
+      arguments: { action: "update_pool", poolId: pool.id, name: "MCP Tuned Pool", chunkSizeBytes: 8 * 1024 * 1024 },
+    });
+    expect(updatedPool.body.result.isError).toBe(false);
+    expect(updatedPool.body.result.structuredContent.ok).toBe(true);
+    expect(updatedPool.body.result.structuredContent.name).toBe("MCP Tuned Pool");
+    expect(updatedPool.body.result.structuredContent.chunkSizeBytes).toBe(8 * 1024 * 1024);
+    expect(updatedPool.body.result.structuredContent.effectiveChunkSizeBytes).toBe(64 * 1024);
+
+    // 5. MCP add_bot strips accidental leading 'bot' prefix, logout_cloud hits api.telegram.org/logOut,
+    //    and planefs_manage_processor_nodes supports local-bot-api + CF Access secrets + probing
+    const origFetch = globalThis.fetch;
+    const externalCalls: string[] = [];
+    let addedBotId = "";
+    let addedNodeId = "";
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith(baseURL)) {
+        return origFetch(input, init);
+      }
+      externalCalls.push(`${(init?.method ?? "GET").toUpperCase()} ${url}`);
+      if (url === "https://api.telegram.org/bot5551234:MCP_TEST_SECRET_TOKEN/logOut") {
+        return new Response(JSON.stringify({ ok: true, result: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.startsWith("https://local-bot-api.example.com/")) {
+        return new Response(JSON.stringify({ ok: false, error_code: 404, description: "Not Found" }), {
+          status: 404,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("Not Found", { status: 404 });
+    }) as typeof fetch;
+
+    try {
+      const addBot = await mcpRpc(baseURL, instanceAdminMcpToken, "tools/call", {
+        name: "planefs_manage_telegram_pool",
+        arguments: {
+          action: "add_bot",
+          poolId: pool.id,
+          token: "bot5551234:MCP_TEST_SECRET_TOKEN",
+          label: "MCP Prefix Bot",
+        },
+      });
+      expect(addBot.body.result.isError).toBe(false);
+      addedBotId = addBot.body.result.structuredContent.id;
+      expect(addedBotId.startsWith("bot_")).toBe(true);
+
+      // Verify stored tokenHint had leading "bot" stripped!
+      const poolsWithBot = await mcpRpc(baseURL, instanceAdminMcpToken, "tools/call", {
+        name: "planefs_list_telegram_pools",
+        arguments: {},
+      });
+      const storedBot = poolsWithBot.body.result.structuredContent.pools[0].bots.find((b: any) => b.id === addedBotId);
+      expect(storedBot.tokenHint.startsWith("555123")).toBe(true);
+
+      // Run logout_cloud via MCP
+      const logoutRes = await mcpRpc(baseURL, instanceAdminMcpToken, "tools/call", {
+        name: "planefs_manage_telegram_pool",
+        arguments: { action: "logout_cloud", botIds: [addedBotId] },
+      });
+      expect(logoutRes.body.result.isError).toBe(false);
+      expect(logoutRes.body.result.structuredContent.ok).toBe(true);
+      expect(logoutRes.body.result.structuredContent.migratedCount).toBe(1);
+      expect(externalCalls).toContain("POST https://api.telegram.org/bot5551234:MCP_TEST_SECRET_TOKEN/logOut");
+
+      // Add & probe local-bot-api node with CF Access secrets via MCP
+      const addNode = await mcpRpc(baseURL, instanceAdminMcpToken, "tools/call", {
+        name: "planefs_manage_processor_nodes",
+        arguments: {
+          action: "add",
+          name: "MCP Local Bot API",
+          kind: "local-bot-api",
+          baseUrl: "https://local-bot-api.example.com",
+          maxChunkBytes: 64 * 1024 * 1024,
+          cfAccessClientId: "cf-id-123",
+          cfAccessClientSecret: "cf-secret-super-sensitive",
+        },
+      });
+      expect(addNode.body.result.isError).toBe(false);
+      addedNodeId = addNode.body.result.structuredContent.id;
+
+      const listNodes = await mcpRpc(baseURL, instanceAdminMcpToken, "tools/call", {
+        name: "planefs_manage_processor_nodes",
+        arguments: { action: "list" },
+      });
+      const listedNode = listNodes.body.result.structuredContent.nodes.find((n: any) => n.id === addedNodeId);
+      expect(listedNode.kind).toBe("local-bot-api");
+      expect(listedNode.maxChunkBytes).toBe(64 * 1024 * 1024);
+      expect(listedNode.hasCfAccessAuth).toBe(true);
+      expect(JSON.stringify(listedNode)).not.toContain("cf-secret-super-sensitive");
+
+      const probeNode = await mcpRpc(baseURL, instanceAdminMcpToken, "tools/call", {
+        name: "planefs_manage_processor_nodes",
+        arguments: { action: "probe", nodeId: addedNodeId },
+      });
+      expect(probeNode.body.result.isError).toBe(false);
+      expect(probeNode.body.result.structuredContent.ok).toBe(true);
+      expect(probeNode.body.result.structuredContent.version).toBe("telegram-bot-api-local");
+
+      // 6. MCP rotate_kek rotates users, orgs, telegram bots, s3 keys, processor CF Access creds, & gateway creds cleanly
+      const rotateRes = await mcpRpc(baseURL, instanceAdminMcpToken, "tools/call", {
+        name: "planefs_run_maintenance",
+        arguments: { action: "rotate_kek" },
+      });
+      expect(rotateRes.body.result.isError).toBe(false);
+      expect(rotateRes.body.result.structuredContent.ok).toBe(true);
+      expect(rotateRes.body.result.structuredContent.rotated).toBeGreaterThanOrEqual(8);
+
+      // Re-run probe & logout_cloud after KEK rotation to prove rotated bot & processor secrets decrypt cleanly!
+      const probeAfterRotate = await mcpRpc(baseURL, instanceAdminMcpToken, "tools/call", {
+        name: "planefs_manage_processor_nodes",
+        arguments: { action: "probe", nodeId: addedNodeId },
+      });
+      expect(probeAfterRotate.body.result.structuredContent.ok).toBe(true);
+    } finally {
+      globalThis.fetch = origFetch;
+      if (addedNodeId) {
+        await mcpRpc(baseURL, instanceAdminMcpToken, "tools/call", {
+          name: "planefs_manage_processor_nodes",
+          arguments: { action: "delete", nodeId: addedNodeId },
+        });
+      }
+      if (addedBotId) {
+        await mcpRpc(baseURL, instanceAdminMcpToken, "tools/call", {
+          name: "planefs_manage_telegram_pool",
+          arguments: { action: "delete_bot", botId: addedBotId },
+        });
+      }
+    }
+  });
+
   it("enforces instantaneous live role demotion, instant ban revocation on MCP tokens, and verifies the ML-DSA-65 signed audit chain", async () => {
     // 1. Demote Alice from Workspace A `admin` -> `readonly`!
     const membersRes = await fetch(`${baseURL}/_planefs/api/v1/workspaces/${orgAId}/members`, {

@@ -378,19 +378,45 @@ export function createManagementApi(deps: ManagementApiDeps) {
         "/buckets/{name}/prefix-rename": { post: { summary: "Instant O(1) metadata-only folder/prefix rename & move" } },
         "/buckets/{name}/object-patch": { post: { summary: "Zero-download chunk-spliced partial byte-range update, append & truncate" } },
         "/buckets/{name}/object-verify": { post: { summary: "Verify object cryptographic integrity" } },
+        "/buckets/{name}/folder": { post: { summary: "Create zero-byte folder marker" } },
+        "/buckets/{name}/object-meta": { patch: { summary: "Update custom object metadata, tags, or Content-Type" } },
         "/objects/presign": { post: { summary: "Create SigV4 presigned GET/PUT URL" } },
         "/objects/stream-url": { post: { summary: "Create signed media stream, thumbnail & download URLs" } },
+        "/uploads/initiate": { post: { summary: "Initiate multi-GB multipart upload with dynamic >156 GiB part scaling" } },
+        "/uploads/presign-parts": { post: { summary: "Batch-presign SigV4 URLs for multipart upload parts" } },
+        "/uploads/complete": { post: { summary: "Complete multipart upload in O(1) zero-copy metadata operation" } },
+        "/uploads/abort": { post: { summary: "Abort multipart upload and release staged parts" } },
+        "/telegram/pools": { get: { summary: "List Telegram storage pools, active transport, effective chunk sizes, bots, channels, and DR snapshots" } },
+        "/telegram/pools/{id}": { patch: { summary: "Instance Admin: update storage pool name or chunkSizeBytes (0 = Auto, or 1 MiB–512 MiB)" } },
+        "/telegram/bots/test": { post: { summary: "Probe a Telegram bot token against the active transport" } },
+        "/telegram/bots/logout-cloud": { post: { summary: "Instance Admin: call Telegram Cloud Bot API logOut and clear stale cached file_paths for Local Bot API migration" } },
+        "/telegram/bots": { post: { summary: "Instance Admin: add and encrypt a Telegram bot token into a storage pool" } },
+        "/telegram/bots/{id}": { patch: { summary: "Instance Admin: update bot enabled flag, weight, or concurrency" }, delete: { summary: "Instance Admin: remove a Telegram bot" } },
+        "/telegram/channels": { post: { summary: "Instance Admin: register a Telegram storage or manifest channel" } },
+        "/telegram/channels/{id}/probe": { post: { summary: "Instance Admin: run 5-step end-to-end upload/download/SHA-256/delete probe on a Telegram channel" } },
+        "/telegram/channels/{id}": { delete: { summary: "Instance Admin: remove a Telegram channel" } },
+        "/telegram/snapshot": { post: { summary: "Instance Admin: create and pin an ML-DSA-65 signed DR metadata snapshot in the manifest channel" } },
         "/s3-keys": { get: { summary: "List S3 keys" }, post: { summary: "Create scoped S3 key" } },
+        "/s3-keys/{accessKeyId}": { patch: { summary: "Enable or disable an S3 access key" }, delete: { summary: "Revoke an S3 access key" } },
         "/admin/users": { get: { summary: "Instance Admin: list users" } },
         "/admin/users/{id}/role": { patch: { summary: "Instance Admin: set user role" } },
         "/admin/users/{id}/ban": { post: { summary: "Instance Admin: ban user with immediate key cascade" } },
         "/admin/users/{id}/unban": { post: { summary: "Instance Admin: unban user" } },
+        "/admin/invitations": { get: { summary: "Instance Admin: list user invitations" }, post: { summary: "Instance Admin: invite a user by email" } },
+        "/admin/invitations/{id}": { delete: { summary: "Instance Admin: revoke an invitation" } },
         "/admin/settings": { get: { summary: "Instance Admin: get global settings" }, patch: { summary: "Instance Admin: update global settings" } },
         "/admin/quotas": { get: { summary: "Instance Admin: list tenant quotas" }, put: { summary: "Instance Admin: set tenant quota" } },
-        "/admin/processor-nodes": { get: { summary: "Instance Admin: list Rust processor nodes" }, post: { summary: "Instance Admin: add processor node" } },
+        "/admin/processor-nodes": { get: { summary: "Instance Admin: list Rust processor and Local Bot API nodes" }, post: { summary: "Instance Admin: add processor or Local Bot API node (SSRF-guarded)" } },
+        "/admin/processor-nodes/{id}/probe": { post: { summary: "Instance Admin: probe a Rust processor node or Local Bot API server" } },
+        "/admin/processor-nodes/{id}": { delete: { summary: "Instance Admin: delete a processor or Local Bot API node" } },
+        "/admin/r2/purge": { post: { summary: "Instance Admin: purge ephemeral R2 micro-cache entries" } },
+        "/admin/jobs/gc": { post: { summary: "Instance Admin: run deferred garbage collection sweep" } },
         "/admin/audit-logs": { get: { summary: "Instance Admin: list global signed audit logs" } },
         "/admin/audit-logs/verify": { get: { summary: "Instance Admin: cryptographically verify ML-DSA-65 audit hash chain" } },
-        "/admin/rotate-kek": { post: { summary: "Instance Admin: rotate PQC ML-KEM-768 KEK" } },
+        "/admin/export-meta": { get: { summary: "Instance Admin: export portable metadata snapshot" } },
+        "/admin/import-meta": { post: { summary: "Instance Admin: import portable metadata snapshot" } },
+        "/admin/rotate-kek": { post: { summary: "Instance Admin: rotate PQC ML-KEM-768 KEK across all wrapped secrets" } },
+        "/events": { get: { summary: "Server-Sent Events (SSE) live connection and heartbeat stream" } },
         "/gateways/summary": { get: { summary: "Deployment-profile-aware availability matrix and counts for FUSE, native WebDAV, NFSv4.1, SMB3, and iSCSI gateways" } },
         "/gateways/credentials": {
           get: { summary: "List scoped gateway credentials (WebDAV Basic, SMB3 NT-hash, iSCSI Mutual CHAP, NFS mTLS)" },
@@ -1598,6 +1624,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
       bucket: string;
       key: string;
       expiresSeconds?: number;
+      expiresInSeconds?: number;
       scopeToFolder?: boolean;
     };
     const bucket = await assertBucketAccess(principal, body.bucket, "objects:stream", body.key);
@@ -1615,7 +1642,10 @@ export function createManagementApi(deps: ManagementApiDeps) {
     const keyOrPrefix =
       shouldScopeFolder && slashIdx >= 0 ? body.key.slice(0, slashIdx + 1) : body.key;
 
-    const expiresSeconds = Math.max(60, Math.min(7 * 86400, Number(body.expiresSeconds ?? 21600))); // default 6h (full movie!)
+    const expiresSeconds = Math.max(
+      60,
+      Math.min(7 * 86400, Number(body.expiresSeconds ?? body.expiresInSeconds ?? 21600)),
+    ); // default 6h (full movie!)
     const masterKey = await masterKeyPromise;
     const token = await signStreamToken({
       masterKey,
@@ -2443,7 +2473,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
         lastCheckedAt: n.lastCheckedAt,
         hasCfAccessAuth: Boolean(n.encCfAccessId),
       })),
-      jwksUrl: `${deps.baseURL.replace(/\/$/, "")}/_planefs/api/auth/jwks`,
+      jwksUrl: `${resolvePublicRequestOrigin(c.req.raw, deps.baseURL)}/_planefs/api/auth/jwks`,
     });
   });
 
