@@ -2054,7 +2054,7 @@ export function createPlanefsMcpRouter(deps: McpServerDeps) {
           },
           serverInfo: {
             name: "planefs-mcp",
-            version: "0.4.2",
+            version: "0.5.0",
           },
           instructions:
             `Authenticated to PlaneFS as ${principal.email} with effective tier '${principal.effectiveTier}'` +
@@ -2327,7 +2327,7 @@ export function createPlanefsMcpRouter(deps: McpServerDeps) {
       JSON.stringify({
         ok: true,
         server: "planefs-mcp",
-        version: "0.4.2",
+        version: "0.5.0",
         transport: "streamable-http",
         protocolVersions: SUPPORTED_MCP_VERSIONS,
         principal: {

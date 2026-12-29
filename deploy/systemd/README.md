@@ -69,8 +69,8 @@ Re-running `install.sh` atomically swaps `/usr/local/bin/planefs*` and `/opt/pla
 # Upgrade to latest GitHub Release (Minimal):
 curl -fsSL https://raw.githubusercontent.com/ariqpradipa/PlaneFS/main/deploy/systemd/install.sh | sudo bash -s -- --profile minimal
 
-# Upgrade to a pinned release tag (e.g. v0.4.2):
-curl -fsSL https://raw.githubusercontent.com/ariqpradipa/PlaneFS/main/deploy/systemd/install.sh | sudo bash -s -- --version v0.4.2 --profile fullstack
+# Upgrade to a pinned release tag (e.g. v0.5.0):
+curl -fsSL https://raw.githubusercontent.com/ariqpradipa/PlaneFS/main/deploy/systemd/install.sh | sudo bash -s -- --version v0.5.0 --profile fullstack
 
 # Opt-in: compile locally from source instead of downloading pre-built releases:
 curl -fsSL https://raw.githubusercontent.com/ariqpradipa/PlaneFS/main/deploy/systemd/install.sh | sudo bash -s -- --build-from-source --profile minimal --domain storage.example.com --proxy caddy

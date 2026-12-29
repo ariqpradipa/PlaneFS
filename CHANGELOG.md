@@ -4,17 +4,27 @@ All notable changes to **PlaneFS** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.5.0] - 2026-12-29
 
 ### Added
-- **Bucket CORS rules in the console:** a CORS Rules sheet per bucket (from the bucket menu or Bucket Settings) to add, edit, reorder and delete rules (allowed origins, methods, allowed and expose headers, max age, rule ID), start from templates (web app uploads, public read, local development), edit the raw `CORSRules` JSON, and test whether an origin, method and headers would be allowed. The buckets list shows a `CORS` badge when rules are set.
-- **Management API:** `GET`/`PUT`/`DELETE /_planefs/api/v1/buckets/:name/cors`, audited as `bucket:cors:put` / `bucket:cors:delete`.
-- **Wildcard origins:** `https://*.example.com` (any subdomain) and `http://localhost:*` (any port) in `AllowedOrigins`.
+- **Bucket CORS Rules Console, Management API & S3/MCP Parity:**
+  - Added a per-bucket CORS Rules sheet (from the bucket menu or Bucket Settings) to add, edit, reorder, and delete rules, apply templates, edit raw `CORSRules` JSON, and test origin/method/header matching live; buckets with rules display a `CORS` badge.
+  - Added `GET`/`PUT`/`DELETE /_planefs/api/v1/buckets/:name/cors` audited as `bucket:cors:put` / `bucket:cors:delete`, plus wildcard origin support (`https://*.example.com`, `http://localhost:*`).
+- **Full-Stack Backend SQL Pagination, Server-Side Search & Zero-N+1 Batching:**
+  - Added `PaginationMetaDTO` and standardized `?page=&pageSize=` (plus backwards-compatible `?limit=&offset=`) pagination across Audit Logs (`GET /admin/audit-logs`, `GET /workspaces/:orgId/audit-logs`), Object Browser (`GET /buckets/:name/objects`), Buckets (`GET /buckets`), S3 Keys (`GET /s3-keys`), Scoped MCP/API Tokens (`GET /tokens`), Super Admin Users/Invitations/Quotas/Processor Nodes, Workspace Members, Telegram DR Snapshots (`GET /telegram/snapshots`), and all Protocol Gateway lists (`credentials`, `nfs/exports`, `iscsi/luns`, `iscsi/luns/:id/snapshots`).
+  - Eliminated N+1 per-object chunk lookups in Object Browser and `2×N` per-bucket stats queries in Buckets using batched SQL `GROUP BY` / `IN (...)` queries and added composite indexes on `audit_logs`, `r2_cache_entries`, and `manifest_snapshots`.
+  - Built a reusable shadcn/ui `DataPagination` component and wired debounced server-side search, rows-per-page selectors, and ML-DSA-65 Audit Chain Verification across all 18 console tables/lists.
 
 ### Fixed
-- S3 `PutBucketCors`, `PATCH /buckets/:name` (`corsJson`) and the MCP `planefs_update_bucket` tool validate rules (origins, methods, headers, max age, at most 100 rules) instead of storing them unchecked.
-- CORS preflights now check `Access-Control-Request-Method` and every `Access-Control-Request-Headers` entry against the rule (AWS S3 behaviour), answer `403` when no rule allows the request, echo the requested headers (so `Authorization` works for header-signed browser uploads) and send `Vary`.
-- `GetBucketCors` returns rule `ID`s and a `MaxAgeSeconds` of `0`.
+- **VFS / FUSE3 / SMB3 Large-File Streaming, Bounded Memory & Fail-Closed Mounts (`planefs-mount` & `planefs-sync-smb`):**
+  - Replaced raw payload writes in `wal.log` with compact metadata-only `WalOp::WriteMeta` records and streaming `BufReader` crash recovery — eliminating 2× disk amplification and unrecoverable startup `SIGABRT` allocation crash loops on multi-GB writes.
+  - Streamed `patch_object` and `O_TRUNC` uploads in `<= 4 MiB` chunks, guarded open file handles from premature debounced flushes, added bounded staging caps (`--max-cache-bytes`), and aborted truncated uploads on error/disconnect instead of committing partial S3 objects.
+  - Locked unmounted `/srv/planefs/<bucket>` directories to `chmod 0000` (with `smbcontrol close-share` on FUSE failure and `OOMPolicy=continue` on `planefs-smb-sync.service`) so `smbd` fails closed instead of exposing the underlying VPS root filesystem.
+- **WebUI Containment, Media Previews & Collapsed Sidebar Alignment:**
+  - Fixed horizontal/vertical overflows across all modals, sheets, dropdowns, code blocks, protocol gateway cards, and media previews (including 9:16 portrait videos, zoomed images, and long-line JSON/mount commands) across desktop and mobile viewports; replaced remaining native HTML `title` tooltips with shadcn `<Tooltip>`.
+  - Centered the collapsed sidebar `<PlanefsLogo />` (`32×32px` exact rail alignment), restored persisted `sidebar_state` cookies on reload, auto-closed mobile drawers on navigation, and added a collapsed footer telemetry indicator with live hover tooltip.
+- **CORS Validation & Preflight Hardening:**
+  - S3 `PutBucketCors`, `PATCH /buckets/:name` (`corsJson`), and MCP `planefs_update_bucket` now validate all rules; CORS preflights check `Access-Control-Request-Method` and every `Access-Control-Request-Headers` entry (returning `403` when denied, echoing requested headers, and sending `Vary`), and `GetBucketCors` preserves rule `ID`s and `MaxAgeSeconds: 0`.
 
 ## [0.4.2] - 2026-12-29
 

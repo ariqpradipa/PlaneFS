@@ -1,6 +1,6 @@
 {
   "name": "@planefs/deploy-cloudflare-paid",
-  "version": "0.4.2",
+  "version": "0.5.0",
   "private": true,
   "description": "Cloudflare Workers Paid Pro deployment kit for PlaneFS with KV, bounded R2, pre-built GHCR Rust Container, 14-day Queue retention, and elevated CPU/subrequest limits",
   "scripts": {
