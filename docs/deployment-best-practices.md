@@ -257,7 +257,7 @@ Also enable a **Manifest Channel** in your Telegram Storage Pool so PlaneFS peri
 curl -fsSL https://raw.githubusercontent.com/ariqpradipa/PlaneFS/main/deploy/systemd/install.sh | sudo bash -s -- --profile fullstack
 
 # Roll back or pin a specific release tag:
-curl -fsSL https://raw.githubusercontent.com/ariqpradipa/PlaneFS/main/deploy/systemd/install.sh | sudo bash -s -- --version v0.5.1 --profile fullstack
+curl -fsSL https://raw.githubusercontent.com/ariqpradipa/PlaneFS/main/deploy/systemd/install.sh | sudo bash -s -- --version v0.6.0 --profile fullstack
 ```
 
 ### Health & Telemetry Endpoints
@@ -274,7 +274,7 @@ curl -fsS http://127.0.0.1:8090/metrics            # Live iSCSI WAL utilization 
 | Symptom | Likely Cause | Fix |
 | :--- | :--- | :--- |
 | **`401` when adding Telegram bot** | Invalid/revoked BotFather token, extra whitespace, or bot already logged out to Local Bot API while pointing at public `api.telegram.org`. | Verify token via `@BotFather`, confirm `TELEGRAM_API_BASE` matches where the bot is active (remember 10-minute cooldown after Cloud `logOut`). |
-| **SMB `Permission denied` (`EACCES`) on writes** | Old `planefs-mount` exposing `0755 root:root` or stale `smb.conf`. | Upgrade `planefs-mount` + `planefs-sync-smb` to `v0.5.1+`, verify `planefs-mount` runs with `--allow-other --dir-mode 0777 --file-mode 0666`, and remove any legacy manual `force user = root` from `/etc/samba/smb.conf`. |
+| **SMB `Permission denied` (`EACCES`) on writes** | Old `planefs-mount` exposing `0755 root:root` or stale `smb.conf`. | Upgrade `planefs-mount` + `planefs-sync-smb` to `v0.6.0+`, verify `planefs-mount` runs with `--allow-other --dir-mode 0777 --file-mode 0666`, and remove any legacy manual `force user = root` from `/etc/samba/smb.conf`. |
 | **Samba not listening on WireGuard `wg0`** | `interfaces = wg0` in `/etc/samba/smb.conf` (Samba skips non-broadcast `POINTOPOINT` names). | Use explicit IP/CIDR (`interfaces = 10.99.0.1/24 127.0.0.1/8` + `bind interfaces only = yes`), or re-run `install.sh --bind-ip 10.99.0.1`. |
 | **FUSE mount invisible to `smbd`** | Systemd sandboxing (`PrivateTmp`/`ProtectHome`) placed `planefs-smb-sync` in a private mount namespace. | Ensure `planefs-smb-sync.service` matches the shipped unit (no `PrivateTmp`/`ProtectHome`/`ProtectKernelModules`/`ProtectControlGroups`). |
 | **`HTTP 429` in `planefs-smb-sync` / `planefs-mount`** | Gateway token has Better Auth API key rate limiting enabled. | Mint/use an unthrottled `instance_admin` gateway token (`pfs_mgmt_...`) and ensure reverse proxy forwards `X-Forwarded-For`. |

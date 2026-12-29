@@ -4,6 +4,29 @@ All notable changes to **PlaneFS** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-29
+
+### Added
+- **Built-In Storage Migrations, Re-Chunking & Integrity Scrub Engine (Unattended Background Execution):**
+  - Added resumable `storage_migration_jobs` and `storage_migration_items` tables (`0001_storage_migrations.sql` + automatic SQLite additive migration) supporting `rechunk` (`64 MiB <-> 16 MiB`), `pool_migrate`, `replicate_repair` (`1x <-> 2x/3x` cross-channel/bot healing & safe excess pruning), and `verify_scrub` (full `PFENC1` cryptographic scrub).
+  - Implemented zero-downtime O(1)-RAM streaming **Copy → Pre-Swap SHA-256 Verify → Optimistic Atomic Swap → Dedup-Safe Telegram `deleteMessage` GC** (`deferred` 15-minute grace or `immediate` cleanup) with zero-orphan rollback on errors or concurrent modifications.
+  - Added autonomous background execution on both self-hosted servers (`apps/server` continuous non-overlapping `kick()` drain + automatic crash/reboot recovery via `recoverStaleRunningJobs()`) and Cloudflare Workers (Paid `GC_QUEUE` self-chaining + Free `waitUntil` & Cron drain).
+  - Added live chunk-by-chunk byte-weighted progress percentage (`0.0%–100%`), EMA throughput (`bytesPerSecond`), pause-safe elapsed duration, `etaSeconds`, `estimatedCompletionAt`, and active `currentItemKey`.
+- **Per-Pool Transport Binding (Dual-Pool Hybrid: Cloudflare Direct 16 MiB + VPS Local Bot API 64 MiB+):**
+  - Added `storage_pools.processor_node_id` (`null`/`"auto"`, `"direct"` for 16 MiB Public Bot API zero-VPS-egress Cloudflare reads, or a specific Processor Node ID) and `POST /_planefs/api/v1/telegram/pools`.
+  - Upgraded `readStoredChunkBytes` and `runGcSweep` to resolve each replica channel's own pool transport dynamically, enabling zero-downtime mixed-pool reads and per-pool GC message deletion.
+- **Full-Stack Control Plane & Console UI:**
+  - Exposed REST API (`/_planefs/api/v1/migrations/*`, `POST /telegram/pools`, updated `PATCH /telegram/pools/:id`), OpenAPI 3.1 docs, Scoped MCP tools (`planefs_plan_storage_migration`, `planefs_manage_storage_migrations`, `create_pool`), and CLI (`planefs migrate <plan|start|list|status|items|step|pause|resume|cancel|retry|delete>`).
+  - Added **New Storage Pool**, per-pool **Transport Routing**, and a paginated **Migrations & Re-Chunk** tab with live background progress banner, active tab `%` badge, Dry-Run pre-flight planner, live ETA/speed indicators, per-object inspection dialog, and one-click **Purge Pending GC**.
+- **Comprehensive Deployment Best Practices Guide:**
+  - Added [`docs/deployment-best-practices.md`](docs/deployment-best-practices.md) covering VPS sizing, Dual-Pool Hybrid (Cloudflare + VPS), Telegram bot/channel topology, SMB 3.1.1/NFSv3/iSCSI tuning, backups, atomic upgrades, and troubleshooting.
+
+### Fixed
+- **Non-Blocking Multi-GB SMB 3.1.1 / FUSE3 / NFSv3 Async Writeback & Multi-User Permissions (`planefs-mount` & `planefs-gateway`):**
+  - Switched FUSE `flush()`/`release()`, `.partial~` `rename()`, and NFSv3 `COMMIT3` to an event-driven background writeback pool (`--cache-mode writes`, opt-in `--sync-flush`) with instant local read-after-write, instant `<50 ms` `uploads/abort` cancellation on unlink/truncate, and RPO=0 drain on `SIGTERM` — eliminating multi-minute `smbd` stalls and Linux CIFS `rc -112` (`EHOSTDOWN`) disconnects on multi-GB copies.
+  - Enabled `fuser` `abi-7-28` (`1 MiB` `max_write` + writeback caching), `4 MiB` coalesced `WriteMeta` WAL + open FD caching, and configurable multi-user `--dir-mode 0777 --file-mode 0666` gateway permissions with non-root fail-closed SMB security (`dos filetimes = yes`, `dos filemode = yes`, no `force user = root`).
+  - Added bounded `64 KiB` streaming iSCSI WAL startup replay + 5-second background slab flusher and strict WebDAV `400 IncompleteBody` enforcement on premature stream EOF.
+
 ## [0.5.0] - 2026-12-29
 
 ### Added
