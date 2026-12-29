@@ -142,14 +142,27 @@ pub mod native {
     use std::time::{Duration, SystemTime};
 
     use fuser::{
-        FileAttr, FileType, Filesystem, MountOption, ReplyAttr, ReplyCreate, ReplyData,
-        ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, ReplyXattr,
-        Request, TimeOrNow,
+        FileAttr, FileType, Filesystem, KernelConfig, MountOption, ReplyAttr, ReplyCreate,
+        ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite,
+        ReplyXattr, Request, TimeOrNow,
     };
     use tokio::runtime::Handle;
+    use tracing::info;
 
     /// Linux FUSE ABI `FOPEN_KEEP_CACHE` flag (`1 << 1`): keep kernel page cache across open().
     pub const FOPEN_KEEP_CACHE: u32 = 1 << 1;
+
+    /// Lowest bit of FUSE file handle (`fh`) records whether the handle was opened for writing,
+    /// allowing `release()` to decrement `write_handles` accurately while readers stay open.
+    const FH_WRITABLE_BIT: u64 = 1;
+
+    fn encode_fh(ino: u64, writable: bool) -> u64 {
+        (ino << 1) | u64::from(writable)
+    }
+
+    fn fh_is_writable(fh: u64) -> bool {
+        (fh & FH_WRITABLE_BIT) != 0
+    }
 
     use crate::fuse_adapter::{FuseMountOptions, InodeXattrStore, XattrError};
     use crate::vfs::inode::{InodeAttr, SetAttrReq, Timestamp};
@@ -168,6 +181,7 @@ pub mod native {
             VfsError::InvalidHandle | VfsError::StaleHandle => libc::ESTALE,
             VfsError::RateLimited { .. } => libc::EAGAIN,
             VfsError::NoSpace(_) => libc::ENOSPC,
+            VfsError::Cancelled => libc::ECANCELED,
             VfsError::Io(_) | VfsError::Backend(_) => libc::EIO,
         }
     }
@@ -223,6 +237,24 @@ pub mod native {
     }
 
     impl Filesystem for PlaneFsFuse {
+        fn init(
+            &mut self,
+            _req: &Request<'_>,
+            config: &mut KernelConfig,
+        ) -> Result<(), libc::c_int> {
+            // Request up to 1 MiB FUSE write & readahead buffers (enabled via fuser abi-7-28
+            // FUSE_BIG_WRITES | FUSE_MAX_PAGES | FUSE_ASYNC_READ) to eliminate 4 KiB write splits.
+            let _ = config.set_max_write(1024 * 1024);
+            let _ = config.set_max_readahead(1024 * 1024);
+            info!(
+                fs_name = %self.opts.fs_name,
+                allow_other = self.opts.allow_other,
+                read_only = self.opts.read_only,
+                "FUSE3 session initialized (big writes & async read enabled)"
+            );
+            Ok(())
+        }
+
         fn destroy(&mut self) {
             let _ = self.rt.block_on(self.vfs.flush_all());
         }
@@ -396,7 +428,7 @@ pub mod native {
 
         fn mkdir(
             &mut self,
-            _req: &Request<'_>,
+            req: &Request<'_>,
             parent: u64,
             name: &OsStr,
             mode: u32,
@@ -407,7 +439,10 @@ pub mod native {
                 reply.error(libc::EINVAL);
                 return;
             };
-            match self.rt.block_on(self.vfs.mkdir(parent, name_str, mode)) {
+            match self
+                .rt
+                .block_on(self.vfs.mkdir_as(parent, name_str, mode, req.uid(), req.gid()))
+            {
                 Ok(attr) => reply.entry(&self.opts.entry_ttl, &to_file_attr(&attr), attr.generation as u64),
                 Err(e) => reply.error(map_err(e)),
             }
@@ -437,7 +472,7 @@ pub mod native {
 
         fn symlink(
             &mut self,
-            _req: &Request<'_>,
+            req: &Request<'_>,
             parent: u64,
             link_name: &OsStr,
             target: &Path,
@@ -447,10 +482,13 @@ pub mod native {
                 reply.error(libc::EINVAL);
                 return;
             };
-            match self
-                .rt
-                .block_on(self.vfs.symlink(parent, name_str, target_str))
-            {
+            match self.rt.block_on(self.vfs.symlink_as(
+                parent,
+                name_str,
+                target_str,
+                req.uid(),
+                req.gid(),
+            )) {
                 Ok(attr) => reply.entry(&self.opts.entry_ttl, &to_file_attr(&attr), attr.generation as u64),
                 Err(e) => reply.error(map_err(e)),
             }
@@ -479,15 +517,18 @@ pub mod native {
             }
         }
 
-        fn open(&mut self, _req: &Request<'_>, ino: u64, _flags: i32, reply: ReplyOpen) {
-            match self.rt.block_on(self.vfs.open_inode(ino)) {
+        fn open(&mut self, _req: &Request<'_>, ino: u64, flags: i32, reply: ReplyOpen) {
+            let acc = flags & libc::O_ACCMODE;
+            let writable =
+                acc == libc::O_WRONLY || acc == libc::O_RDWR || (flags & libc::O_TRUNC) != 0;
+            match self.rt.block_on(self.vfs.open_inode_mode(ino, writable)) {
                 Ok(_) => {
                     let open_flags = if self.opts.keep_cache {
                         FOPEN_KEEP_CACHE
                     } else {
                         0
                     };
-                    reply.opened(ino, open_flags);
+                    reply.opened(encode_fh(ino, writable), open_flags);
                 }
                 Err(e) => reply.error(map_err(e)),
             }
@@ -557,13 +598,16 @@ pub mod native {
             &mut self,
             _req: &Request<'_>,
             ino: u64,
-            _fh: u64,
+            fh: u64,
             _flags: i32,
             _lock_owner: Option<u64>,
             _flush: bool,
             reply: ReplyEmpty,
         ) {
-            match self.rt.block_on(self.vfs.release(ino)) {
+            match self
+                .rt
+                .block_on(self.vfs.release_handle(ino, fh_is_writable(fh)))
+            {
                 Ok(()) => reply.ok(),
                 Err(e) => reply.error(map_err(e)),
             }
@@ -577,7 +621,7 @@ pub mod native {
             _datasync: bool,
             reply: ReplyEmpty,
         ) {
-            match self.rt.block_on(self.vfs.commit(ino)) {
+            match self.rt.block_on(self.vfs.fsync(ino)) {
                 Ok(_) => reply.ok(),
                 Err(e) => reply.error(map_err(e)),
             }
@@ -634,7 +678,7 @@ pub mod native {
 
         fn create(
             &mut self,
-            _req: &Request<'_>,
+            req: &Request<'_>,
             parent: u64,
             name: &OsStr,
             mode: u32,
@@ -647,12 +691,16 @@ pub mod native {
                 return;
             };
             let excl = (flags & libc::O_EXCL) != 0;
-            match self
-                .rt
-                .block_on(self.vfs.create(parent, name_str, mode, excl))
-            {
+            match self.rt.block_on(self.vfs.create_as(
+                parent,
+                name_str,
+                mode,
+                req.uid(),
+                req.gid(),
+                excl,
+            )) {
                 Ok(attr) => {
-                    let _ = self.rt.block_on(self.vfs.open_inode(attr.ino));
+                    let _ = self.rt.block_on(self.vfs.open_inode_mode(attr.ino, true));
                     let open_flags = if self.opts.keep_cache {
                         FOPEN_KEEP_CACHE
                     } else {
@@ -662,7 +710,7 @@ pub mod native {
                         &self.opts.entry_ttl,
                         &to_file_attr(&attr),
                         attr.generation as u64,
-                        attr.ino,
+                        encode_fh(attr.ino, true),
                         open_flags,
                     );
                 }

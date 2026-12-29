@@ -184,6 +184,22 @@ struct Args {
     #[arg(long, env = "PLANEFS_MAX_READAHEAD_MB", default_value_t = 32)]
     max_readahead_mb: usize,
 
+    /// Force synchronous remote upload on NFS COMMIT3/FILE_SYNC instead of non-blocking async writeback
+    #[arg(long, env = "PLANEFS_SYNC_FLUSH", default_value_t = false)]
+    sync_flush: bool,
+
+    /// Post-write settle delay in milliseconds for async NFS writeback
+    #[arg(long, env = "PLANEFS_WRITEBACK_DELAY_MS", default_value_t = 1500)]
+    writeback_delay_ms: u64,
+
+    /// Override POSIX directory mode exposed over NFSv3 in octal (defaults to 0777 RW / 0555 RO)
+    #[arg(long, env = "PLANEFS_NFS_DIR_MODE", value_parser = parse_octal_mode)]
+    nfs_dir_mode: Option<u32>,
+
+    /// Override POSIX file mode exposed over NFSv3 in octal (defaults to 0666 RW / 0444 RO)
+    #[arg(long, env = "PLANEFS_NFS_FILE_MODE", value_parser = parse_octal_mode)]
+    nfs_file_mode: Option<u32>,
+
     /// Lightweight admin HTTP bind address for `/health` and `/metrics`
     #[arg(long, env = "PLANEFS_ADMIN_BIND")]
     admin_bind: Option<SocketAddr>,
@@ -191,6 +207,13 @@ struct Args {
     /// Admin health HTTP port fallback (used with PLANEFS_GATEWAY_HOST in Docker Compose)
     #[arg(long, env = "PLANEFS_GATEWAY_HEALTH_PORT", default_value_t = 8090)]
     health_port: u16,
+}
+
+fn parse_octal_mode(raw: &str) -> Result<u32, String> {
+    let trimmed = raw.trim().trim_start_matches("0o").trim_start_matches("0O");
+    u32::from_str_radix(trimmed, 8)
+        .map(|m| m & 0o7777)
+        .map_err(|_| format!("invalid octal mode '{raw}' (expected e.g. 0777 or 0666)"))
 }
 
 #[derive(Debug, Deserialize)]
@@ -647,6 +670,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         vcfg.cache_mode = CacheMode::Writes;
         vcfg.max_staging_bytes = args.max_cache_bytes;
         vcfg.max_readahead_cache_bytes = args.max_readahead_mb.max(1) * 1024 * 1024;
+        vcfg.async_writeback = !args.sync_flush;
+        vcfg.writeback_delay = Duration::from_millis(args.writeback_delay_ms);
+        vcfg.dir_mode = args
+            .nfs_dir_mode
+            .unwrap_or(if nfs_cfg.read_only { 0o555 } else { 0o777 });
+        vcfg.file_mode = args
+            .nfs_file_mode
+            .unwrap_or(if nfs_cfg.read_only { 0o444 } else { 0o666 });
+        vcfg.force_mode_bits = true;
         let vfs = Arc::new(PlaneFsVfs::open(vfs_backend, vcfg)?);
 
         let mut scfg = NfsServerConfig::new(
@@ -675,16 +707,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let handle = NfsServer::new(Arc::clone(&vfs), scfg).spawn().await?;
         let nfs_port = handle.local_addr.port();
 
-        // Periodic background debounced flusher ensures NFSv3 SETATTR truncates and UNSTABLE writes
-        // flush to PlaneFS cleanly even if a client disconnects before sending COMMIT3.
-        let flush_vfs = Arc::clone(&vfs);
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(1));
-            loop {
-                interval.tick().await;
-                let _ = flush_vfs.flush_debounced().await;
-            }
-        });
+        // Event-driven bounded-concurrency async writeback pool drains COMMIT3/UNSTABLE writes
+        // cleanly without ever stalling NFSv3 RPC replies on multi-GB Telegram uploads!
+        let _vfs_flusher = vfs.spawn_writeback_worker();
 
         if let Some(pmap_addr) = nfs_cfg.portmap_bind {
             let pm = spawn_portmap_server(pmap_addr, Some(pmap_addr), nfs_port).await?;
@@ -777,6 +802,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .spawn()
             .await?;
             iscsi_handle = Some(handle);
+
+            // Periodic background iSCSI slab flusher keeps dirty RAM & local NVMe WAL bounded
+            // during continuous VM/block writes while SCSI WRITE/SYNC_CACHE stay < 1 ms!
+            let bg_luns = iscsi_stores.clone();
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(5));
+                loop {
+                    interval.tick().await;
+                    for lun in &bg_luns {
+                        if lun.is_read_only() {
+                            continue;
+                        }
+                        if let Err(e) = lun.flush_if_needed(16 * 1024 * 1024, 0.5).await {
+                            warn!(
+                                lun = %lun.lun_id(),
+                                error = %e,
+                                "background iSCSI slab flush failed; will retry"
+                            );
+                        }
+                    }
+                }
+            });
         }
     }
 

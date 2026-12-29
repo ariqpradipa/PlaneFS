@@ -597,7 +597,8 @@ fn wal_write_meta_avoids_disk_amplification_and_streams_legacy_and_oversized_rec
     let tmp = TempDir::new().unwrap();
     let mut cache = SparseWriteBackCache::open(tmp.path()).unwrap();
 
-    // 1. Write 8 MiB in 128 KiB chunks (64 writes) -> wal.log stays tiny (< 16 KiB) with zero 2x disk amplification!
+    // 1. Write 8 MiB in 128 KiB chunks (64 writes) -> coalesced WriteMeta WAL stays tiny (< 2 KiB)
+    //    with zero 2x disk amplification!
     let chunk_128k = vec![0xABu8; 128 * 1024];
     for i in 0..64u64 {
         cache
@@ -609,8 +610,8 @@ fn wal_write_meta_avoids_disk_amplification_and_streams_legacy_and_oversized_rec
     let wal_path = cache.wal_path().to_path_buf();
     let wal_len = std::fs::metadata(&wal_path).unwrap().len();
     assert!(
-        wal_len < 16 * 1024,
-        "metadata-only WAL must stay tiny (< 16 KiB) for 8 MiB write, got {wal_len} bytes"
+        wal_len < 2 * 1024,
+        "coalesced metadata-only WAL must stay tiny (< 2 KiB) for 8 MiB write, got {wal_len} bytes"
     );
     assert_eq!(cache.total_staged_bytes(), 8 * 1024 * 1024);
 
@@ -629,7 +630,11 @@ fn wal_write_meta_avoids_disk_amplification_and_streams_legacy_and_oversized_rec
 
     // Reopen via streaming BufReader: zero OOM, truncates corrupt 8-byte tail, sweeps orphan, recovers all 8 MiB!
     let recovered = SparseWriteBackCache::open(tmp.path()).unwrap();
-    assert_eq!(recovered.recovery_stats().replayed_records, 64);
+    assert!(
+        (1..=4).contains(&recovered.recovery_stats().replayed_records),
+        "64 contiguous 128 KiB writes should coalesce to ~2 WAL records, got {}",
+        recovered.recovery_stats().replayed_records
+    );
     assert_eq!(recovered.recovery_stats().truncated_tail_bytes, 8);
     assert_eq!(recovered.recovery_stats().cleaned_orphan_stage_files, 1);
     assert!(!orphan_stage.exists());
@@ -641,6 +646,31 @@ fn wal_write_meta_avoids_disk_amplification_and_streams_legacy_and_oversized_rec
         &[0xABu8; 16]
     );
     drop(recovered);
+
+    // 1b. Stress test 2,048 tiny 4 KiB sequential writes (8 MiB with long path): coalesces to < 4 KiB WAL!
+    let tiny_dir = TempDir::new().unwrap();
+    let mut tiny_cache = SparseWriteBackCache::open(tiny_dir.path()).unwrap();
+    let long_path = "tv/Harry Potter (2026)/Season 01/Harry Potter (2026) - S01E02 - The Sorting Hat [WEBDL-1080p Proper][EAC3 Atmos 5.1][h264]-FLUX.mkv";
+    let page_4k = vec![0x55u8; 4096];
+    for i in 0..2048u64 {
+        tiny_cache
+            .stage_write(7, long_path, 0, i * 4096, &page_4k, false)
+            .unwrap();
+    }
+    tiny_cache.sync_wal().unwrap();
+    let tiny_wal_len = std::fs::metadata(tiny_cache.wal_path()).unwrap().len();
+    assert!(
+        tiny_wal_len < 4 * 1024,
+        "2,048 tiny 4 KiB writes must coalesce WAL to < 4 KiB (not ~340 KiB!), got {tiny_wal_len} bytes"
+    );
+    drop(tiny_cache);
+    let tiny_rec = SparseWriteBackCache::open(tiny_dir.path()).unwrap();
+    assert_eq!(tiny_rec.get_staged(7).unwrap().logical_size, 8 * 1024 * 1024);
+    assert_eq!(
+        tiny_rec.read_staged_slice(7, 8 * 1024 * 1024 - 16, 16).unwrap().as_ref(),
+        &[0x55u8; 16]
+    );
+    drop(tiny_rec);
 
     // 2. Verify backward-compatible streaming replay of legacy WalOp::Write (= 1) inline payload records!
     let legacy_dir = TempDir::new().unwrap();
@@ -850,4 +880,354 @@ async fn open_handles_block_premature_debounced_flush_and_cache_cap_aborts_trunc
             .len(),
         8
     );
+}
+
+#[tokio::test]
+async fn vfs_gateway_permissions_enforce_multi_user_modes_and_readonly_mask() {
+    use planefs_engine::vfs::inode::SetAttrReq;
+
+    // 1. Multi-user Samba/NFS gateway config (`allow_other` style: 0777 dirs / 0666 files + force_mode_bits)
+    let tmp = TempDir::new().unwrap();
+    let backend = Arc::new(MemoryVfsBackend::new());
+    backend.put_sync("tv/existing.mkv", b"VIDEO".as_slice());
+
+    let mut gw_cfg = VfsConfig::with_staging_dir("arr-media", tmp.path().to_path_buf());
+    gw_cfg.dir_mode = 0o777;
+    gw_cfg.file_mode = 0o666;
+    gw_cfg.force_mode_bits = true;
+    let vfs = PlaneFsVfs::open(backend.clone(), gw_cfg).unwrap();
+
+    // Root + remote synthesized dirs & files expose 0777 / 0666 so non-root smbd (arr_media) passes access checks!
+    let root = vfs.getattr(ROOT_INO).await.unwrap();
+    assert_eq!(root.mode, 0o777);
+    let tv = vfs.lookup(ROOT_INO, "tv").await.unwrap();
+    assert_eq!(tv.mode, 0o777);
+    let existing = vfs.lookup(tv.ino, "existing.mkv").await.unwrap();
+    assert_eq!(existing.mode, 0o666);
+
+    // Caller creating a subdir/file with restrictive mode (0755/0640) as uid=993 gid=980 still keeps 0777/0666
+    // AND preserves creator uid/gid when force_owner=false!
+    let s01 = vfs.mkdir_as(tv.ino, "Season 01", 0o755, 993, 980).await.unwrap();
+    assert_eq!(s01.mode, 0o777);
+    assert_eq!(s01.uid, 993);
+    assert_eq!(s01.gid, 980);
+
+    let ep = vfs
+        .create_as(s01.ino, "ep02.mkv", 0o640, 993, 980, true)
+        .await
+        .unwrap();
+    assert_eq!(ep.mode, 0o666);
+    assert_eq!(ep.uid, 993);
+    assert_eq!(ep.gid, 980);
+
+    // Even if a client tries chmod 0600, force_mode_bits keeps 0666 floor so other authorized SMB users aren't locked out
+    let after_chmod = vfs
+        .setattr(
+            ep.ino,
+            SetAttrReq {
+                mode: Some(0o600),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_chmod.mode, 0o666);
+
+    // 2. Read-only mount masks write bits cleanly (0555 dirs / 0444 files)
+    let ro_tmp = TempDir::new().unwrap();
+    let mut ro_cfg = VfsConfig::with_staging_dir("arr-media", ro_tmp.path().to_path_buf());
+    ro_cfg.read_only = true;
+    ro_cfg.dir_mode = 0o777;
+    ro_cfg.file_mode = 0o666;
+    ro_cfg.force_mode_bits = true;
+    let ro_vfs = PlaneFsVfs::open(backend, ro_cfg).unwrap();
+    assert_eq!(ro_vfs.getattr(ROOT_INO).await.unwrap().mode, 0o555);
+    let ro_tv = ro_vfs.lookup(ROOT_INO, "tv").await.unwrap();
+    assert_eq!(ro_tv.mode, 0o555);
+    let ro_ex = ro_vfs.lookup(ro_tv.ino, "existing.mkv").await.unwrap();
+    assert_eq!(ro_ex.mode, 0o444);
+}
+
+#[tokio::test]
+async fn async_writeback_is_non_blocking_serves_local_reads_handles_partial_rename_and_cancels_on_unlink()
+{
+    use axum::{
+        routing::{delete, post, put},
+        Json, Router,
+    };
+    use planefs_engine::vfs::backend::{
+        ByteRangePatch, PlaneFsHttpBackend, PlaneFsHttpBackendConfig, VfsBackend,
+    };
+    use planefs_engine::vfs::{DirEntry, ObjectStat, VfsResult};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    struct DelayedBackend {
+        inner: Arc<MemoryVfsBackend>,
+        delay: Duration,
+    }
+
+    #[async_trait::async_trait]
+    impl VfsBackend for DelayedBackend {
+        async fn list_dir(&self, prefix: &str) -> VfsResult<Vec<DirEntry>> {
+            self.inner.list_dir(prefix).await
+        }
+        async fn stat(&self, path: &str) -> VfsResult<ObjectStat> {
+            self.inner.stat(path).await
+        }
+        async fn read_range(&self, path: &str, offset: u64, len: u64) -> VfsResult<Bytes> {
+            self.inner.read_range(path, offset, len).await
+        }
+        async fn put_object(
+            &self,
+            path: &str,
+            data: Bytes,
+            content_type: Option<&str>,
+        ) -> VfsResult<ObjectStat> {
+            tokio::time::sleep(self.delay).await;
+            self.inner.put_object(path, data, content_type).await
+        }
+        async fn put_object_from_file(
+            &self,
+            path: &str,
+            file_path: &Path,
+            size: u64,
+            content_type: Option<&str>,
+        ) -> VfsResult<ObjectStat> {
+            tokio::time::sleep(self.delay).await;
+            self.inner
+                .put_object_from_file(path, file_path, size, content_type)
+                .await
+        }
+        async fn patch_object(
+            &self,
+            path: &str,
+            new_size: u64,
+            patches: Vec<ByteRangePatch>,
+            content_type: Option<&str>,
+        ) -> VfsResult<ObjectStat> {
+            self.inner
+                .patch_object(path, new_size, patches, content_type)
+                .await
+        }
+        async fn delete_object(&self, path: &str) -> VfsResult<()> {
+            self.inner.delete_object(path).await
+        }
+        async fn copy_object(&self, src_path: &str, dst_path: &str) -> VfsResult<ObjectStat> {
+            self.inner.copy_object(src_path, dst_path).await
+        }
+        async fn rename_prefix(&self, old_prefix: &str, new_prefix: &str) -> VfsResult<u64> {
+            self.inner.rename_prefix(old_prefix, new_prefix).await
+        }
+        async fn mkdir(&self, path: &str) -> VfsResult<ObjectStat> {
+            self.inner.mkdir(path).await
+        }
+    }
+
+    // 1. Non-blocking flush()/release()/rename() + concurrent local read + O_RDONLY reader doesn't block upload!
+    let tmp = TempDir::new().unwrap();
+    let mem = Arc::new(MemoryVfsBackend::new());
+    let delayed = Arc::new(DelayedBackend {
+        inner: Arc::clone(&mem),
+        delay: Duration::from_millis(350),
+    });
+    let mut cfg = VfsConfig::with_staging_dir("arr-media", tmp.path().to_path_buf());
+    cfg.async_writeback = true;
+    cfg.writeback_delay = Duration::from_millis(40);
+    let vfs = Arc::new(PlaneFsVfs::open(delayed, cfg).unwrap());
+    let worker = vfs.spawn_writeback_worker();
+
+    let tv = vfs.mkdir(ROOT_INO, "tv", 0o755).await.unwrap();
+    let ep = vfs
+        .create(tv.ino, "S01E02.mkv.partial~", 0o666, true)
+        .await
+        .unwrap();
+    vfs.open_inode_mode(ep.ino, true).await.unwrap();
+    let payload = vec![0x7Eu8; 256 * 1024];
+    vfs.write(ep.ino, 0, &payload, SyncMode::Unstable)
+        .await
+        .unwrap();
+
+    // Closing .partial~ and immediately renaming to final .mkv MUST return in < 80 ms (never blocking on 350 ms upload!)
+    let t0 = Instant::now();
+    vfs.flush_handle(ep.ino).await.unwrap();
+    vfs.release_handle(ep.ino, true).await.unwrap();
+    vfs.rename(tv.ino, "S01E02.mkv.partial~", tv.ino, "S01E02.mkv")
+        .await
+        .unwrap();
+    assert!(
+        t0.elapsed() < Duration::from_millis(120),
+        "async flush+release+rename must return immediately, took {:?}",
+        t0.elapsed()
+    );
+
+    // Immediately open an O_RDONLY handle (simulating Plex/MediaInfo probing right after copy!)
+    // Read must return exact staged bytes instantly AND must NOT block background upload!
+    vfs.open_inode_mode(ep.ino, false).await.unwrap();
+    let t_meta = Instant::now();
+    let (read_back, eof) = vfs.read(ep.ino, 0, payload.len() as u32).await.unwrap();
+    let _ = vfs.statfs().await.unwrap();
+    let _ = vfs.getattr(ep.ino).await.unwrap();
+    assert!(eof);
+    assert_eq!(read_back, payload);
+    assert!(t_meta.elapsed() < Duration::from_millis(80));
+
+    // Wait for background worker to upload `tv/S01E02.mkv` even while O_RDONLY handle is still open!
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while mem.get_sync("tv/S01E02.mkv").is_none() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        mem.get_sync("tv/S01E02.mkv").as_deref(),
+        Some(payload.as_slice()),
+        "async writeback worker must upload final renamed file even while O_RDONLY reader is open"
+    );
+    assert!(mem.get_sync("tv/S01E02.mkv.partial~").is_none());
+    vfs.release_handle(ep.ino, false).await.unwrap();
+    worker.abort();
+
+    // 2. Unlinking a large (> 4 MiB) file MID-MULTIPART-UPLOAD cancels immediately & calls `/uploads/abort`!
+    let abort_calls = Arc::new(AtomicUsize::new(0));
+    let complete_calls = Arc::new(AtomicUsize::new(0));
+    let part1_started = Arc::new(tokio::sync::Notify::new());
+
+    let abort_c = Arc::clone(&abort_calls);
+    let complete_c = Arc::clone(&complete_calls);
+    let p1_notify = Arc::clone(&part1_started);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let part_url_base = base_url.clone();
+
+    let app = Router::new()
+        .route(
+            "/_planefs/api/v1/uploads/initiate",
+            post(|| async {
+                Json(serde_json::json!({
+                    "mode": "multipart",
+                    "uploadId": "mp_cancel_test_01",
+                    "partSize": 5_242_880
+                }))
+            }),
+        )
+        .route(
+            "/_planefs/api/v1/uploads/presign-parts",
+            post(move || {
+                let b = part_url_base.clone();
+                async move {
+                    Json(serde_json::json!({
+                        "urls": {
+                            "1": format!("{b}/part/1"),
+                            "2": format!("{b}/part/2")
+                        }
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/part/1",
+            put(move || {
+                let n = Arc::clone(&p1_notify);
+                async move {
+                    n.notify_waiters();
+                    // Simulate slow multi-second 64 MiB part upload to Telegram
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    ([("etag", "\"p1\"")], "")
+                }
+            }),
+        )
+        .route(
+            "/_planefs/api/v1/uploads/complete",
+            post(move || {
+                let c = Arc::clone(&complete_c);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Json(serde_json::json!({ "etag": "\"done\"", "size": 6_000_000 }))
+                }
+            }),
+        )
+        .route(
+            "/_planefs/api/v1/uploads/abort",
+            post(move || {
+                let a = Arc::clone(&abort_c);
+                async move {
+                    a.fetch_add(1, Ordering::SeqCst);
+                    Json(serde_json::json!({ "ok": true }))
+                }
+            }),
+        )
+        .route(
+            "/_planefs/api/v1/buckets/arr-media/objects",
+            delete(|| async { Json(serde_json::json!({ "ok": true })) }),
+        );
+
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let http_tmp = TempDir::new().unwrap();
+    let http_backend = Arc::new(
+        PlaneFsHttpBackend::new(PlaneFsHttpBackendConfig {
+            base_url,
+            bearer_token: "pfs_mgmt_cancel".to_string(),
+            bucket: "arr-media".to_string(),
+            timeout: Duration::from_secs(30),
+        })
+        .unwrap(),
+    );
+    let mut http_cfg = VfsConfig::with_staging_dir("arr-media", http_tmp.path().to_path_buf());
+    http_cfg.async_writeback = true;
+    http_cfg.writeback_delay = Duration::from_millis(10);
+    let http_vfs = Arc::new(PlaneFsVfs::open(http_backend, http_cfg).unwrap());
+    let http_worker = http_vfs.spawn_writeback_worker();
+
+    let big = http_vfs
+        .create(ROOT_INO, "cancel_me.mkv", 0o666, true)
+        .await
+        .unwrap();
+    http_vfs.open_inode_mode(big.ino, true).await.unwrap();
+    let chunk_1m = vec![0x33u8; 1024 * 1024];
+    for i in 0..6u64 {
+        http_vfs
+            .write(big.ino, i * 1024 * 1024, &chunk_1m, SyncMode::Unstable)
+            .await
+            .unwrap();
+    }
+    http_vfs.flush_handle(big.ino).await.unwrap();
+    http_vfs.release_handle(big.ino, true).await.unwrap();
+
+    // Wait until background multipart upload has actually started uploading part 1 (sleeping 10s!)
+    tokio::time::timeout(Duration::from_secs(3), part1_started.notified())
+        .await
+        .expect("multipart upload should start promptly");
+
+    // Unlink mid-upload -> MUST cancel in-flight HTTP PUT, call `/uploads/abort`, and finish fast!
+    let t_rm = Instant::now();
+    http_vfs.remove(ROOT_INO, "cancel_me.mkv").await.unwrap();
+    assert!(
+        t_rm.elapsed() < Duration::from_secs(2),
+        "unlink during 10s multipart upload must cancel immediately, took {:?}",
+        t_rm.elapsed()
+    );
+
+    // Give abort POST a moment to land if still draining
+    let abort_deadline = Instant::now() + Duration::from_secs(2);
+    while abort_calls.load(Ordering::SeqCst) == 0 && Instant::now() < abort_deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        abort_calls.load(Ordering::SeqCst),
+        1,
+        "cancelled multipart upload must invoke /uploads/abort"
+    );
+    assert_eq!(
+        complete_calls.load(Ordering::SeqCst),
+        0,
+        "cancelled multipart upload must NEVER finalize /uploads/complete"
+    );
+
+    http_worker.abort();
+    srv.abort();
 }

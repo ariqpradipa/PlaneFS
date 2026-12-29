@@ -1602,5 +1602,59 @@ describe("PlaneFS Native WebDAV (RFC 4918 Class 2 + RFC 4331 + OS/Media + Securi
       const s3PctKeys = (s3Pct.Contents ?? []).map((c) => c.Key);
       expect(s3PctKeys).toContain("100%_test!folder/spec_file.txt");
     });
+
+    it("rejects truncated WebDAV PUT streams with 400 IncompleteBody instead of committing partial objects", async () => {
+      const makeShortStream = (bytes: Uint8Array) =>
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(bytes);
+            controller.close();
+          },
+        });
+
+      // 1. Inline-sized premature EOF: declares Content-Length: 4096, stream closes after 128 B
+      const truncatedInline = await app.fetch(
+        new Request(`http://localhost/_planefs/dav/${BUCKET_A}/truncated-inline.bin`, {
+          method: "PUT",
+          headers: {
+            authorization: basicHeader(aliceDavUser, aliceDavPass),
+            "content-length": "4096",
+            "content-type": "application/octet-stream",
+          },
+          body: makeShortStream(new Uint8Array(128).fill(0xaa)),
+        }),
+      );
+      expect(truncatedInline.status).toBe(400);
+
+      const verifyInline = await app.fetch(
+        new Request(`http://localhost/_planefs/dav/${BUCKET_A}/truncated-inline.bin`, {
+          method: "GET",
+          headers: { authorization: basicHeader(aliceDavUser, aliceDavPass) },
+        }),
+      );
+      expect(verifyInline.status).toBe(404);
+
+      // 2. Multi-chunk premature EOF: declares Content-Length: 128 KiB, stream closes after 32 KiB
+      const truncatedChunked = await app.fetch(
+        new Request(`http://localhost/_planefs/dav/${BUCKET_A}/truncated-stream.bin`, {
+          method: "PUT",
+          headers: {
+            authorization: basicHeader(aliceDavUser, aliceDavPass),
+            "content-length": String(128 * 1024),
+            "content-type": "application/octet-stream",
+          },
+          body: makeShortStream(new Uint8Array(32 * 1024).fill(0xbb)),
+        }),
+      );
+      expect(truncatedChunked.status).toBe(400);
+
+      const verifyStream = await app.fetch(
+        new Request(`http://localhost/_planefs/dav/${BUCKET_A}/truncated-stream.bin`, {
+          method: "GET",
+          headers: { authorization: basicHeader(aliceDavUser, aliceDavPass) },
+        }),
+      );
+      expect(verifyStream.status).toBe(404);
+    });
   });
 });

@@ -96,6 +96,31 @@ struct Args {
     #[arg(long, env = "PLANEFS_ALLOW_OTHER", default_value_t = false)]
     allow_other: bool,
 
+    /// Override POSIX owner UID for mounted inodes (defaults to current euid)
+    #[arg(long, env = "PLANEFS_UID")]
+    uid: Option<u32>,
+
+    /// Override POSIX owner GID for mounted inodes (defaults to current egid)
+    #[arg(long, env = "PLANEFS_GID")]
+    gid: Option<u32>,
+
+    /// Override POSIX directory mode in octal (e.g. 0777 for multi-user Samba gateway, 0755 for personal)
+    #[arg(long, env = "PLANEFS_DIR_MODE", value_parser = parse_octal_mode)]
+    dir_mode: Option<u32>,
+
+    /// Override POSIX file mode in octal (e.g. 0666 for multi-user Samba gateway, 0644 for personal)
+    #[arg(long, env = "PLANEFS_FILE_MODE", value_parser = parse_octal_mode)]
+    file_mode: Option<u32>,
+
+    /// Force synchronous remote upload during FUSE flush()/release()/fsync() instead of non-blocking
+    /// async writeback (not recommended for Samba/SMB3 due to multi-minute CIFS echo timeouts)
+    #[arg(long, env = "PLANEFS_SYNC_FLUSH", default_value_t = false)]
+    sync_flush: bool,
+
+    /// Post-close settle delay in milliseconds before async writeback uploads a closed file
+    #[arg(long, env = "PLANEFS_WRITEBACK_DELAY_MS", default_value_t = 1500)]
+    writeback_delay_ms: u64,
+
     /// Do not invoke OS mount_nfs/mount automatically (only bind loopback server & print command)
     #[arg(long, default_value_t = false)]
     no_os_mount: bool,
@@ -103,6 +128,24 @@ struct Args {
     /// Use ephemeral in-memory backend instead of PlaneFS HTTP (for local testing)
     #[arg(long, default_value_t = false)]
     memory: bool,
+}
+
+fn parse_octal_mode(raw: &str) -> Result<u32, String> {
+    let trimmed = raw.trim().trim_start_matches("0o").trim_start_matches("0O");
+    u32::from_str_radix(trimmed, 8)
+        .map(|m| m & 0o7777)
+        .map_err(|_| format!("invalid octal mode '{raw}' (expected e.g. 0777 or 0666)"))
+}
+
+fn current_uid_gid() -> (u32, u32) {
+    #[cfg(unix)]
+    unsafe {
+        (libc::geteuid() as u32, libc::getegid() as u32)
+    }
+    #[cfg(not(unix))]
+    {
+        (0, 0)
+    }
 }
 
 fn resolve_backend(requested: BackendArg) -> BackendArg {
@@ -175,11 +218,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })?)
     };
 
+    let (cur_uid, cur_gid) = current_uid_gid();
     let mut vfs_cfg = VfsConfig::with_staging_dir(&args.bucket, cache_dir.clone());
     vfs_cfg.read_only = args.read_only;
     vfs_cfg.cache_mode = args.cache_mode.into();
     vfs_cfg.max_staging_bytes = args.max_cache_bytes;
     vfs_cfg.max_readahead_cache_bytes = args.max_readahead_mb.max(1) * 1024 * 1024;
+    // Non-blocking async writeback prevents multi-GB FUSE/SMB/NFS writes from freezing the
+    // single-threaded FUSE loop or tripping CIFS SMB2_ECHO heartbeats (rc -112).
+    vfs_cfg.async_writeback = !args.sync_flush && vfs_cfg.cache_mode != CacheMode::Off;
+    vfs_cfg.writeback_delay = Duration::from_millis(args.writeback_delay_ms);
+    vfs_cfg.default_uid = args.uid.unwrap_or(cur_uid);
+    vfs_cfg.default_gid = args.gid.unwrap_or(cur_gid);
+    vfs_cfg.force_owner = args.uid.is_some() || args.gid.is_some();
+    vfs_cfg.dir_mode = args.dir_mode.unwrap_or_else(|| {
+        if args.read_only {
+            0o555
+        } else if args.allow_other {
+            0o777
+        } else {
+            0o755
+        }
+    });
+    vfs_cfg.file_mode = args.file_mode.unwrap_or_else(|| {
+        if args.read_only {
+            0o444
+        } else if args.allow_other {
+            0o666
+        } else {
+            0o644
+        }
+    });
+    vfs_cfg.force_mode_bits =
+        args.allow_other || args.dir_mode.is_some() || args.file_mode.is_some();
     // Clean unmount runs `destroy() -> flush_all()`. Any uncommitted staged files found on startup
     // belong to an aborted/killed prior mount session and must be cleaned up rather than uploaded truncated.
     vfs_cfg.discard_uncommitted_on_open = true;
@@ -191,6 +262,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         mountpoint = %args.mountpoint.display(),
         backend = ?effective,
         cache_mode = ?args.cache_mode,
+        async_writeback = vfs.config().async_writeback,
+        writeback_delay_ms = args.writeback_delay_ms,
+        dir_mode = format_args!("{:04o}", vfs.config().dir_mode),
+        file_mode = format_args!("{:04o}", vfs.config().file_mode),
         max_cache_bytes = args.max_cache_bytes,
         max_readahead_mb = args.max_readahead_mb,
         read_only = args.read_only,
@@ -209,14 +284,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
                 opts.read_only = args.read_only;
                 opts.allow_other = args.allow_other;
-                let flush_vfs = Arc::clone(&vfs);
-                let flusher = tokio::spawn(async move {
-                    let mut interval = tokio::time::interval(Duration::from_secs(2));
-                    loop {
-                        interval.tick().await;
-                        let _ = flush_vfs.flush_debounced().await;
-                    }
-                });
+                let flusher = vfs.spawn_writeback_worker();
                 let handle = tokio::runtime::Handle::current();
                 let vfs_clone = Arc::clone(&vfs);
                 let mount_res = tokio::task::spawn_blocking(move || {
@@ -318,15 +386,8 @@ async fn run_nfs_loopback(
         }
     }
 
-    // Periodic background debounced flush task
-    let flush_vfs = Arc::clone(&vfs);
-    let flusher = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(2));
-        loop {
-            interval.tick().await;
-            let _ = flush_vfs.flush_debounced().await;
-        }
-    });
+    // Event-driven bounded-concurrency async writeback worker pool
+    let flusher = vfs.spawn_writeback_worker();
 
     wait_for_shutdown_signal().await;
     info!("shutdown signal received; flushing PlaneFS VFS cache and unmounting");

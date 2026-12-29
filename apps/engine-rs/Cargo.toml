@@ -29,7 +29,7 @@ base64 = "0.22"
 bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
 crc32c = "0.6"
-fuser = { version = "0.15", default-features = false, optional = true }
+fuser = { version = "0.15", default-features = false, features = ["abi-7-28"], optional = true }
 futures-core = "0.3"
 hex = "0.4"
 hmac = "0.12"

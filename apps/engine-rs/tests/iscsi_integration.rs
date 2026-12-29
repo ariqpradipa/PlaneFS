@@ -754,3 +754,59 @@ async fn iscsi_4kn_logical_block_size_4096_reports_exact_capacity_and_round_trip
     client.logout().await;
     handle.shutdown();
 }
+
+#[tokio::test]
+async fn iscsi_streaming_wal_replay_handles_oversized_tail_and_background_flush_if_needed() {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+
+    let tmp = TempDir::new().unwrap();
+    let wal_path = tmp.path().join("stream_lun.wal");
+    let backend = Arc::new(MemorySlabBackend::new());
+    let dek = [0x44u8; 32];
+
+    let store = CowPfencBlockStore::open(
+        BlockStoreConfig::new("stream_lun", 8 * 1024 * 1024, Some(wal_path.clone()), dek),
+        backend.clone(),
+    )
+    .unwrap();
+
+    // Write 4 x 64 KiB blocks (256 KiB dirty)
+    let data = vec![0x9Au8; 4 * VIRTUAL_BLOCK_SIZE];
+    store.write_sectors(0, &data, true).await.unwrap();
+
+    // Below threshold (1 MiB) -> flush_if_needed is a fast no-op
+    assert_eq!(store.flush_if_needed(1024 * 1024, 0.9).await.unwrap(), 0);
+    assert_eq!(backend.slab_count(), 0);
+
+    // Simulate crash with a corrupt 2 GiB record length appended to the WAL tail
+    drop(store);
+    {
+        let mut f = OpenOptions::new().append(true).open(&wal_path).unwrap();
+        let bogus_len: u32 = 0x7FFF_FFFF;
+        f.write_all(&bogus_len.to_le_bytes()).unwrap();
+        f.write_all(&0xBAD0_C0DEu32.to_le_bytes()).unwrap();
+        f.sync_data().unwrap();
+    }
+
+    // Reopen via streaming BufReader: zero OOM, truncates corrupt tail, recovers all 4 blocks!
+    let recovered = CowPfencBlockStore::open(
+        BlockStoreConfig::new("stream_lun", 8 * 1024 * 1024, Some(wal_path.clone()), dek),
+        backend.clone(),
+    )
+    .unwrap();
+    assert_eq!(recovered.telemetry().await.replayed_wal_records, 4);
+    assert_eq!(
+        recovered
+            .read_sectors(0, (data.len() / 512) as u64)
+            .await
+            .unwrap(),
+        data
+    );
+
+    // Above threshold (128 KiB) -> flush_if_needed flushes slab & compacts WAL back to 8 bytes!
+    assert_eq!(recovered.flush_if_needed(128 * 1024, 0.9).await.unwrap(), 1);
+    assert_eq!(backend.slab_count(), 1);
+    assert_eq!(recovered.telemetry().await.dirty_bytes, 0);
+    assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), 8);
+}

@@ -412,6 +412,10 @@ in
             if cfg.gatewayBindIp == "127.0.0.1" then "127.0.0.1/8"
             else "${if lib.hasInfix "/" cfg.gatewayBindIp then cfg.gatewayBindIp else "${cfg.gatewayBindIp}/32"} 127.0.0.1/8";
           "bind interfaces only" = "yes";
+          "use sendfile" = "no";
+          "strict sync" = "no";
+          "dos filetimes" = "yes";
+          "dos filemode" = "yes";
           "ea support" = "yes";
           "store dos attributes" = "yes";
           "vfs objects" = "catia fruit streams_xattr";
@@ -442,6 +446,8 @@ in
         ExecStart = "${pkgs.python3}/bin/python3 ${resolvedSmbSync}";
         Restart = "on-failure";
         RestartSec = "5s";
+        TimeoutStopSec = "60s";
+        OOMPolicy = "continue";
       };
     };
 

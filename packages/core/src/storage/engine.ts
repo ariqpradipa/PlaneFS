@@ -1549,6 +1549,18 @@ export class PlanefsStorageEngine {
 
     if (eof && pendingLen <= Math.max(0, inlineLimit)) {
       reader.releaseLock();
+      if (
+        typeof input.contentLength === "number" &&
+        Number.isFinite(input.contentLength) &&
+        input.contentLength >= 0 &&
+        pendingLen !== input.contentLength
+      ) {
+        throw new S3DomainError(
+          "IncompleteBody",
+          `Request body ended prematurely (received ${pendingLen} bytes, expected ${input.contentLength} bytes)`,
+          400,
+        );
+      }
       const body = pendingLen === 0 ? new Uint8Array(0) : drainExact(pendingLen);
       return await this.putObject({
         bucket: input.bucket,
@@ -1666,6 +1678,18 @@ export class PlanefsStorageEngine {
       }
       if (pendingLen > 0) {
         await flushChunk(drainExact(pendingLen));
+      }
+      if (
+        typeof input.contentLength === "number" &&
+        Number.isFinite(input.contentLength) &&
+        input.contentLength >= 0 &&
+        totalBytes !== input.contentLength
+      ) {
+        throw new S3DomainError(
+          "IncompleteBody",
+          `Request body ended prematurely (received ${totalBytes} bytes, expected ${input.contentLength} bytes)`,
+          400,
+        );
       }
     } catch (err) {
       try {

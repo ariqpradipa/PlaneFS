@@ -13,7 +13,7 @@ ExecStart=/usr/local/bin/planefs-gateway
 Restart=on-failure
 RestartSec=5s
 # Allow graceful RPO=0 iSCSI WAL flush & VFS drain on stop
-TimeoutStopSec=45s
+TimeoutStopSec=60s
 
 LimitNOFILE=65536
 # Allow optional non-root bind to port 111 (PORTMAP) when PLANEFS_ENABLE_PORTMAP=true

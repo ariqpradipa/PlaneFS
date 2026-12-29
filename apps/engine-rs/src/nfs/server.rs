@@ -489,7 +489,7 @@ fn map_vfs_err(err: &VfsError) -> u32 {
         VfsError::StaleHandle => NFS3ERR_STALE,
         VfsError::RateLimited { .. } => NFS3ERR_JUKEBOX,
         VfsError::NoSpace(_) => NFS3ERR_NOSPC,
-        VfsError::Io(_) | VfsError::Backend(_) => NFS3ERR_IO,
+        VfsError::Cancelled | VfsError::Io(_) | VfsError::Backend(_) => NFS3ERR_IO,
     }
 }
 
@@ -1469,7 +1469,7 @@ async fn handle_commit(
         }
     };
 
-    match state.vfs.commit(fh.inode_id).await {
+    match state.vfs.commit_for_protocol(fh.inode_id).await {
         Ok(after) => {
             enc.write_u32(NFS3_OK);
             encode_wcc_data(enc, Some(&before), Some(&after));

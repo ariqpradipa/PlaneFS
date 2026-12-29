@@ -5,16 +5,17 @@ pub mod cache;
 pub mod inode;
 pub mod prefetch;
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore};
 
-use crate::vfs::backend::{ByteRangePatch, VfsBackend};
+use crate::vfs::backend::{ByteRangePatch, CancelToken, VfsBackend};
 use crate::vfs::cache::{is_ephemeral_temp_name, uncovered_ranges, SparseWriteBackCache};
-use crate::vfs::inode::{InodeAttr, InodeTable, SetAttrReq, Timestamp, ROOT_INO};
+use crate::vfs::inode::{InodeAttr, InodeDefaults, InodeTable, SetAttrReq, Timestamp, ROOT_INO};
 use crate::vfs::prefetch::MediaAdaptivePrefetcher;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +104,8 @@ pub enum VfsError {
     },
     #[error("no space left in staging cache: {0}")]
     NoSpace(String),
+    #[error("upload cancelled")]
+    Cancelled,
     #[error("I/O error: {0}")]
     Io(String),
     #[error("backend error: {0}")]
@@ -127,6 +130,29 @@ pub struct VfsConfig {
     /// When `true` (used by FUSE mounts), discard uncommitted crash-abandoned staged files on startup
     /// instead of uploading partial pre-crash writes or leaving orphaned `.stage` files on disk.
     pub discard_uncommitted_on_open: bool,
+    /// When `true` (default for production `planefs-mount` & `planefs-gateway` daemons), FUSE
+    /// `flush()`/`release()`/`fsync()`/`rename()` (for locally staged files) and NFS `COMMIT3`
+    /// `fdatasync` the local stage + WAL in `< 1 ms` and enqueue remote upload to the background
+    /// writeback worker pool so `fuser`, `smbd`, and NFSv3 RPCs NEVER stall on multi-GB uploads.
+    pub async_writeback: bool,
+    /// Post-close settle delay before background upload starts in `async_writeback` mode
+    /// (lets `.partial~ -> .mkv` renames, quick rollback `unlink()`, or immediate reopen happen locally).
+    pub writeback_delay: Duration,
+    /// Maximum concurrent background uploads (bounds peak RAM on low-memory edge VPS hosts).
+    pub max_concurrent_uploads: usize,
+    /// Default POSIX owner UID for synthetic S3/VFS inodes.
+    pub default_uid: u32,
+    /// Default POSIX owner GID for synthetic S3/VFS inodes.
+    pub default_gid: u32,
+    /// Default POSIX directory permission mode (masked read-only when `read_only` is true).
+    pub dir_mode: u32,
+    /// Default POSIX file permission mode (masked read-only when `read_only` is true).
+    pub file_mode: u32,
+    /// When `true` (e.g. `--allow-other` SMB/NFS gateway mounts), enforce at least `dir_mode`/`file_mode`
+    /// bits on created/chmodded inodes so non-root Samba/NFS users pass userspace access checks.
+    pub force_mode_bits: bool,
+    /// When `true`, keep `default_uid`/`default_gid` on all inodes regardless of caller UID/GID.
+    pub force_owner: bool,
 }
 
 impl VfsConfig {
@@ -141,6 +167,30 @@ impl VfsConfig {
             max_readahead_cache_bytes: prefetch::MAX_BUFFERED_AHEAD as usize,
             max_staging_bytes: 0,
             discard_uncommitted_on_open: false,
+            async_writeback: false,
+            writeback_delay: Duration::from_millis(1500),
+            max_concurrent_uploads: 2,
+            default_uid: 0,
+            default_gid: 0,
+            dir_mode: 0o755,
+            file_mode: 0o644,
+            force_mode_bits: false,
+            force_owner: false,
+        }
+    }
+}
+
+struct ActiveUploadGuard<'a> {
+    map: &'a std::sync::Mutex<HashMap<u64, CancelToken>>,
+    ino: u64,
+    token: CancelToken,
+}
+
+impl Drop for ActiveUploadGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.map.lock().unwrap();
+        if guard.get(&self.ino).is_some_and(|t| t.same_token(&self.token)) {
+            guard.remove(&self.ino);
         }
     }
 }
@@ -149,7 +199,7 @@ struct VfsState {
     inodes: InodeTable,
     cache: SparseWriteBackCache,
     prefetcher: MediaAdaptivePrefetcher,
-    dir_synced_at: std::collections::HashMap<u64, Instant>,
+    dir_synced_at: HashMap<u64, Instant>,
 }
 
 pub struct PlaneFsVfs {
@@ -157,9 +207,14 @@ pub struct PlaneFsVfs {
     config: VfsConfig,
     state: Arc<Mutex<VfsState>>,
     /// Per-inode async lock serializing remote mutations (`commit`, `rename`, `remove`) so
-    /// background debounced flushes can never race with `NFS3_RENAME` / `NFS3_REMOVE` / `COMMIT3`
+    /// background writeback flushes can never race with `RENAME` / `REMOVE` / `COMMIT`
     /// and leave orphaned zombie objects in S3/Telegram.
-    inode_io_locks: std::sync::Mutex<std::collections::HashMap<u64, Arc<Mutex<()>>>>,
+    inode_io_locks: std::sync::Mutex<HashMap<u64, Arc<Mutex<()>>>>,
+    /// Cooperative cancellation tokens for active in-flight uploads so `remove()`, `O_TRUNC`,
+    /// or `rename()` on a locally staged file abort obsolete multipart uploads in `< 50 ms`.
+    active_uploads: std::sync::Mutex<HashMap<u64, CancelToken>>,
+    /// Wakes `spawn_writeback_worker()` immediately when a file closes or `fsync`/`COMMIT3` arrives.
+    writeback_notify: Arc<Notify>,
     /// Bounds concurrent multi-MiB upload commits so simultaneous large file transfers cannot
     /// stack unbounded part buffers in RAM on low-memory edge VPS hosts.
     upload_semaphore: Arc<Semaphore>,
@@ -176,10 +231,45 @@ impl PlaneFsVfs {
         map.remove(&ino);
     }
 
+    fn cancel_active_upload(&self, ino: u64) {
+        let map = self.active_uploads.lock().unwrap();
+        if let Some(tok) = map.get(&ino) {
+            tok.cancel();
+        }
+    }
+
+    fn register_active_upload(&self, ino: u64) -> ActiveUploadGuard<'_> {
+        let token = CancelToken::new();
+        {
+            let mut map = self.active_uploads.lock().unwrap();
+            if let Some(prev) = map.insert(ino, token.clone()) {
+                prev.cancel();
+            }
+        }
+        ActiveUploadGuard {
+            map: &self.active_uploads,
+            ino,
+            token,
+        }
+    }
+
+    fn async_writeback_active(&self) -> bool {
+        self.config.async_writeback && self.config.cache_mode != CacheMode::Off
+    }
+
     pub fn open(backend: Arc<dyn VfsBackend>, config: VfsConfig) -> VfsResult<Self> {
         let mut cache =
             SparseWriteBackCache::open_with_limit(&config.staging_dir, config.max_staging_bytes)?;
-        let mut inodes = InodeTable::new();
+        let inode_defaults = InodeDefaults {
+            uid: config.default_uid,
+            gid: config.default_gid,
+            dir_mode: config.dir_mode,
+            file_mode: config.file_mode,
+            force_mode_bits: config.force_mode_bits,
+            force_owner: config.force_owner,
+            read_only: config.read_only,
+        };
+        let mut inodes = InodeTable::with_defaults(inode_defaults);
         if config.discard_uncommitted_on_open {
             let discarded = cache.discard_all()?;
             if discarded > 0 {
@@ -231,6 +321,7 @@ impl PlaneFsVfs {
                 }
             }
         }
+        let max_conc = config.max_concurrent_uploads.max(1);
         let prefetcher = MediaAdaptivePrefetcher::new(config.max_readahead_cache_bytes);
         Ok(Self {
             backend,
@@ -239,10 +330,12 @@ impl PlaneFsVfs {
                 inodes,
                 cache,
                 prefetcher,
-                dir_synced_at: std::collections::HashMap::new(),
+                dir_synced_at: HashMap::new(),
             })),
-            inode_io_locks: std::sync::Mutex::new(std::collections::HashMap::new()),
-            upload_semaphore: Arc::new(Semaphore::new(2)),
+            inode_io_locks: std::sync::Mutex::new(HashMap::new()),
+            active_uploads: std::sync::Mutex::new(HashMap::new()),
+            writeback_notify: Arc::new(Notify::new()),
+            upload_semaphore: Arc::new(Semaphore::new(max_conc)),
         })
     }
 
@@ -293,6 +386,8 @@ impl PlaneFsVfs {
             if current.kind == EntryKind::Directory {
                 return Err(VfsError::IsDirectory(path));
             }
+            // Abort any obsolete in-flight background upload before truncating/resizing!
+            self.cancel_active_upload(ino);
             let base_size = state
                 .cache
                 .get_staged(ino)
@@ -428,28 +523,55 @@ impl PlaneFsVfs {
     }
 
     pub async fn open_inode(&self, ino: u64) -> VfsResult<u32> {
+        self.open_inode_mode(ino, true).await
+    }
+
+    pub async fn open_inode_mode(&self, ino: u64, writable: bool) -> VfsResult<u32> {
         let mut state = self.state.lock().await;
-        state.inodes.open(ino)
+        state.inodes.open_with_write(ino, writable)
     }
 
     pub async fn release(&self, ino: u64) -> VfsResult<()> {
-        let (remaining, purge, should_flush) = {
+        self.release_handle(ino, true).await
+    }
+
+    pub async fn release_handle(&self, ino: u64, writable: bool) -> VfsResult<()> {
+        let (remaining_writers, purge, is_dirty, ephemeral_only, write_failed) = {
             let mut state = self.state.lock().await;
-            let (rem, purge) = state.inodes.release(ino)?;
-            let is_dirty = state
+            let (_rem, purge) = state.inodes.release_with_write(ino, writable)?;
+            let rem_writers = state.inodes.write_open_count(ino);
+            let (dirty, eph, wf) = state
                 .cache
                 .get_staged(ino)
-                .map(|s| (s.is_dirty() && !s.ephemeral_only) || s.write_failed)
-                .unwrap_or(false);
-            (rem, purge, rem == 0 && !purge && is_dirty)
+                .map(|s| (s.is_dirty(), s.ephemeral_only, s.write_failed))
+                .unwrap_or((false, false, false));
+            (rem_writers, purge, dirty, eph, wf)
         };
 
         if purge {
+            self.cancel_active_upload(ino);
             let mut state = self.state.lock().await;
             let _ = state.cache.discard(ino);
             state.prefetcher.invalidate(ino);
-        } else if should_flush && remaining == 0 {
-            let _ = self.commit(ino).await;
+            self.cleanup_inode_io_lock(ino);
+        } else if remaining_writers == 0 && (is_dirty || write_failed) {
+            if write_failed {
+                self.cancel_active_upload(ino);
+                let mut state = self.state.lock().await;
+                let _ = state.cache.discard(ino);
+                state.prefetcher.invalidate(ino);
+            } else if self.async_writeback_active() {
+                // Non-blocking writeback: local fdatasync (< 1 ms) + schedule background upload!
+                let mut state = self.state.lock().await;
+                let _ = state.cache.sync_inode(ino);
+                if !ephemeral_only {
+                    state.cache.schedule_upload(ino, self.config.writeback_delay);
+                    drop(state);
+                    self.writeback_notify.notify_one();
+                }
+            } else if !ephemeral_only {
+                let _ = self.commit(ino).await;
+            }
         }
         Ok(())
     }
@@ -457,31 +579,98 @@ impl PlaneFsVfs {
     /// Handle-aware FUSE `flush()` entrypoint:
     /// - If a prior local write failed (`write_failed`), aborts & discards staged state immediately
     ///   and returns an error to `close()` instead of uploading a truncated object.
-    /// - If multiple open handles still reference this inode (`open_count > 1`, e.g. Samba oplock/stat
-    ///   handle closing while the primary writer handle is still copying), syncs the WAL and defers
-    ///   the remote upload until the final handle closes.
-    /// - When this is the final handle (`open_count <= 1`), commits synchronously so `close()` sees
-    ///   any remote upload error.
+    /// - In `async_writeback` mode (default for `planefs-mount`), performs a sub-millisecond local
+    ///   `fdatasync` of `objs/<ino>.stage` + `wal.log` and schedules background upload once the last
+    ///   writer handle flushes, ensuring single-threaded `fuser` and `smbd` NEVER stall past CIFS
+    ///   heartbeats (`SMB2_ECHO` / `rc -112`).
+    /// - In synchronous mode (`--sync-flush` / unit tests), commits synchronously when `write_open_count <= 1`.
     pub async fn flush_handle(&self, ino: u64) -> VfsResult<InodeAttr> {
-        let (open_count, write_failed) = {
+        let (write_open_count, is_dirty, ephemeral_only, write_failed) = {
             let state = self.state.lock().await;
-            let oc = state.inodes.open_count(ino);
-            let wf = state
+            let woc = state.inodes.write_open_count(ino);
+            let (dirty, eph, wf) = state
                 .cache
                 .get_staged(ino)
-                .map(|s| s.write_failed)
-                .unwrap_or(false);
-            (oc, wf)
+                .map(|s| (s.is_dirty(), s.ephemeral_only, s.write_failed))
+                .unwrap_or((false, false, false));
+            (woc, dirty, eph, wf)
         };
-        if write_failed || open_count <= 1 {
+        if write_failed {
+            self.cancel_active_upload(ino);
+            let mut state = self.state.lock().await;
+            let _ = state.cache.discard(ino);
+            state.prefetcher.invalidate(ino);
+            return Err(VfsError::Io(
+                "aborted flush after prior staging write failure".into(),
+            ));
+        }
+        if self.async_writeback_active() {
+            let mut state = self.state.lock().await;
+            state.cache.sync_inode(ino)?;
+            if write_open_count <= 1 && is_dirty && !ephemeral_only {
+                state.cache.schedule_upload(ino, self.config.writeback_delay);
+                drop(state);
+                self.writeback_notify.notify_one();
+            } else {
+                drop(state);
+            }
+            return self.getattr(ino).await;
+        }
+        if write_open_count <= 1 {
             self.commit(ino).await
         } else {
             {
-                let state = self.state.lock().await;
-                state.cache.sync_wal()?;
+                let mut state = self.state.lock().await;
+                state.cache.sync_inode(ino)?;
             }
             self.getattr(ino).await
         }
+    }
+
+    /// Protocol-aware `fsync()` (FUSE) and `COMMIT3` (NFSv3) durability barrier:
+    /// - In `async_writeback` mode: `fdatasync`s `objs/<ino>.stage` + `wal.log` in `< 1 ms` and wakes
+    ///   the background writeback pool immediately (zero multi-minute RPC/SMB stalls!).
+    /// - In synchronous mode: commits directly to the remote backend.
+    pub async fn fsync(&self, ino: u64) -> VfsResult<InodeAttr> {
+        self.commit_for_protocol(ino).await
+    }
+
+    pub async fn commit_for_protocol(&self, ino: u64) -> VfsResult<InodeAttr> {
+        if self.config.read_only {
+            return Err(VfsError::ReadOnly);
+        }
+        let (is_dirty, ephemeral_only, write_failed, write_open_count) = {
+            let state = self.state.lock().await;
+            let woc = state.inodes.write_open_count(ino);
+            let (dirty, eph, wf) = state
+                .cache
+                .get_staged(ino)
+                .map(|s| (s.is_dirty(), s.ephemeral_only, s.write_failed))
+                .unwrap_or((false, false, false));
+            (dirty, eph, wf, woc)
+        };
+        if write_failed {
+            self.cancel_active_upload(ino);
+            let mut state = self.state.lock().await;
+            let _ = state.cache.discard(ino);
+            state.prefetcher.invalidate(ino);
+            return Err(VfsError::Io(
+                "aborted commit after prior staging write failure".into(),
+            ));
+        }
+        if self.async_writeback_active() {
+            let mut state = self.state.lock().await;
+            state.cache.sync_inode(ino)?;
+            if is_dirty && !ephemeral_only && write_open_count == 0 {
+                state.cache.schedule_upload(ino, Duration::ZERO);
+                drop(state);
+                self.writeback_notify.notify_one();
+            } else {
+                drop(state);
+            }
+            return self.getattr(ino).await;
+        }
+        self.commit(ino).await
     }
 
     pub async fn read(&self, ino: u64, offset: u64, len: u32) -> VfsResult<(Vec<u8>, bool)> {
@@ -611,8 +800,10 @@ impl PlaneFsVfs {
         if self.config.read_only {
             return Err(VfsError::ReadOnly);
         }
+        // Abort any obsolete in-flight background upload of stale bytes for this inode!
+        self.cancel_active_upload(ino);
         let sync_wal = matches!(sync_mode, SyncMode::DataSync | SyncMode::FileSync);
-        let attr = {
+        let (attr, write_open_count, ephemeral_only) = {
             let mut state = self.state.lock().await;
             let current = state
                 .inodes
@@ -631,14 +822,36 @@ impl PlaneFsVfs {
                 .cache
                 .stage_write(ino, &path, base_size, offset, data, sync_wal)?;
             state.prefetcher.invalidate(ino);
-            state
+            let eph = state
+                .cache
+                .get_staged(ino)
+                .map(|s| s.ephemeral_only)
+                .unwrap_or(false);
+            let woc = state.inodes.write_open_count(ino);
+            let updated = state
                 .inodes
-                .update_size_and_mtime(ino, new_size, Timestamp::now(), None)?
+                .update_size_and_mtime(ino, new_size, Timestamp::now(), None)?;
+            (updated, woc, eph)
         };
 
-        if sync_mode == SyncMode::FileSync || self.config.cache_mode == CacheMode::Off {
+        if self.config.cache_mode == CacheMode::Off {
             let committed = self.commit(ino).await?;
             return Ok((data.len(), committed));
+        }
+
+        if sync_mode == SyncMode::FileSync {
+            if self.async_writeback_active() {
+                if write_open_count == 0 && !ephemeral_only {
+                    {
+                        let mut state = self.state.lock().await;
+                        state.cache.schedule_upload(ino, self.config.writeback_delay);
+                    }
+                    self.writeback_notify.notify_one();
+                }
+            } else {
+                let committed = self.commit(ino).await?;
+                return Ok((data.len(), committed));
+            }
         }
 
         Ok((data.len(), attr))
@@ -647,13 +860,30 @@ impl PlaneFsVfs {
     pub async fn commit(&self, ino: u64) -> VfsResult<InodeAttr> {
         let io_lock = self.inode_io_lock(ino);
         let _io_guard = io_lock.lock().await;
-        self.commit_locked(ino).await
+        self.commit_locked(ino, None).await
     }
 
-    async fn commit_locked(&self, ino: u64) -> VfsResult<InodeAttr> {
+    async fn commit_with_permit(
+        &self,
+        ino: u64,
+        permit: OwnedSemaphorePermit,
+    ) -> VfsResult<InodeAttr> {
+        let io_lock = self.inode_io_lock(ino);
+        let _io_guard = io_lock.lock().await;
+        self.commit_locked(ino, Some(permit)).await
+    }
+
+    async fn commit_locked(
+        &self,
+        ino: u64,
+        held_permit: Option<OwnedSemaphorePermit>,
+    ) -> VfsResult<InodeAttr> {
         if self.config.read_only {
             return Err(VfsError::ReadOnly);
         }
+        let upload_guard = self.register_active_upload(ino);
+        let cancel_tok = upload_guard.token.clone();
+
         let (
             path,
             needs_base,
@@ -666,7 +896,7 @@ impl PlaneFsVfs {
             remote_size,
             edit_seq,
         ) = {
-            let state = self.state.lock().await;
+            let mut state = self.state.lock().await;
             let attr = state
                 .inodes
                 .get(ino)
@@ -678,7 +908,7 @@ impl PlaneFsVfs {
             let Some(staged) = state.cache.get_staged(ino) else {
                 return Ok(attr);
             };
-            (
+            let snap = (
                 path,
                 state.cache.needs_base_for_flush(ino),
                 staged.is_dirty(),
@@ -689,7 +919,12 @@ impl PlaneFsVfs {
                 state.cache.stage_file_path(ino),
                 attr.size,
                 staged.edit_seq,
-            )
+            );
+            // Flush any coalesced WriteMeta record before reading stage_path for upload
+            if snap.2 && !snap.3 && !snap.4 {
+                state.cache.sync_inode(ino)?;
+            }
+            snap
         };
 
         if write_failed {
@@ -710,17 +945,24 @@ impl PlaneFsVfs {
         if ephemeral_only {
             // Keep transient editor/OS temp files local & WAL-synced; don't churn Telegram!
             {
-                let state = self.state.lock().await;
-                state.cache.sync_wal()?;
+                let mut state = self.state.lock().await;
+                state.cache.sync_inode(ino)?;
             }
             return self.getattr(ino).await;
         }
 
-        let _upload_permit = self
-            .upload_semaphore
-            .acquire()
-            .await
-            .map_err(|_| VfsError::Io("upload semaphore closed".into()))?;
+        let _owned_permit = match held_permit {
+            Some(p) => p,
+            None => tokio::select! {
+                _ = cancel_tok.cancelled() => return Err(VfsError::Cancelled),
+                res = Arc::clone(&self.upload_semaphore).acquire_owned() => {
+                    res.map_err(|_| VfsError::Io("upload semaphore closed".into()))?
+                }
+            },
+        };
+        if cancel_tok.is_cancelled() {
+            return Err(VfsError::Cancelled);
+        }
 
         let stat = if needs_base {
             // Zero-Download Chunk-Spliced Partial Update / Append / Truncate!
@@ -733,9 +975,10 @@ impl PlaneFsVfs {
 
             if remaining_dirty_bytes == 0 {
                 // Pure truncate or sparse resize with no dirty payload bytes
-                self.backend
-                    .patch_object(&path, logical_size, Vec::new(), None)
-                    .await?
+                tokio::select! {
+                    _ = cancel_tok.cancelled() => return Err(VfsError::Cancelled),
+                    res = self.backend.patch_object(&path, logical_size, Vec::new(), None) => res?,
+                }
             } else {
                 let mut known_size = remote_size;
                 let mut last_stat: Option<ObjectStat> = None;
@@ -745,6 +988,9 @@ impl PlaneFsVfs {
                 for range in &dirty_ranges {
                     let mut pos = range.start;
                     while pos < range.end {
+                        if cancel_tok.is_cancelled() {
+                            return Err(VfsError::Cancelled);
+                        }
                         let room = MAX_PATCH_BATCH_BYTES.saturating_sub(cur_bytes);
                         let take = ((range.end - pos) as usize).min(room);
                         let slice = {
@@ -772,10 +1018,10 @@ impl PlaneFsVfs {
                             } else {
                                 known_size.max(batch_max_end).min(logical_size)
                             };
-                            let st = self
-                                .backend
-                                .patch_object(&path, batch_new_size, batch, None)
-                                .await?;
+                            let st = tokio::select! {
+                                _ = cancel_tok.cancelled() => return Err(VfsError::Cancelled),
+                                res = self.backend.patch_object(&path, batch_new_size, batch, None) => res?,
+                            };
                             known_size = st.size;
                             last_stat = Some(st);
                         }
@@ -785,8 +1031,15 @@ impl PlaneFsVfs {
             }
         } else if logical_size > 4 * 1024 * 1024 {
             // Constant-RAM streaming S3 Multipart Upload straight from local staging file on disk!
+            // Respects `cancel_tok` per-part & pre-complete and aborts multipart on cancel/error!
             self.backend
-                .put_object_from_file(&path, &stage_path, logical_size, None)
+                .put_object_from_file_cancellable(
+                    &path,
+                    &stage_path,
+                    logical_size,
+                    None,
+                    Some(cancel_tok.clone()),
+                )
                 .await?
         } else {
             // Small brand-new or full-overwrite file (<= 4 MiB) -> fast single PUT
@@ -794,9 +1047,15 @@ impl PlaneFsVfs {
                 let state = self.state.lock().await;
                 state.cache.materialize_bytes(ino, None)?
             };
-            self.backend.put_object(&path, payload, None).await?
+            tokio::select! {
+                _ = cancel_tok.cancelled() => return Err(VfsError::Cancelled),
+                res = self.backend.put_object(&path, payload, None) => res?,
+            }
         };
 
+        // Note: once the remote upload has succeeded, ALWAYS run `mark_committed_if_seq` (which
+        // clears `created_locally = false` if newer edits arrived) so a concurrent `remove()`
+        // waiting on `inode_io_lock` sees that the remote key exists and deletes it cleanly!
         let mut state = self.state.lock().await;
         let fully_committed = state.cache.mark_committed_if_seq(ino, edit_seq)?;
         state.prefetcher.invalidate(ino);
@@ -824,6 +1083,26 @@ impl PlaneFsVfs {
         mode: u32,
         exclusive: bool,
     ) -> VfsResult<InodeAttr> {
+        self.create_as(
+            parent_ino,
+            name,
+            mode,
+            self.config.default_uid,
+            self.config.default_gid,
+            exclusive,
+        )
+        .await
+    }
+
+    pub async fn create_as(
+        &self,
+        parent_ino: u64,
+        name: &str,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+        exclusive: bool,
+    ) -> VfsResult<InodeAttr> {
         if self.config.read_only {
             return Err(VfsError::ReadOnly);
         }
@@ -841,11 +1120,13 @@ impl PlaneFsVfs {
 
         let (attr, path) = {
             let mut state = self.state.lock().await;
-            let attr = state.inodes.create_child(
+            let attr = state.inodes.create_child_with_owner(
                 parent_ino,
                 name,
                 EntryKind::RegularFile,
                 mode,
+                uid,
+                gid,
                 None,
             )?;
             let path = state.inodes.path_of(attr.ino).ok_or(VfsError::StaleHandle)?;
@@ -861,6 +1142,24 @@ impl PlaneFsVfs {
     }
 
     pub async fn mkdir(&self, parent_ino: u64, name: &str, mode: u32) -> VfsResult<InodeAttr> {
+        self.mkdir_as(
+            parent_ino,
+            name,
+            mode,
+            self.config.default_uid,
+            self.config.default_gid,
+        )
+        .await
+    }
+
+    pub async fn mkdir_as(
+        &self,
+        parent_ino: u64,
+        name: &str,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    ) -> VfsResult<InodeAttr> {
         if self.config.read_only {
             return Err(VfsError::ReadOnly);
         }
@@ -870,11 +1169,13 @@ impl PlaneFsVfs {
 
         let (attr, path) = {
             let mut state = self.state.lock().await;
-            let attr = state.inodes.create_child(
+            let attr = state.inodes.create_child_with_owner(
                 parent_ino,
                 name,
                 EntryKind::Directory,
                 mode,
+                uid,
+                gid,
                 None,
             )?;
             let path = state.inodes.path_of(attr.ino).ok_or(VfsError::StaleHandle)?;
@@ -891,15 +1192,35 @@ impl PlaneFsVfs {
         name: &str,
         target: &str,
     ) -> VfsResult<InodeAttr> {
+        self.symlink_as(
+            parent_ino,
+            name,
+            target,
+            self.config.default_uid,
+            self.config.default_gid,
+        )
+        .await
+    }
+
+    pub async fn symlink_as(
+        &self,
+        parent_ino: u64,
+        name: &str,
+        target: &str,
+        uid: u32,
+        gid: u32,
+    ) -> VfsResult<InodeAttr> {
         if self.config.read_only {
             return Err(VfsError::ReadOnly);
         }
         let mut state = self.state.lock().await;
-        state.inodes.create_child(
+        state.inodes.create_child_with_owner(
             parent_ino,
             name,
             EntryKind::Symlink,
             0o777,
+            uid,
+            gid,
             Some(target.to_string()),
         )
     }
@@ -915,6 +1236,11 @@ impl PlaneFsVfs {
         }
         // Ensure inode table knows about remote object if not yet cached
         let target = self.lookup(parent_ino, name).await?;
+
+        // Immediately cancel any in-flight background upload for this inode so `unlink()`
+        // aborts multipart uploads (`uploads/abort`) and finishes in < 50 ms instead of waiting
+        // minutes for an obsolete upload to finish!
+        self.cancel_active_upload(target.ino);
 
         // Serialize against any in-flight commit()/rename() on this inode so an older upload
         // can never complete AFTER unlink and re-create a zombie object in S3/Telegram!
@@ -992,6 +1318,22 @@ impl PlaneFsVfs {
         }
         let src_attr = self.lookup(old_parent, old_name).await?;
 
+        if src_attr.kind == EntryKind::RegularFile {
+            // If this is a brand-new locally staged file whose upload already started at `old_path`,
+            // cancel that upload first so we re-upload directly to `new_path` without stalling rename()!
+            let is_local_only_now = {
+                let state = self.state.lock().await;
+                state
+                    .cache
+                    .get_staged(src_attr.ino)
+                    .map(|s| s.created_locally)
+                    .unwrap_or(false)
+            };
+            if is_local_only_now {
+                self.cancel_active_upload(src_attr.ino);
+            }
+        }
+
         // Serialize against any in-flight commit()/remove() on this inode!
         let io_lock = self.inode_io_lock(src_attr.ino);
         let _io_guard = io_lock.lock().await;
@@ -1035,7 +1377,7 @@ impl PlaneFsVfs {
                     .unwrap_or(false)
             };
             if needs_pre_commit {
-                self.commit_locked(src_attr.ino).await?;
+                self.commit_locked(src_attr.ino, None).await?;
             }
         }
 
@@ -1046,6 +1388,7 @@ impl PlaneFsVfs {
                 .inodes
                 .rename(old_parent, old_name, new_parent, new_name)?;
             if let Some(rep) = replaced {
+                self.cancel_active_upload(rep.ino);
                 let _ = state.cache.discard(rep.ino);
                 state.prefetcher.invalidate(rep.ino);
             }
@@ -1071,13 +1414,25 @@ impl PlaneFsVfs {
         // Sync rename to backend (NEVER silently swallow non-NotFound delete errors!)
         if moved_attr.kind == EntryKind::RegularFile {
             if was_dirty {
-                // If an editor temp file (~WRL*.tmp) or freshly-created file was renamed to a real file, commit now!
                 if !is_ephemeral_temp_name(&new_path) {
-                    let _ = self.commit_locked(moved_attr.ino).await?;
-                    if !was_local_only {
-                        match self.backend.delete_object(&old_path).await {
-                            Ok(()) | Err(VfsError::NotFound(_)) => {}
-                            Err(e) => return Err(e),
+                    if self.async_writeback_active() && was_local_only {
+                        // Fast non-blocking rename of locally staged `.partial~` -> `.mkv`!
+                        // Enqueue directly to the background writeback pool so FUSE/SMB never freezes!
+                        {
+                            let mut state = self.state.lock().await;
+                            state.cache.sync_inode(moved_attr.ino)?;
+                            state
+                                .cache
+                                .schedule_upload(moved_attr.ino, self.config.writeback_delay);
+                        }
+                        self.writeback_notify.notify_one();
+                    } else {
+                        let _ = self.commit_locked(moved_attr.ino, None).await?;
+                        if !was_local_only {
+                            match self.backend.delete_object(&old_path).await {
+                                Ok(()) | Err(VfsError::NotFound(_)) => {}
+                                Err(e) => return Err(e),
+                            }
                         }
                     }
                 }
@@ -1107,7 +1462,7 @@ impl PlaneFsVfs {
     pub async fn statfs(&self) -> VfsResult<FsStats> {
         let state = self.state.lock().await;
         let used_files = state.inodes.inode_count() as u64;
-        // Virtual practically unlimited Telegram-backed capacity (1 PiB reported)
+        // Virtual practically unlimited storage capacity (1 PiB reported)
         const ONE_PIB: u64 = 1024 * 1024 * 1024 * 1024 * 1024;
         Ok(FsStats {
             total_bytes: ONE_PIB,
@@ -1126,14 +1481,17 @@ impl PlaneFsVfs {
                 .cache
                 .all_staged()
                 .into_iter()
-                .filter(|s| s.is_dirty() && !s.ephemeral_only)
+                .filter(|s| s.is_dirty() && !s.ephemeral_only && !s.write_failed)
                 .map(|s| s.ino)
                 .collect()
         };
         for ino in inos {
-            self.commit(ino).await?;
+            match self.commit(ino).await {
+                Ok(_) | Err(VfsError::Cancelled) | Err(VfsError::NotFound(_)) => {}
+                Err(e) => return Err(e),
+            }
         }
-        let state = self.state.lock().await;
+        let mut state = self.state.lock().await;
         state.cache.sync_wal()?;
         Ok(())
     }
@@ -1145,17 +1503,159 @@ impl PlaneFsVfs {
                 .cache
                 .dirty_inodes_ready(self.config.flush_debounce)
                 .into_iter()
-                // Never prematurely commit an actively open FUSE/SMB file mid-transfer!
-                // Stateless NFSv3 keeps `open_count == 0` so NFS debounced flushes still run normally.
-                .filter(|&ino| state.inodes.open_count(ino) == 0)
+                // Never prematurely commit an actively open writer handle mid-transfer!
+                // Read-only handles (e.g. MediaInfo/Plex reading newly written files) and stateless
+                // NFSv3 (`write_open_count == 0`) proceed cleanly.
+                .filter(|&ino| state.inodes.write_open_count(ino) == 0)
                 .collect()
         };
         let mut flushed = 0usize;
         for ino in ready {
-            if self.commit(ino).await.is_ok() {
-                flushed += 1;
+            match self.commit(ino).await {
+                Ok(_) => flushed += 1,
+                Err(VfsError::Cancelled) => {}
+                Err(VfsError::RateLimited {
+                    retry_after_secs,
+                    message,
+                }) => {
+                    let mut state = self.state.lock().await;
+                    let fails = state
+                        .cache
+                        .record_upload_failure(ino, Duration::from_secs(retry_after_secs.max(1)));
+                    tracing::warn!(
+                        ino,
+                        fails,
+                        retry_after_secs,
+                        %message,
+                        "background VFS upload rate-limited; backing off"
+                    );
+                }
+                Err(e) => {
+                    let mut state = self.state.lock().await;
+                    let prev_fails = state
+                        .cache
+                        .get_staged(ino)
+                        .map(|s| s.consecutive_failures)
+                        .unwrap_or(0);
+                    let backoff_secs = (2u64).saturating_pow(prev_fails.min(5)).min(60);
+                    let fails = state
+                        .cache
+                        .record_upload_failure(ino, Duration::from_secs(backoff_secs));
+                    tracing::warn!(
+                        ino,
+                        fails,
+                        backoff_secs,
+                        error = %e,
+                        "background VFS upload failed; will retry with exponential backoff"
+                    );
+                }
             }
         }
         Ok(flushed)
+    }
+
+    /// Spawns a responsive, bounded-concurrency async writeback worker pool.
+    /// Wakes immediately on `writeback_notify` (when handles close, `.partial~` renames finish,
+    /// or `fsync`/`COMMIT3` runs) or at the earliest scheduled deadline, uploading up to
+    /// `max_concurrent_uploads` files in parallel without ever blocking FUSE/SMB/NFS metadata ops!
+    pub fn spawn_writeback_worker(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let vfs = Arc::clone(self);
+        let in_flight: Arc<std::sync::Mutex<HashSet<u64>>> =
+            Arc::new(std::sync::Mutex::new(HashSet::new()));
+
+        tokio::spawn(async move {
+            loop {
+                let (ready, next_due) = {
+                    let state = vfs.state.lock().await;
+                    let active = in_flight.lock().unwrap();
+                    let (candidates, due) =
+                        state.cache.dirty_inodes_schedule(vfs.config.flush_debounce);
+                    let eligible: Vec<u64> = candidates
+                        .into_iter()
+                        .filter(|&ino| {
+                            state.inodes.write_open_count(ino) == 0 && !active.contains(&ino)
+                        })
+                        .collect();
+                    (eligible, due)
+                };
+
+                for ino in ready {
+                    let permit = match Arc::clone(&vfs.upload_semaphore).acquire_owned().await {
+                        Ok(p) => p,
+                        Err(_) => return,
+                    };
+                    {
+                        let mut active = in_flight.lock().unwrap();
+                        if !active.insert(ino) {
+                            drop(permit);
+                            continue;
+                        }
+                    }
+                    let task_vfs = Arc::clone(&vfs);
+                    let task_in_flight = Arc::clone(&in_flight);
+                    tokio::spawn(async move {
+                        let res = task_vfs.commit_with_permit(ino, permit).await;
+                        match res {
+                            Ok(_) => {}
+                            Err(VfsError::Cancelled) | Err(VfsError::NotFound(_)) => {}
+                            Err(VfsError::RateLimited {
+                                retry_after_secs,
+                                message,
+                            }) => {
+                                let mut state = task_vfs.state.lock().await;
+                                let fails = state.cache.record_upload_failure(
+                                    ino,
+                                    Duration::from_secs(retry_after_secs.max(1)),
+                                );
+                                tracing::warn!(
+                                    ino,
+                                    fails,
+                                    retry_after_secs,
+                                    %message,
+                                    "async writeback upload rate-limited; scheduling retry"
+                                );
+                            }
+                            Err(e) => {
+                                let mut state = task_vfs.state.lock().await;
+                                let prev_fails = state
+                                    .cache
+                                    .get_staged(ino)
+                                    .map(|s| s.consecutive_failures)
+                                    .unwrap_or(0);
+                                let backoff_secs =
+                                    (2u64).saturating_pow(prev_fails.min(5)).min(60);
+                                let fails = state.cache.record_upload_failure(
+                                    ino,
+                                    Duration::from_secs(backoff_secs),
+                                );
+                                tracing::warn!(
+                                    ino,
+                                    fails,
+                                    backoff_secs,
+                                    error = %e,
+                                    "async writeback upload failed; scheduling exponential backoff retry"
+                                );
+                            }
+                        }
+                        {
+                            let mut active = task_in_flight.lock().unwrap();
+                            active.remove(&ino);
+                        }
+                        task_vfs.writeback_notify.notify_one();
+                    });
+                }
+
+                let sleep_dur = match next_due {
+                    Some(due) => due
+                        .saturating_duration_since(Instant::now())
+                        .clamp(Duration::from_millis(20), Duration::from_secs(1)),
+                    None => Duration::from_secs(1),
+                };
+                tokio::select! {
+                    _ = vfs.writeback_notify.notified() => {}
+                    _ = tokio::time::sleep(sleep_dur) => {}
+                }
+            }
+        })
     }
 }

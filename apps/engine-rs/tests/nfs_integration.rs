@@ -517,3 +517,181 @@ async fn nfs_v3_rfc9289_auth_tls_starttls_tls13_upgrade() {
 
     handle.shutdown();
 }
+
+#[tokio::test]
+async fn nfs_v3_async_writeback_commit_returns_immediately_and_drains_in_background() {
+    use bytes::Bytes;
+    use planefs_engine::vfs::backend::{ByteRangePatch, VfsBackend};
+    use planefs_engine::vfs::{DirEntry, ObjectStat, VfsResult};
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    struct SlowNfsBackend {
+        inner: Arc<MemoryVfsBackend>,
+        delay: Duration,
+    }
+
+    #[async_trait::async_trait]
+    impl VfsBackend for SlowNfsBackend {
+        async fn list_dir(&self, prefix: &str) -> VfsResult<Vec<DirEntry>> {
+            self.inner.list_dir(prefix).await
+        }
+        async fn stat(&self, path: &str) -> VfsResult<ObjectStat> {
+            self.inner.stat(path).await
+        }
+        async fn read_range(&self, path: &str, offset: u64, len: u64) -> VfsResult<Bytes> {
+            self.inner.read_range(path, offset, len).await
+        }
+        async fn put_object(
+            &self,
+            path: &str,
+            data: Bytes,
+            content_type: Option<&str>,
+        ) -> VfsResult<ObjectStat> {
+            tokio::time::sleep(self.delay).await;
+            self.inner.put_object(path, data, content_type).await
+        }
+        async fn put_object_from_file(
+            &self,
+            path: &str,
+            file_path: &Path,
+            size: u64,
+            content_type: Option<&str>,
+        ) -> VfsResult<ObjectStat> {
+            tokio::time::sleep(self.delay).await;
+            self.inner
+                .put_object_from_file(path, file_path, size, content_type)
+                .await
+        }
+        async fn patch_object(
+            &self,
+            path: &str,
+            new_size: u64,
+            patches: Vec<ByteRangePatch>,
+            content_type: Option<&str>,
+        ) -> VfsResult<ObjectStat> {
+            self.inner
+                .patch_object(path, new_size, patches, content_type)
+                .await
+        }
+        async fn delete_object(&self, path: &str) -> VfsResult<()> {
+            self.inner.delete_object(path).await
+        }
+        async fn copy_object(&self, src_path: &str, dst_path: &str) -> VfsResult<ObjectStat> {
+            self.inner.copy_object(src_path, dst_path).await
+        }
+        async fn rename_prefix(&self, old_prefix: &str, new_prefix: &str) -> VfsResult<u64> {
+            self.inner.rename_prefix(old_prefix, new_prefix).await
+        }
+        async fn mkdir(&self, path: &str) -> VfsResult<ObjectStat> {
+            self.inner.mkdir(path).await
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let mem = Arc::new(MemoryVfsBackend::new());
+    let slow = Arc::new(SlowNfsBackend {
+        inner: Arc::clone(&mem),
+        delay: Duration::from_millis(300),
+    });
+    let mut cfg = VfsConfig::with_staging_dir("media", tmp.path().to_path_buf());
+    cfg.async_writeback = true;
+    cfg.writeback_delay = Duration::from_millis(30);
+    cfg.dir_mode = 0o777;
+    cfg.file_mode = 0o666;
+    cfg.force_mode_bits = true;
+    let vfs = Arc::new(PlaneFsVfs::open(slow, cfg).unwrap());
+    let worker = vfs.spawn_writeback_worker();
+
+    let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let nfs_handle = NfsServer::new(
+        Arc::clone(&vfs),
+        NfsServerConfig::new(bind, "/media", "t1", "media"),
+    )
+    .spawn()
+    .await
+    .unwrap();
+
+    let mut client = RpcClient::new(TcpStream::connect(nfs_handle.local_addr).await.unwrap());
+    let mut mnt = XdrEncoder::new();
+    mnt.write_string("/media");
+    let mnt_res = client
+        .call(PROG_MOUNT, 3, MOUNTPROC3_MNT, mnt.into_bytes())
+        .await;
+    let mut dec = XdrDecoder::new(&mnt_res);
+    assert_eq!(dec.read_u32().unwrap(), 0);
+    let root_fh = dec.read_opaque().unwrap().to_vec();
+
+    // CREATE + WRITE + COMMIT3
+    let mut create_args = XdrEncoder::new();
+    create_args.write_opaque(&root_fh);
+    create_args.write_string("async_movie.bin");
+    create_args.write_u32(1);
+    create_args.write_bool(false);
+    create_args.write_bool(false);
+    create_args.write_bool(false);
+    create_args.write_bool(false);
+    create_args.write_u32(0);
+    create_args.write_u32(0);
+    let create_res = client
+        .call(PROG_NFS, 3, NFSPROC3_CREATE, create_args.into_bytes())
+        .await;
+    let mut dec = XdrDecoder::new(&create_res);
+    assert_eq!(dec.read_u32().unwrap(), NFS3_OK);
+    assert!(dec.read_bool().unwrap());
+    let file_fh = dec.read_opaque().unwrap().to_vec();
+
+    let payload = b"non-blocking NFSv3 COMMIT3 async writeback payload!";
+    let mut write_args = XdrEncoder::new();
+    write_args.write_opaque(&file_fh);
+    write_args.write_u64(0);
+    write_args.write_u32(payload.len() as u32);
+    write_args.write_u32(0); // UNSTABLE
+    write_args.write_opaque(payload);
+    let _ = client
+        .call(PROG_NFS, 3, NFSPROC3_WRITE, write_args.into_bytes())
+        .await;
+
+    let t_commit = Instant::now();
+    let mut commit_args = XdrEncoder::new();
+    commit_args.write_opaque(&file_fh);
+    commit_args.write_u64(0);
+    commit_args.write_u32(0);
+    let commit_res = client
+        .call(PROG_NFS, 3, NFSPROC3_COMMIT, commit_args.into_bytes())
+        .await;
+    let mut dec = XdrDecoder::new(&commit_res);
+    assert_eq!(dec.read_u32().unwrap(), NFS3_OK);
+    skip_wcc_data(&mut dec);
+    assert_eq!(dec.read_fixed_opaque(8).unwrap(), &nfs_handle.write_verifier);
+    assert!(
+        t_commit.elapsed() < Duration::from_millis(120),
+        "async NFS COMMIT3 must not block on 300 ms remote upload, took {:?}",
+        t_commit.elapsed()
+    );
+
+    // Immediate NFS READ sees staged payload before remote upload even finishes!
+    let mut rd = XdrEncoder::new();
+    rd.write_opaque(&file_fh);
+    rd.write_u64(0);
+    rd.write_u32(4096);
+    let rd_res = client
+        .call(PROG_NFS, 3, NFSPROC3_READ, rd.into_bytes())
+        .await;
+    let mut dec = XdrDecoder::new(&rd_res);
+    assert_eq!(dec.read_u32().unwrap(), NFS3_OK);
+    assert!(skip_post_op_attr(&mut dec));
+    let _cnt = dec.read_u32().unwrap();
+    let _eof = dec.read_bool().unwrap();
+    assert_eq!(dec.read_opaque().unwrap(), payload);
+
+    // Background worker finishes draining to backend
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while mem.get_sync("async_movie.bin").is_none() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(mem.get_sync("async_movie.bin").as_deref(), Some(payload.as_slice()));
+
+    worker.abort();
+    nfs_handle.shutdown();
+}

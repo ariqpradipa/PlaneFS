@@ -15,7 +15,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
@@ -36,6 +36,9 @@ pub const DEFAULT_SECTOR_SIZE: u32 = 512;
 
 const BLK_WAL_MAGIC: &[u8; 8] = b"PFBLKWL1";
 const MANIFEST_MAGIC: &[u8; 8] = b"PFBLKMF1";
+/// Maximum valid size of a single iSCSI WAL record body (`21 B header + 64 KiB block`).
+/// Enforced during streaming startup replay so a large or corrupt `.wal` can NEVER OOM.
+const MAX_BLK_WAL_RECORD_BYTES: usize = 21 + VIRTUAL_BLOCK_SIZE;
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -382,6 +385,9 @@ pub struct CowPfencBlockStore {
     backend: Arc<dyn SlabBackend>,
     manifest_path: Option<PathBuf>,
     state: Mutex<InnerState>,
+    /// Serializes background periodic slab flushes against shutdown `flush_and_quiesce()`
+    /// so duplicate slabs are never uploaded concurrently while SCSI reads/writes stay unblocked.
+    flush_lock: Mutex<()>,
 }
 
 impl CowPfencBlockStore {
@@ -452,36 +458,38 @@ impl CowPfencBlockStore {
                     .map_err(|e| BlockStoreError::Io(e.to_string()))?;
                 wal_bytes = BLK_WAL_MAGIC.len() as u64;
             } else {
-                let mut raw = Vec::with_capacity(len as usize);
                 file.seek(SeekFrom::Start(0))
                     .map_err(|e| BlockStoreError::Io(e.to_string()))?;
-                file.read_to_end(&mut raw)
-                    .map_err(|e| BlockStoreError::Io(e.to_string()))?;
-
-                if raw.len() < BLK_WAL_MAGIC.len() || &raw[..8] != BLK_WAL_MAGIC {
+                let mut magic = [0u8; 8];
+                if len < BLK_WAL_MAGIC.len() as u64
+                    || file.read_exact(&mut magic).is_err()
+                    || &magic != BLK_WAL_MAGIC
+                {
                     return Err(BlockStoreError::WalCorruption(
                         "invalid WAL header magic".into(),
                     ));
                 }
 
-                let valid_end = Self::replay_wal(
-                    &raw,
+                // Streaming bounded-memory WAL replay (~64 KiB buffer) avoids startup OOM on large WALs!
+                let valid_end = Self::replay_wal_stream(
+                    &mut file,
+                    len,
                     manifest.last_checkpoint_seq,
                     &mut manifest.block_map,
                     &mut dirty_blocks,
                     &mut next_seq,
                     &mut replayed_wal_records,
-                );
-                if (valid_end as u64) < len {
+                )?;
+                if valid_end < len {
                     // Discard torn/corrupted tail safely
-                    file.set_len(valid_end as u64)
+                    file.set_len(valid_end)
                         .map_err(|e| BlockStoreError::Io(e.to_string()))?;
                     file.sync_data()
                         .map_err(|e| BlockStoreError::Io(e.to_string()))?;
                 }
                 file.seek(SeekFrom::End(0))
                     .map_err(|e| BlockStoreError::Io(e.to_string()))?;
-                wal_bytes = valid_end as u64;
+                wal_bytes = valid_end;
             }
             Some(file)
         } else {
@@ -504,36 +512,48 @@ impl CowPfencBlockStore {
                 read_cache: ReadBlockCache::new(config.read_cache_blocks),
                 replayed_wal_records,
             }),
+            flush_lock: Mutex::new(()),
             config,
             backend,
         })
     }
 
-    fn replay_wal(
-        raw: &[u8],
+    fn replay_wal_stream(
+        wal_file: &mut File,
+        file_len: u64,
         checkpoint_seq: u64,
         block_map: &mut BTreeMap<u64, SlabPointer>,
         dirty_blocks: &mut BTreeMap<u64, Vec<u8>>,
         next_seq: &mut u64,
         replayed_count: &mut usize,
-    ) -> usize {
-        let mut pos = BLK_WAL_MAGIC.len();
-        while pos + 8 <= raw.len() {
-            let rec_len =
-                u32::from_le_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]) as usize;
-            let expected_crc =
-                u32::from_le_bytes([raw[pos + 4], raw[pos + 5], raw[pos + 6], raw[pos + 7]]);
-            let body_start = pos + 8;
-            let body_end = match body_start.checked_add(rec_len) {
-                Some(end) if end <= raw.len() => end,
-                _ => break,
-            };
-            let body = &raw[body_start..body_end];
-            if crc32c::crc32c(body) != expected_crc {
+    ) -> BlockStoreResult<u64> {
+        wal_file
+            .seek(SeekFrom::Start(BLK_WAL_MAGIC.len() as u64))
+            .map_err(|e| BlockStoreError::Io(e.to_string()))?;
+        let mut reader = BufReader::with_capacity(64 * 1024, wal_file);
+        let mut pos: u64 = BLK_WAL_MAGIC.len() as u64;
+        let mut hdr = [0u8; 8];
+        let mut body: Vec<u8> = Vec::new();
+
+        while pos.saturating_add(8) <= file_len {
+            if reader.read_exact(&mut hdr).is_err() {
                 break;
             }
+            let rec_len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+            let expected_crc = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
             // Minimum body: op(1) + seq(8) + block_idx(8) + data_len(4) = 21 bytes
-            if body.len() < 21 {
+            if !(21..=MAX_BLK_WAL_RECORD_BYTES).contains(&rec_len) {
+                break;
+            }
+            let body_end = match pos.checked_add(8 + rec_len as u64) {
+                Some(end) if end <= file_len => end,
+                _ => break,
+            };
+            body.resize(rec_len, 0);
+            if reader.read_exact(&mut body).is_err() {
+                break;
+            }
+            if crc32c::crc32c(&body) != expected_crc {
                 break;
             }
             let Some(op) = BlkWalOp::from_u8(body[0]) else {
@@ -571,7 +591,7 @@ impl CowPfencBlockStore {
             }
             pos = body_end;
         }
-        pos
+        Ok(pos)
     }
 
     fn load_manifest(path: &Path) -> BlockStoreResult<PersistedManifest> {
@@ -945,9 +965,35 @@ impl CowPfencBlockStore {
         Ok(())
     }
 
+    /// Periodically flushes dirty slabs in the background whenever dirty RAM exceeds
+    /// `min_dirty_bytes` OR local WAL utilization exceeds `max_wal_ratio`, keeping long-running
+    /// RW iSCSI LUNs bounded in RAM and disk without blocking SCSI I/O!
+    pub async fn flush_if_needed(
+        &self,
+        min_dirty_bytes: u64,
+        max_wal_ratio: f64,
+    ) -> BlockStoreResult<usize> {
+        let should_flush = {
+            let st = self.state.lock().await;
+            let dirty_bytes = (st.dirty_blocks.len() as u64) * (VIRTUAL_BLOCK_SIZE as u64);
+            let wal_ratio = if self.config.wal_max_bytes == 0 {
+                0.0
+            } else {
+                (st.wal_bytes as f64) / (self.config.wal_max_bytes as f64)
+            };
+            !st.dirty_blocks.is_empty()
+                && (dirty_bytes >= min_dirty_bytes || wal_ratio >= max_wal_ratio)
+        };
+        if !should_flush {
+            return Ok(0);
+        }
+        self.flush_and_quiesce().await
+    }
+
     /// Packs all dirty 64 KiB blocks into immutable `PFENC1`-encrypted slabs, uploads them to
     /// `SlabBackend`, persists the CRC32C manifest, and checkpoints/rotates the WAL (RPO=0!).
     pub async fn flush_and_quiesce(&self) -> BlockStoreResult<usize> {
+        let _flush_guard = self.flush_lock.lock().await;
         let mut flushed_slabs = 0usize;
         let batch_limit = self.config.max_blocks_per_slab.max(1);
 

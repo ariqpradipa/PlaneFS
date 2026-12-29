@@ -74,6 +74,60 @@ pub struct SetAttrReq {
     pub mtime: Option<Timestamp>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InodeDefaults {
+    pub uid: u32,
+    pub gid: u32,
+    pub dir_mode: u32,
+    pub file_mode: u32,
+    pub force_mode_bits: bool,
+    pub force_owner: bool,
+    pub read_only: bool,
+}
+
+impl Default for InodeDefaults {
+    fn default() -> Self {
+        Self {
+            uid: 0,
+            gid: 0,
+            dir_mode: 0o755,
+            file_mode: 0o644,
+            force_mode_bits: false,
+            force_owner: false,
+            read_only: false,
+        }
+    }
+}
+
+impl InodeDefaults {
+    pub fn effective_dir_mode(&self) -> u32 {
+        let m = self.dir_mode & 0o7777;
+        if self.read_only { m & !0o222 } else { m }
+    }
+
+    pub fn effective_file_mode(&self) -> u32 {
+        let m = self.file_mode & 0o7777;
+        if self.read_only { m & !0o222 } else { m }
+    }
+
+    fn apply_mode(&self, kind: EntryKind, requested_mode: u32) -> u32 {
+        let base = match kind {
+            EntryKind::Directory => self.effective_dir_mode(),
+            EntryKind::RegularFile => self.effective_file_mode(),
+            EntryKind::Symlink => 0o777,
+        };
+        let mut m = if self.force_mode_bits && kind != EntryKind::Symlink {
+            (requested_mode & 0o7777) | base
+        } else {
+            requested_mode & 0o7777
+        };
+        if self.read_only && kind != EntryKind::Symlink {
+            m &= !0o222;
+        }
+        m
+    }
+}
+
 #[derive(Debug, Clone)]
 struct InodeEntry {
     ino: u64,
@@ -93,6 +147,7 @@ struct InodeEntry {
     symlink_target: Option<String>,
     xattrs: BTreeMap<String, Vec<u8>>,
     open_handles: u32,
+    write_handles: u32,
     unlinked: bool,
 }
 
@@ -118,6 +173,7 @@ impl InodeEntry {
 pub struct InodeTable {
     next_ino: u64,
     next_gen: u32,
+    defaults: InodeDefaults,
     by_ino: HashMap<u64, InodeEntry>,
     by_parent_name: HashMap<(u64, String), u64>,
 }
@@ -130,6 +186,10 @@ impl Default for InodeTable {
 
 impl InodeTable {
     pub fn new() -> Self {
+        Self::with_defaults(InodeDefaults::default())
+    }
+
+    pub fn with_defaults(defaults: InodeDefaults) -> Self {
         let now = Timestamp::now();
         let root = InodeEntry {
             ino: ROOT_INO,
@@ -138,9 +198,9 @@ impl InodeTable {
             name: String::new(),
             kind: EntryKind::Directory,
             size: 4096,
-            mode: 0o755,
-            uid: 0,
-            gid: 0,
+            mode: defaults.effective_dir_mode(),
+            uid: defaults.uid,
+            gid: defaults.gid,
             nlink: 2,
             atime: now,
             mtime: now,
@@ -149,6 +209,7 @@ impl InodeTable {
             symlink_target: None,
             xattrs: BTreeMap::new(),
             open_handles: 0,
+            write_handles: 0,
             unlinked: false,
         };
         let mut by_ino = HashMap::new();
@@ -156,6 +217,7 @@ impl InodeTable {
         Self {
             next_ino: ROOT_INO + 1,
             next_gen: 2,
+            defaults,
             by_ino,
             by_parent_name: HashMap::new(),
         }
@@ -195,6 +257,10 @@ impl InodeTable {
 
     pub fn open_count(&self, ino: u64) -> u32 {
         self.by_ino.get(&ino).map(|e| e.open_handles).unwrap_or(0)
+    }
+
+    pub fn write_open_count(&self, ino: u64) -> u32 {
+        self.by_ino.get(&ino).map(|e| e.write_handles).unwrap_or(0)
     }
 
     /// Reconstructs the relative object key (without leading slash) by walking up to `ROOT_INO`.
@@ -277,8 +343,8 @@ impl InodeTable {
 
         let (ino, generation) = self.alloc_id();
         let mode = match kind {
-            EntryKind::Directory => 0o755,
-            EntryKind::RegularFile => 0o644,
+            EntryKind::Directory => self.defaults.effective_dir_mode(),
+            EntryKind::RegularFile => self.defaults.effective_file_mode(),
             EntryKind::Symlink => 0o777,
         };
         let nlink = if kind == EntryKind::Directory { 2 } else { 1 };
@@ -290,8 +356,8 @@ impl InodeTable {
             kind,
             size,
             mode,
-            uid: 0,
-            gid: 0,
+            uid: self.defaults.uid,
+            gid: self.defaults.gid,
             nlink,
             atime: mtime,
             mtime,
@@ -300,6 +366,7 @@ impl InodeTable {
             symlink_target: None,
             xattrs: BTreeMap::new(),
             open_handles: 0,
+            write_handles: 0,
             unlinked: false,
         };
         let attr = entry.to_attr();
@@ -349,6 +416,28 @@ impl InodeTable {
         mode: u32,
         symlink_target: Option<String>,
     ) -> VfsResult<InodeAttr> {
+        self.create_child_with_owner(
+            parent_ino,
+            name,
+            kind,
+            mode,
+            self.defaults.uid,
+            self.defaults.gid,
+            symlink_target,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_child_with_owner(
+        &mut self,
+        parent_ino: u64,
+        name: &str,
+        kind: EntryKind,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+        symlink_target: Option<String>,
+    ) -> VfsResult<InodeAttr> {
         if name.is_empty() || name == "." || name == ".." || name.contains('/') {
             return Err(VfsError::InvalidArgument(format!("invalid entry name '{name}'")));
         }
@@ -374,6 +463,12 @@ impl InodeTable {
             _ => 0,
         };
         let nlink = if kind == EntryKind::Directory { 2 } else { 1 };
+        let effective_mode = self.defaults.apply_mode(kind, mode);
+        let (effective_uid, effective_gid) = if self.defaults.force_owner {
+            (self.defaults.uid, self.defaults.gid)
+        } else {
+            (uid, gid)
+        };
         let entry = InodeEntry {
             ino,
             generation,
@@ -381,9 +476,9 @@ impl InodeTable {
             name: name.to_string(),
             kind,
             size,
-            mode: mode & 0o7777,
-            uid: 0,
-            gid: 0,
+            mode: effective_mode,
+            uid: effective_uid,
+            gid: effective_gid,
             nlink,
             atime: now,
             mtime: now,
@@ -392,6 +487,7 @@ impl InodeTable {
             symlink_target,
             xattrs: BTreeMap::new(),
             open_handles: 0,
+            write_handles: 0,
             unlinked: false,
         };
         let attr = entry.to_attr();
@@ -408,19 +504,22 @@ impl InodeTable {
     }
 
     pub fn set_attr(&mut self, ino: u64, req: &SetAttrReq) -> VfsResult<InodeAttr> {
+        let defaults = self.defaults;
         let entry = self
             .by_ino
             .get_mut(&ino)
             .ok_or_else(|| VfsError::NotFound(format!("inode {ino}")))?;
         let now = Timestamp::now();
         if let Some(mode) = req.mode {
-            entry.mode = mode & 0o7777;
+            entry.mode = defaults.apply_mode(entry.kind, mode);
         }
-        if let Some(uid) = req.uid {
-            entry.uid = uid;
-        }
-        if let Some(gid) = req.gid {
-            entry.gid = gid;
+        if !defaults.force_owner {
+            if let Some(uid) = req.uid {
+                entry.uid = uid;
+            }
+            if let Some(gid) = req.gid {
+                entry.gid = gid;
+            }
         }
         if let Some(size) = req.size {
             if entry.kind == EntryKind::Directory {
@@ -664,22 +763,38 @@ impl InodeTable {
     }
 
     pub fn open(&mut self, ino: u64) -> VfsResult<u32> {
+        self.open_with_write(ino, true)
+    }
+
+    pub fn open_with_write(&mut self, ino: u64, writable: bool) -> VfsResult<u32> {
         let entry = self
             .by_ino
             .get_mut(&ino)
             .ok_or_else(|| VfsError::NotFound(format!("inode {ino}")))?;
         entry.open_handles = entry.open_handles.saturating_add(1);
+        if writable {
+            entry.write_handles = entry.write_handles.saturating_add(1);
+        }
         Ok(entry.open_handles)
     }
 
     /// Decrements open handle refcount. Returns `(remaining_handles, should_purge_unlinked)`.
     pub fn release(&mut self, ino: u64) -> VfsResult<(u32, bool)> {
+        self.release_with_write(ino, true)
+    }
+
+    /// Decrements open handle refcount (and write-handle refcount when `writable` is true).
+    /// Returns `(remaining_handles, should_purge_unlinked)`.
+    pub fn release_with_write(&mut self, ino: u64, writable: bool) -> VfsResult<(u32, bool)> {
         let (remaining, purge) = {
             let entry = self
                 .by_ino
                 .get_mut(&ino)
                 .ok_or_else(|| VfsError::NotFound(format!("inode {ino}")))?;
             entry.open_handles = entry.open_handles.saturating_sub(1);
+            if writable {
+                entry.write_handles = entry.write_handles.saturating_sub(1);
+            }
             (entry.open_handles, entry.unlinked && entry.open_handles == 0)
         };
         if purge {

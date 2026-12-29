@@ -40,8 +40,11 @@
     # ── Container-Safe I/O & Symlink Confinement ──
     # sendfile must be off for encrypted SMB3 + FUSE mounts
     use sendfile = no
+    strict sync = no
     aio read size = 1
     aio write size = 1
+    dos filetimes = yes
+    dos filemode = yes
     follow symlinks = yes
     wide links = no
     unix extensions = no
