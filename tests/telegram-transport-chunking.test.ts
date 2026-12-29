@@ -251,7 +251,7 @@ describe("Telegram Transport Chunk Safety & Local Bot API Server Support", () =>
       const url = String(input);
       const method = (init?.method ?? "GET").toUpperCase();
       if (url.endsWith("/health")) {
-        return new Response(JSON.stringify({ ok: true, version: "0.4.1" }), {
+        return new Response(JSON.stringify({ ok: true, version: "0.4.2" }), {
           status: 200,
           headers: { "content-type": "application/json" },
         });

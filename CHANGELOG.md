@@ -4,6 +4,28 @@ All notable changes to **PlaneFS** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.2] - 2026-12-29
+
+### Fixed
+- **CRITICAL Cross-Protocol SQL Prefix Matching (`_` / `%` / `!` / Case-Sensitivity / Unicode):**
+  - Replaced all 11 raw Drizzle `like()` prefix queries across S3 `ListObjects`/`ListObjectsV2`, WebDAV (`PROPFIND`, `COPY`, `MOVE`, `DELETE`, `LOCK`), Management API (`GET /buckets/:name/objects`), MCP (`planefs_list_objects`), and `renamePrefix` with a portable `sqlPrefixMatch()` helper (`LIKE ... ESCAPE '!'` paired with exact Unicode code-point `substr(...) = prefix`) that works identically on SQLite, Cloudflare D1, and PostgreSQL.
+  - Fixes prefixes and folders containing underscores (`_`, e.g., `dir_a/`, `Season_01/`, `pve_backup/`) returning 0 objects across all 6 protocols.
+- **SMB 3.1.1 + FUSE3 + Systemd Hardening (8 Field Fixes):**
+  - Removed mount-namespace directives (`PrivateTmp`, `ProtectHome`, `ProtectKernelModules`, `ProtectControlGroups`) from `planefs-smb-sync.service` so FUSE3 mounts under `/srv/planefs/<bucket>` are visible to host `smbd.service`.
+  - Implemented native FUSE3 `--allow-other` (delegating permissions to Samba/PlaneFS instead of `DefaultPermissions` against `uid=0` inodes) and full bounded per-inode POSIX xattrs (`setxattr`, `getxattr`, `listxattr`, `removexattr`, `access`, `forget`) in `planefs-mount` so Samba `vfs_fruit`, `streams_xattr`, and SMB `mv`/rename work cleanly with per-user isolation (no `force user = root` workaround required), plus background debounced flush in FUSE mode.
+  - Added `PLANEFS_API_URL`/`PLANEFS_GATEWAY_TOKEN` fallbacks and `--api-url` alias in `planefs-mount`, and exported both env pairs (`PLANEFS_URL`+`PLANEFS_API_URL`, `PLANEFS_TOKEN`+`PLANEFS_GATEWAY_TOKEN`, `PLANEFS_ALLOW_OTHER=1`) from `sync-smb.py`.
+  - Updated `sync-smb.py` tdbsam provisioning for Samba 4.23+ (`pdbedit -a -t` with ephemeral stdin password followed by immediate `--set-nt-hash` and fail-closed rollback on error) and removed `os.path.exists()` early return from `unmount_path()` so stale `ENOTCONN` FUSE mounts are always cleaned up (`fusermount3 -u/-uz` → `umount -l`).
+  - Resolved WireGuard/Tailscale `POINTOPOINT` interface names and bare IPs into explicit `IP/CIDR 127.0.0.1/8` in `deploy/systemd/install.sh` and `deploy/systemd/nixos/module.nix`, populated missing `smb.conf.template` placeholders (`PLANEFS_SMB_SERVER_STRING`, `PLANEFS_SMB_LOG_LEVEL`), and ensured `/etc/fuse.conf` enables `user_allow_other`.
+  - Preserved trailing `/` in `PlaneFsHttpBackend::delete_object()` so FUSE/NFS `rmdir` deletes 0-byte `application/x-directory` folder markers from S3 cleanly.
+- **Better Auth Gateway Token Rate Limiting & Client IP Detection:**
+  - Disabled per-minute Better Auth API key rate limiting on `instance_admin` `pfs_mgmt_*` gateway tokens (with automatic startup SQLite migration for previously provisioned keys), raised the default API key rate limit from `240` → `6000 req/60s`, added `x-real-ip` to `ipAddressHeaders`, and attached peer IP in `Bun.serve` for direct loopback/LAN traffic.
+- **NFSv3 / VFS Concurrency & Zombie Object Elimination:**
+  - Added per-inode async I/O serialization locks (`inode_io_locks`) in `PlaneFsVfs` and monotonic `edit_seq` (`mark_committed_if_seq`) in `SparseWriteBackCache` so background `flush_debounced()` / `COMMIT3` uploads can never race with `rename()`, `remove()`, or `truncate()` and leave orphaned objects in S3/Telegram.
+  - Stopped flipping `created_locally = true` on truncate-to-0 (`O_TRUNC` + `rm` now properly deletes remote objects), pre-committed dirty remote files before rename, and surfaced non-`NotFound` errors on `delete_object()` in `rename()` and `rmdir()`.
+- **`planefs-gateway` Boot Sync, Fail-Closed iSCSI Slab Key & Native 4Kn (`4096`) Sectors:**
+  - Added 10-attempt startup retry on `/_planefs/api/v1/gateways/sync-bundle`, stopped fabricating phantom unauthenticated `default` NFS exports / `lun0` iSCSI targets in sync-bundle mode, and replaced the hardcoded dev iSCSI slab key fallback with fail-closed `PLANEFS_ISCSI_SLAB_KEY` → `MASTER_ENCRYPTION_KEY` resolution (with random 256-bit `PLANEFS_ISCSI_SLAB_KEY`, `PLANEFS_SYNC_BUNDLE=true`, `PLANEFS_URL`, `PLANEFS_CACHE_DIR`, and `PLANEFS_ENABLE_ISCSI=true` provisioned automatically by `install.sh` + upgrade backfill).
+  - Deserialized `logicalBlockSize` and exact `sizeBytes` from `sync-bundle` into `CowPfencBlockStore` (`sector_size`) and updated SCSI `READ CAPACITY (16)` physical block exponent (`0` for native 4Kn `4096`, `3` for 512e).
+
 ## [0.4.1] - 2026-12-29
 
 ### Added
