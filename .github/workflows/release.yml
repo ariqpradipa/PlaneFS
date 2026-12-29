@@ -299,8 +299,38 @@ jobs:
           path: ${{ runner.temp }}/planefs-tbapi-cache
           key: telegram-bot-api-static-v1-${{ matrix.target_label }}-${{ steps.meta.outputs.sha }}
 
-      - name: Compile 100% static musl telegram-bot-api inside Alpine 3.21
+      - name: Reuse matching static binary from latest GitHub Release (if Actions cache expired)
+        id: reuse-release
         if: steps.cache-tbapi.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          echo "reused=false" >> "$GITHUB_OUTPUT"
+          LATEST_TAG="$(gh release view --json tagName -q '.tagName' 2>/dev/null || true)"
+          if [[ -z "$LATEST_TAG" ]]; then
+            exit 0
+          fi
+          ASSET="planefs-telegram-bot-api-${LATEST_TAG}-${{ matrix.target_label }}.tar.gz"
+          TMP_DL="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DL"' EXIT
+          if gh release download "${LATEST_TAG}" -p "${ASSET}" -D "${TMP_DL}" 2>/dev/null; then
+            tar -xzf "${TMP_DL}/${ASSET}" -C "${TMP_DL}"
+            BUNDLE="${TMP_DL}/planefs-telegram-bot-api-${LATEST_TAG}-${{ matrix.target_label }}"
+            if [[ -x "${BUNDLE}/bin/telegram-bot-api" && -f "${BUNDLE}/VERSION" ]] \
+              && grep -qx "upstream_commit=${{ steps.meta.outputs.sha }}" "${BUNDLE}/VERSION"; then
+              mkdir -p "${{ runner.temp }}/planefs-tbapi-cache"
+              install -m 0755 "${BUNDLE}/bin/telegram-bot-api" "${{ runner.temp }}/planefs-tbapi-cache/telegram-bot-api"
+              cp "${BUNDLE}/LICENSE_1_0.txt" "${{ runner.temp }}/planefs-tbapi-cache/LICENSE_1_0.txt"
+              echo "reused=true" >> "$GITHUB_OUTPUT"
+              echo "Reused matching static binary (${{ steps.meta.outputs.sha }}) from release ${LATEST_TAG}!"
+            fi
+          fi
+
+      - name: Compile 100% static musl telegram-bot-api inside Alpine 3.21
+        if: steps.cache-tbapi.outputs.cache-hit != 'true' && steps.reuse-release.outputs.reused != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -469,7 +499,7 @@ jobs:
   attach-telegram-bot-api:
     name: Attach Static Local Bot API Binaries to Existing Release
     needs: [build-telegram-bot-api]
-    if: ${{ inputs.telegram_bot_api_only }}
+    if: ${{ always() && inputs.telegram_bot_api_only && needs.build-telegram-bot-api.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
