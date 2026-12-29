@@ -28,6 +28,9 @@ import {
   type NfsExportDTO,
   type NfsSquashMode,
   type OverviewMetricsDTO,
+  type StorageMigrationItemDTO,
+  type StorageMigrationJobDTO,
+  type StorageMigrationPlanDTO,
   type SystemStatusDTO,
 } from "@planefs/contracts";
 
@@ -65,6 +68,12 @@ const BOOLEAN_FLAGS = new Set([
   "wal-required",
   "no-wal",
   "list",
+  "prune-excess",
+  "include-versions",
+  "no-verify",
+  "switch-bucket-pool",
+  "immediate-gc",
+  "watch",
 ]);
 
 const useColor = Boolean(process.stdout.isTTY) && !process.env.NO_COLOR;
@@ -2387,6 +2396,258 @@ ${ansi.bold}SUBCOMMANDS${ansi.reset}
   throw new Error(`Unknown telegram subcommand "${sub}". Expected: logout-cloud. Run \`planefs telegram --help\`.`);
 }
 
+function buildMigrationPayload(flags: Record<string, string | boolean>): Record<string, unknown> {
+  const kind = getStringFlag(flags, "kind") || "rechunk";
+  const bucket = getStringFlag(flags, "bucket");
+  if (!bucket) {
+    throw new Error("--bucket <name> is required.");
+  }
+  const chunkMbRaw = getStringFlag(flags, "target-chunk-mb");
+  const chunkBytesRaw = getStringFlag(flags, "target-chunk-bytes");
+  let targetChunkBytes: number | undefined;
+  if (chunkBytesRaw) {
+    const parsed = Number(chunkBytesRaw);
+    if (!Number.isFinite(parsed) || parsed < 65536) throw new Error("--target-chunk-bytes must be >= 65536");
+    targetChunkBytes = Math.floor(parsed);
+  } else if (chunkMbRaw) {
+    const mb = Number(chunkMbRaw);
+    if (!Number.isFinite(mb) || mb <= 0) throw new Error("--target-chunk-mb must be a positive number (e.g. 16 or 64)");
+    targetChunkBytes = Math.round(mb * 1024 * 1024);
+  }
+  const repRaw = getStringFlag(flags, "replication");
+  const targetReplicationFactor = repRaw ? Number(repRaw) : undefined;
+  const concRaw = getStringFlag(flags, "concurrency");
+  const concurrency = concRaw ? Number(concRaw) : undefined;
+
+  return {
+    kind,
+    bucket,
+    prefix: getStringFlag(flags, "prefix") ?? "",
+    ...(getStringFlag(flags, "target-pool") ? { targetPoolId: getStringFlag(flags, "target-pool") } : {}),
+    ...(targetChunkBytes !== undefined ? { targetChunkBytes } : {}),
+    ...(targetReplicationFactor !== undefined ? { targetReplicationFactor } : {}),
+    pruneExcessReplicas: getBoolFlag(flags, "prune-excess"),
+    includeNonLatestVersions: getBoolFlag(flags, "include-versions"),
+    verifyAfterWrite: !getBoolFlag(flags, "no-verify"),
+    switchBucketPoolOnComplete: getBoolFlag(flags, "switch-bucket-pool"),
+    gcMode: getBoolFlag(flags, "immediate-gc") ? "immediate" : "deferred",
+    ...(concurrency !== undefined ? { concurrency } : {}),
+  };
+}
+
+function formatMb(bytes: number): string {
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${bytes} B`;
+}
+
+async function cmdMigrate(parsed: ParsedArgs): Promise<void> {
+  const { positionals, flags } = parsed;
+  const sub = positionals[0]?.toLowerCase();
+  if (!sub || sub === "help" || getBoolFlag(flags, "help")) {
+    console.log(`${ansi.bold}planefs migrate${ansi.reset} — Built-In Storage Re-Chunking, Cross-Pool Migration, Replication Repair & Scrub
+
+${ansi.bold}SUBCOMMANDS${ansi.reset}
+  planefs migrate plan   --bucket <b> [--kind rechunk|pool_migrate|replicate_repair|verify_scrub]
+                         [--prefix <p>] [--target-pool <poolId>] [--target-chunk-mb 16|64]
+                         [--replication 1|2|3] [--prune-excess] [--include-versions]
+  planefs migrate start  --bucket <b> [--kind ...] [--target-pool <poolId>] [--target-chunk-mb 16]
+                         [--switch-bucket-pool] [--immediate-gc] [--no-verify] [--watch]
+  planefs migrate list   [--status <status>] [--kind <kind>] [--bucket <b>]
+  planefs migrate status <jobId>
+  planefs migrate items  <jobId> [--status <status>] [--page <n>]
+  planefs migrate step   <jobId> [--max-items <n>]
+  planefs migrate pause  <jobId>
+  planefs migrate resume <jobId>
+  planefs migrate cancel <jobId>
+  planefs migrate retry  <jobId>
+  planefs migrate delete <jobId>
+
+${ansi.bold}EXAMPLES${ansi.reset}
+  planefs migrate plan  --bucket arr-media --kind rechunk --target-chunk-mb 16 --target-pool pool_cf_direct
+  planefs migrate start --bucket arr-media --kind rechunk --target-chunk-mb 16 --target-pool pool_cf_direct --switch-bucket-pool --immediate-gc --watch
+  planefs migrate start --bucket docs --kind replicate_repair --replication 2
+  planefs migrate start --bucket arr-media --kind verify_scrub --watch
+`);
+    return;
+  }
+
+  const { baseUrl, token } = resolveConnection(flags, true);
+
+  if (sub === "plan") {
+    const body = buildMigrationPayload(flags);
+    const resp = await apiFetch(baseUrl, "/_planefs/api/v1/migrations/plan", { method: "POST", token, body });
+    if (!resp.ok) throw new Error(`Plan failed (${resp.status}): ${await readErrorMessage(resp)}`);
+    const { plan } = (await resp.json()) as { plan: StorageMigrationPlanDTO };
+    if (getBoolFlag(flags, "json")) {
+      console.log(JSON.stringify(plan, null, 2));
+      return;
+    }
+    console.log(`${ansi.bold}Storage Migration Plan (${plan.kind})${ansi.reset}`);
+    console.log(`  Bucket:            ${plan.bucketName}${plan.prefix ? ` (prefix: ${plan.prefix})` : ""}`);
+    console.log(`  Pool Routing:      ${plan.sourcePoolName} -> ${plan.targetPoolName} (${plan.targetTransportKind})`);
+    console.log(`  Target Chunk Size: ${formatMb(plan.effectiveTargetChunkBytes)} (transport cap ${formatMb(plan.targetTransportMaxChunkBytes)})`);
+    console.log(`  Replication:       ${plan.targetReplicationFactor}x`);
+    console.log(`  Eligible Objects:  ${plan.eligibleObjects} (${formatMb(plan.eligibleBytes)}) · Already compliant: ${plan.alreadyCompliantObjects} · Inline skipped: ${plan.inlineSkippedObjects}`);
+    console.log(`  Chunk Forecast:    ${plan.estimatedSourceChunks} source chunks -> ~${plan.estimatedTargetChunks} target chunks`);
+    console.log(`  Ready to Start:    ${plan.canStart ? `${ansi.green}YES${ansi.reset}` : `${ansi.red}BLOCKED${ansi.reset}`}`);
+    for (const w of plan.warnings) {
+      const color = w.severity === "blocker" ? ansi.red : w.severity === "warn" ? ansi.yellow : ansi.cyan;
+      console.log(`  ${color}[${w.severity.toUpperCase()}]${ansi.reset} ${w.message}`);
+    }
+    return;
+  }
+
+  if (sub === "start" || sub === "create") {
+    const body = buildMigrationPayload(flags);
+    const resp = await apiFetch(baseUrl, "/_planefs/api/v1/migrations", { method: "POST", token, body });
+    if (!resp.ok) throw new Error(`Create migration failed (${resp.status}): ${await readErrorMessage(resp)}`);
+    const data = (await resp.json()) as { job: StorageMigrationJobDTO; plan: StorageMigrationPlanDTO };
+    if (!getBoolFlag(flags, "watch")) {
+      if (getBoolFlag(flags, "json")) {
+        console.log(JSON.stringify(data, null, 2));
+        return;
+      }
+      console.log(`${ansi.green}Migration job created:${ansi.reset} ${data.job.id} (${data.job.status}) — ${data.job.totalObjects} object(s), ${formatMb(data.job.totalBytes)}`);
+      return;
+    }
+
+    let current = data.job;
+    while (current.status === "queued" || current.status === "running") {
+      const stepResp = await apiFetch(baseUrl, `/_planefs/api/v1/migrations/${encodeURIComponent(current.id)}/step`, {
+        method: "POST",
+        token,
+        body: { maxItems: 5 },
+      });
+      if (!stepResp.ok) throw new Error(`Migration step failed (${stepResp.status}): ${await readErrorMessage(stepResp)}`);
+      const stepData = (await stepResp.json()) as { job: StorageMigrationJobDTO; hasMore: boolean };
+      current = stepData.job;
+      if (!getBoolFlag(flags, "json")) {
+        console.log(
+          `  [${current.id}] ${current.status} · ${current.processedObjects}/${current.totalObjects} (${current.progressPct}%) · ${formatMb(current.processedBytes)}/${formatMb(current.totalBytes)} · failed=${current.failedObjects}`,
+        );
+      }
+      if (!stepData.hasMore) break;
+    }
+    if (getBoolFlag(flags, "json")) {
+      console.log(JSON.stringify({ job: current }, null, 2));
+      return;
+    }
+    console.log(
+      `${current.status === "completed" ? ansi.green : ansi.yellow}Finished:${ansi.reset} ${current.id} (${current.status}) · migrated=${current.migratedObjects} skipped=${current.skippedObjects} failed=${current.failedObjects} gcDeletedMessages=${current.gcDeletedMessages}`,
+    );
+    return;
+  }
+
+  if (sub === "list") {
+    const qs = new URLSearchParams();
+    if (getStringFlag(flags, "status")) qs.set("status", getStringFlag(flags, "status")!);
+    if (getStringFlag(flags, "kind")) qs.set("kind", getStringFlag(flags, "kind")!);
+    if (getStringFlag(flags, "bucket")) qs.set("bucket", getStringFlag(flags, "bucket")!);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    const resp = await apiFetch(baseUrl, `/_planefs/api/v1/migrations${suffix}`, { token });
+    if (!resp.ok) throw new Error(`List migrations failed (${resp.status}): ${await readErrorMessage(resp)}`);
+    const data = (await resp.json()) as { jobs: StorageMigrationJobDTO[] };
+    if (getBoolFlag(flags, "json")) {
+      console.log(JSON.stringify(data, null, 2));
+      return;
+    }
+    if (data.jobs.length === 0) {
+      console.log("No storage migration jobs found.");
+      return;
+    }
+    for (const j of data.jobs) {
+      console.log(
+        `${j.id}  ${padVisible(j.kind, 16)}  ${padVisible(j.status, 21)}  ${padVisible(j.bucketName, 18)}  ${j.processedObjects}/${j.totalObjects} (${j.progressPct}%)  ${formatMb(j.processedBytes)}/${formatMb(j.totalBytes)}`,
+      );
+    }
+    return;
+  }
+
+  const jobId = positionals[1];
+  if (!jobId) throw new Error(`Usage: planefs migrate ${sub} <jobId>`);
+
+  if (sub === "status" || sub === "get") {
+    const resp = await apiFetch(baseUrl, `/_planefs/api/v1/migrations/${encodeURIComponent(jobId)}`, { token });
+    if (!resp.ok) throw new Error(`Get migration failed (${resp.status}): ${await readErrorMessage(resp)}`);
+    const { job } = (await resp.json()) as { job: StorageMigrationJobDTO };
+    if (getBoolFlag(flags, "json")) {
+      console.log(JSON.stringify(job, null, 2));
+      return;
+    }
+    console.log(`${ansi.bold}${job.id}${ansi.reset} (${job.kind}) — ${job.status}`);
+    console.log(`  Bucket:      ${job.bucketName}${job.prefix ? `/${job.prefix}` : ""}`);
+    console.log(`  Progress:    ${job.processedObjects}/${job.totalObjects} (${job.progressPct}%) · migrated=${job.migratedObjects} skipped=${job.skippedObjects} failed=${job.failedObjects}`);
+    console.log(`  Bytes:       ${formatMb(job.processedBytes)} / ${formatMb(job.totalBytes)}`);
+    console.log(`  Chunks:      replaced=${job.sourceChunksReplaced} created=${job.targetChunksCreated} · GC deleted=${job.gcDeletedChunks} chunks (${job.gcDeletedMessages} Telegram msgs)`);
+    if (job.lastError) console.log(`  Last Error:  ${ansi.red}${job.lastError}${ansi.reset}`);
+    return;
+  }
+
+  if (sub === "items") {
+    const qs = new URLSearchParams();
+    if (getStringFlag(flags, "status")) qs.set("status", getStringFlag(flags, "status")!);
+    if (getStringFlag(flags, "page")) qs.set("page", getStringFlag(flags, "page")!);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    const resp = await apiFetch(baseUrl, `/_planefs/api/v1/migrations/${encodeURIComponent(jobId)}/items${suffix}`, { token });
+    if (!resp.ok) throw new Error(`List migration items failed (${resp.status}): ${await readErrorMessage(resp)}`);
+    const data = (await resp.json()) as { items: StorageMigrationItemDTO[] };
+    if (getBoolFlag(flags, "json")) {
+      console.log(JSON.stringify(data, null, 2));
+      return;
+    }
+    for (const it of data.items) {
+      console.log(
+        `${padVisible(it.status, 10)}  ${padVisible(formatMb(it.sizeBytes), 10)}  ${it.sourceChunkCount}->${it.targetChunkCount} chunks  ${it.key}${it.errorMessage ? `  ${ansi.red}${it.errorMessage}${ansi.reset}` : ""}`,
+      );
+    }
+    return;
+  }
+
+  if (sub === "step") {
+    const maxItems = Number(getStringFlag(flags, "max-items") ?? 5);
+    const resp = await apiFetch(baseUrl, `/_planefs/api/v1/migrations/${encodeURIComponent(jobId)}/step`, {
+      method: "POST",
+      token,
+      body: { maxItems },
+    });
+    if (!resp.ok) throw new Error(`Step failed (${resp.status}): ${await readErrorMessage(resp)}`);
+    const data = await resp.json();
+    console.log(JSON.stringify(data, null, 2));
+    return;
+  }
+
+  if (sub === "pause" || sub === "resume" || sub === "cancel" || sub === "retry") {
+    const endpoint = sub === "retry" ? "retry-failed" : sub;
+    const resp = await apiFetch(baseUrl, `/_planefs/api/v1/migrations/${encodeURIComponent(jobId)}/${endpoint}`, {
+      method: "POST",
+      token,
+      body: {},
+    });
+    if (!resp.ok) throw new Error(`${sub} failed (${resp.status}): ${await readErrorMessage(resp)}`);
+    const { job } = (await resp.json()) as { job: StorageMigrationJobDTO };
+    if (getBoolFlag(flags, "json")) {
+      console.log(JSON.stringify(job, null, 2));
+      return;
+    }
+    console.log(`${ansi.green}OK:${ansi.reset} ${job.id} is now '${job.status}'.`);
+    return;
+  }
+
+  if (sub === "delete") {
+    const resp = await apiFetch(baseUrl, `/_planefs/api/v1/migrations/${encodeURIComponent(jobId)}`, {
+      method: "DELETE",
+      token,
+    });
+    if (!resp.ok) throw new Error(`Delete failed (${resp.status}): ${await readErrorMessage(resp)}`);
+    console.log(`${ansi.green}Deleted migration job ${jobId}.${ansi.reset}`);
+    return;
+  }
+
+  throw new Error(`Unknown migrate subcommand "${sub}". Run \`planefs migrate --help\`.`);
+}
+
 function printHelp(): void {
   console.log(`${ansi.bold}${ansi.cyan}planefs${ansi.reset} v${CLI_VERSION} — PlaneFS Distributed S3-over-Telegram CLI
 
@@ -2404,6 +2665,7 @@ ${ansi.bold}COMMANDS${ansi.reset}
     gateway exports [list|create|delete] Manage NFSv3+TLS exports
     gateway luns [list|create|delete|snapshot] Manage iSCSI block LUNs & O(1) CoW snapshots
   telegram logout-cloud                Log out enabled bots from api.telegram.org (Local Bot API migration)
+  migrate <plan|start|list|status|...> Built-in re-chunking, cross-pool migration, replication repair & scrub
   export-meta --out <file.json>        Export portable metadata snapshot (CF <-> Docker migration)
   import-meta --in <file.json>         Import metadata snapshot without re-uploading Telegram blobs
   snapshot                             Trigger an encrypted manifest snapshot pinned to Telegram
@@ -2445,7 +2707,7 @@ async function main(): Promise<void> {
     printHelp();
     return;
   }
-  if (getBoolFlag(flags, "help") && command !== "mount" && command !== "gateway" && command !== "telegram") {
+  if (getBoolFlag(flags, "help") && command !== "mount" && command !== "gateway" && command !== "telegram" && command !== "migrate") {
     printHelp();
     return;
   }
@@ -2468,6 +2730,9 @@ async function main(): Promise<void> {
       break;
     case "telegram":
       await cmdTelegram(parsed);
+      break;
+    case "migrate":
+      await cmdMigrate(parsed);
       break;
     case "export-meta":
       await cmdExportMeta(flags);

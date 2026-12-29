@@ -18,6 +18,7 @@ import {
   resolvePublicRequestOrigin,
 } from "./security/hardening.js";
 import { type EdgeCacheAdapter, type MicroR2Adapter, PlanefsStorageEngine } from "./storage/engine.js";
+import { StorageMigrationManager } from "./storage/migrations.js";
 import { type LocalTelegramFileReader } from "./telegram/bot-api.js";
 import { RustEngineTransport } from "./telegram/engine-client.js";
 import type { BotPoolCoordinator, TelegramTransport } from "./telegram/types.js";
@@ -178,6 +179,7 @@ export function createPlanefsApp(opts: PlanefsAppOptions) {
     preferTransportChunkSize: opts.preferTransportChunkSize,
     onMetricsEvent: (ev) => telemetry.recordEngineEvent(ev),
   });
+  const migrations = new StorageMigrationManager(engine);
 
   const s3BaseDomains = opts.s3BaseDomains ?? [];
   const rawS3Handler = createS3Handler({
@@ -207,6 +209,7 @@ export function createPlanefsApp(opts: PlanefsAppOptions) {
     db: opts.db,
     auth,
     engine,
+    migrations,
     masterEncryptionKey: opts.masterEncryptionKey,
     baseURL: opts.baseURL,
     s3Region: opts.s3Region ?? "us-east-1",
@@ -227,6 +230,7 @@ export function createPlanefsApp(opts: PlanefsAppOptions) {
     db: opts.db,
     auth,
     engine,
+    migrations,
     masterEncryptionKey: opts.masterEncryptionKey,
     baseURL: opts.baseURL,
     s3Region: opts.s3Region ?? "us-east-1",
@@ -458,5 +462,5 @@ export function createPlanefsApp(opts: PlanefsAppOptions) {
   // 6. Everything else -> Full S3-Compatible Data Plane!
   app.all("*", (c) => s3Handler(c));
 
-  return { app, auth, engine };
+  return { app, auth, engine, migrations };
 }

@@ -13,6 +13,8 @@ import {
   createBucketSchema,
   createS3KeySchema,
   createScopedTokenSchema,
+  createStorageMigrationSchema,
+  createStoragePoolSchema,
   type DeploymentProfile,
   normalizeCorsRules,
   type SystemStatusDTO,
@@ -100,6 +102,7 @@ import {
   verifyAuditLogChain,
 } from "../security/hardening.js";
 import { S3DomainError, type PlanefsStorageEngine } from "../storage/engine.js";
+import { StorageMigrationManager } from "../storage/migrations.js";
 import { BotApiTransport, logOutFromCloudBotApi } from "../telegram/bot-api.js";
 import { RustEngineTransport } from "../telegram/engine-client.js";
 import type { DecryptedBot, StorageChannelInfo } from "../telegram/types.js";
@@ -108,6 +111,7 @@ export interface McpServerDeps {
   db: any;
   auth: PlanefsAuth;
   engine: PlanefsStorageEngine;
+  migrations?: StorageMigrationManager;
   masterEncryptionKey: string;
   baseURL: string;
   s3Region: string;
@@ -194,6 +198,7 @@ function redactArgsForAudit(args: Record<string, unknown>): Record<string, unkno
 export function createPlanefsMcpRouter(deps: McpServerDeps) {
   const router = new Hono();
   const db = deps.db;
+  const migrations = deps.migrations ?? new StorageMigrationManager(deps.engine);
   const masterKeyPromise = normalizeMasterKey(deps.masterEncryptionKey);
   const cpDeps: ControlPlaneDeps = {
     db,
@@ -1588,40 +1593,54 @@ export function createPlanefsMcpRouter(deps: McpServerDeps) {
         const bots = await db.select().from(schema.telegramBots);
         const channels = await db.select().from(schema.telegramChannels);
         const snapshots = await db.select().from(schema.manifestSnapshots).orderBy(desc(schema.manifestSnapshots.createdAt)).limit(10);
-        const { transport: activeTransport, hasActiveNode } = await deps.engine.resolveActiveTransport();
+        const hydratedPools = [];
+        for (const p of pools as any[]) {
+          let effectiveChunkSizeBytes = p.chunkSizeBytes;
+          let transportMaxChunkBytes = deps.engine.defaultTransport.maxChunkBytes;
+          let transportKind: string = deps.engine.defaultTransport.kind;
+          let resolvedNodeId: string | null = null;
+          let transportError: string | null = null;
+          try {
+            const resolved = await deps.engine.resolveActiveTransport(p.transportMode, p.processorNodeId);
+            effectiveChunkSizeBytes = deps.engine.resolveEffectiveChunkBytes(
+              p.chunkSizeBytes,
+              resolved.transport,
+              resolved.hasActiveNode,
+            );
+            transportMaxChunkBytes = resolved.transport.maxChunkBytes;
+            transportKind = resolved.transport.kind;
+            resolvedNodeId = resolved.resolvedNodeId;
+          } catch (err) {
+            transportError = err instanceof Error ? err.message : String(err);
+          }
+          hydratedPools.push({
+            ...p,
+            processorNodeId: p.processorNodeId ?? null,
+            resolvedNodeId,
+            transportError,
+            effectiveChunkSizeBytes,
+            transportMaxChunkBytes,
+            transportKind,
+            bots: bots
+              .filter((b: any) => b.poolId === p.id)
+              .map((b: any) => ({
+                id: b.id,
+                label: b.label,
+                username: b.username,
+                tokenHint: b.tokenHint,
+                enabled: Boolean(b.enabled),
+                weight: b.weight,
+                maxConcurrency: b.maxConcurrency,
+                floodWaitUntil: b.floodWaitUntil,
+                totalBytesTransferred: b.totalBytesTransferred,
+                lastHealthStatus: b.lastHealthStatus,
+                lastHealthCheckAt: b.lastHealthCheckAt,
+              })),
+            channels: channels.filter((ch: any) => ch.poolId === p.id),
+          });
+        }
         return {
-          pools: pools.map((p: any) => {
-            const effectiveChunkSizeBytes =
-              p.transportMode === "memory"
-                ? deps.engine.resolveEffectiveChunkBytes(p.chunkSizeBytes, deps.engine.defaultTransport, false)
-                : deps.engine.resolveEffectiveChunkBytes(p.chunkSizeBytes, activeTransport, hasActiveNode);
-            const transportMaxChunkBytes =
-              p.transportMode === "memory" ? deps.engine.defaultTransport.maxChunkBytes : activeTransport.maxChunkBytes;
-            const transportKind =
-              p.transportMode === "memory" ? deps.engine.defaultTransport.kind : activeTransport.kind;
-            return {
-              ...p,
-              effectiveChunkSizeBytes,
-              transportMaxChunkBytes,
-              transportKind,
-              bots: bots
-                .filter((b: any) => b.poolId === p.id)
-                .map((b: any) => ({
-                  id: b.id,
-                  label: b.label,
-                  username: b.username,
-                  tokenHint: b.tokenHint,
-                  enabled: Boolean(b.enabled),
-                  weight: b.weight,
-                  maxConcurrency: b.maxConcurrency,
-                  floodWaitUntil: b.floodWaitUntil,
-                  totalBytesTransferred: b.totalBytesTransferred,
-                  lastHealthStatus: b.lastHealthStatus,
-                  lastHealthCheckAt: b.lastHealthCheckAt,
-                })),
-              channels: channels.filter((ch: any) => ch.poolId === p.id),
-            };
-          }),
+          pools: hydratedPools,
           snapshots,
         };
       },
@@ -1629,7 +1648,7 @@ export function createPlanefsMcpRouter(deps: McpServerDeps) {
     {
       name: "planefs_manage_telegram_pool",
       description:
-        "Instance Admin: update a pool's name or chunkSizeBytes (0 = Auto, or 1 MiB–512 MiB), add/toggle/delete Telegram bots or channels, probe a channel via the active transport, log bots out of Telegram Cloud Bot API for Local Bot API migration, or pin a DR manifest snapshot.",
+        "Instance Admin: create or update storage pools (name, processorNodeId='auto'|'direct'|nodeId, chunkSizeBytes), add/toggle/delete Telegram bots or channels, probe a channel via the pool's transport, log bots out of Telegram Cloud Bot API, or pin a DR manifest snapshot.",
       minTier: "instance_admin",
       requiredPermissions: ["telegram:manage"],
       mutating: true,
@@ -1640,6 +1659,7 @@ export function createPlanefsMcpRouter(deps: McpServerDeps) {
           action: {
             type: "string",
             enum: [
+              "create_pool",
               "update_pool",
               "add_bot",
               "toggle_bot",
@@ -1652,11 +1672,21 @@ export function createPlanefsMcpRouter(deps: McpServerDeps) {
             ],
           },
           poolId: { type: "string" },
-          name: { type: "string", description: "Pool display name (for update_pool)" },
+          name: { type: "string", description: "Pool display name (for create_pool / update_pool)" },
+          transportMode: {
+            type: "string",
+            enum: ["bot_api", "public_bot_api", "local_bot_api", "mtproto_engine", "memory"],
+            description: "Optional transport mode for create_pool / update_pool",
+          },
+          processorNodeId: {
+            type: ["string", "null"],
+            description: "Per-pool transport binding: null/'auto' (inherit active node), 'direct' (Public Bot API 16 MiB), or a specific processor node ID",
+          },
+          isDefault: { type: "boolean", description: "Mark pool as default (for create_pool / update_pool)" },
           chunkSizeBytes: {
             type: "integer",
             minimum: 0,
-            description: "Target chunk size in bytes for update_pool (0 = Auto, or 1 MiB–512 MiB; clamped to active transport cap)",
+            description: "Target chunk size in bytes for create_pool / update_pool (0 = Auto, or 64 KiB–512 MiB; clamped to pool transport cap)",
           },
           botId: { type: "string" },
           botIds: {
@@ -1678,24 +1708,106 @@ export function createPlanefsMcpRouter(deps: McpServerDeps) {
       execute: async (args, { principal }) => {
         const action = String(args.action ?? "");
         const masterKey = await masterKeyPromise;
+        if (action === "create_pool") {
+          const parsed = createStoragePoolSchema.safeParse(args);
+          if (!parsed.success) throw new ControlPlaneError(parsed.error.issues[0]?.message ?? "Invalid pool payload", 400);
+          const d = parsed.data;
+          const normalizedNodeId =
+            d.processorNodeId === "auto" || d.processorNodeId === "" ? null : (d.processorNodeId ?? null);
+          if (normalizedNodeId && normalizedNodeId !== "direct") {
+            const [node] = await db
+              .select({ id: schema.processorNodes.id })
+              .from(schema.processorNodes)
+              .where(eq(schema.processorNodes.id, normalizedNodeId))
+              .limit(1);
+            if (!node) throw new ControlPlaneError(`Processor node '${normalizedNodeId}' not found`, 404);
+          }
+          const id = `pool_${randomHex(8)}`;
+          const now = Date.now();
+          if (d.isDefault) {
+            await db.update(schema.storagePools).set({ isDefault: false });
+          }
+          await db.insert(schema.storagePools).values({
+            id,
+            name: d.name,
+            scope: d.scope,
+            organizationId: d.scope === "organization" ? (d.organizationId ?? principal.activeOrganizationId ?? null) : null,
+            isDefault: d.isDefault,
+            transportMode: d.transportMode,
+            processorNodeId: normalizedNodeId,
+            chunkSizeBytes: d.chunkSizeBytes,
+            createdAt: now,
+          });
+          const { transport, hasActiveNode, resolvedNodeId } = await deps.engine.resolveActiveTransport(
+            d.transportMode,
+            normalizedNodeId,
+          );
+          const effectiveChunkSizeBytes = deps.engine.resolveEffectiveChunkBytes(d.chunkSizeBytes, transport, hasActiveNode);
+          await writeMcpAudit(principal, "telegram:create_pool", d.name, "ok", {
+            poolId: id,
+            processorNodeId: normalizedNodeId,
+            effectiveChunkSizeBytes,
+          });
+          return {
+            ok: true,
+            id,
+            name: d.name,
+            processorNodeId: normalizedNodeId,
+            resolvedNodeId,
+            chunkSizeBytes: d.chunkSizeBytes,
+            effectiveChunkSizeBytes,
+            transportMaxChunkBytes: transport.maxChunkBytes,
+            transportKind: transport.kind,
+          };
+        }
         if (action === "update_pool") {
           const poolId = String(args.poolId ?? "").trim();
           if (!poolId) throw new ControlPlaneError("poolId is required for update_pool", 400);
           const parsed = updateStoragePoolSchema.safeParse({
             ...(args.name !== undefined ? { name: args.name } : {}),
+            ...(args.transportMode !== undefined ? { transportMode: args.transportMode } : {}),
+            ...(args.processorNodeId !== undefined ? { processorNodeId: args.processorNodeId } : {}),
             ...(args.chunkSizeBytes !== undefined ? { chunkSizeBytes: args.chunkSizeBytes } : {}),
+            ...(args.isDefault !== undefined ? { isDefault: args.isDefault } : {}),
           });
           if (!parsed.success) throw new ControlPlaneError(parsed.error.issues[0]?.message ?? "Invalid pool update", 400);
           const [existing] = await db.select().from(schema.storagePools).where(eq(schema.storagePools.id, poolId)).limit(1);
           if (!existing) throw new ControlPlaneError("Storage pool not found", 404);
           const nextName = parsed.data.name?.trim() || existing.name;
+          const nextTransportMode = parsed.data.transportMode ?? existing.transportMode;
+          const nextProcessorNodeId =
+            parsed.data.processorNodeId === undefined
+              ? (existing.processorNodeId ?? null)
+              : parsed.data.processorNodeId === null || parsed.data.processorNodeId === "auto"
+                ? null
+                : parsed.data.processorNodeId;
+          if (nextProcessorNodeId && nextProcessorNodeId !== "direct") {
+            const [node] = await db
+              .select({ id: schema.processorNodes.id })
+              .from(schema.processorNodes)
+              .where(eq(schema.processorNodes.id, nextProcessorNodeId))
+              .limit(1);
+            if (!node) throw new ControlPlaneError(`Processor node '${nextProcessorNodeId}' not found`, 404);
+          }
           const nextChunkSizeBytes =
             typeof parsed.data.chunkSizeBytes === "number" ? parsed.data.chunkSizeBytes : existing.chunkSizeBytes;
+          if (parsed.data.isDefault === true) {
+            await db.update(schema.storagePools).set({ isDefault: false });
+          }
           await db
             .update(schema.storagePools)
-            .set({ name: nextName, chunkSizeBytes: nextChunkSizeBytes })
+            .set({
+              name: nextName,
+              transportMode: nextTransportMode,
+              processorNodeId: nextProcessorNodeId,
+              chunkSizeBytes: nextChunkSizeBytes,
+              ...(typeof parsed.data.isDefault === "boolean" ? { isDefault: parsed.data.isDefault } : {}),
+            })
             .where(eq(schema.storagePools.id, poolId));
-          const { transport: activeTransport, hasActiveNode } = await deps.engine.resolveActiveTransport(existing.transportMode);
+          const { transport: activeTransport, hasActiveNode, resolvedNodeId } = await deps.engine.resolveActiveTransport(
+            nextTransportMode,
+            nextProcessorNodeId,
+          );
           const effectiveChunkSizeBytes = deps.engine.resolveEffectiveChunkBytes(
             nextChunkSizeBytes,
             activeTransport,
@@ -1703,6 +1815,7 @@ export function createPlanefsMcpRouter(deps: McpServerDeps) {
           );
           await writeMcpAudit(principal, "telegram:update_pool", nextName, "ok", {
             poolId,
+            processorNodeId: nextProcessorNodeId,
             chunkSizeBytes: nextChunkSizeBytes,
             effectiveChunkSizeBytes,
             transportMaxChunkBytes: activeTransport.maxChunkBytes,
@@ -1711,6 +1824,9 @@ export function createPlanefsMcpRouter(deps: McpServerDeps) {
             ok: true,
             id: poolId,
             name: nextName,
+            transportMode: nextTransportMode,
+            processorNodeId: nextProcessorNodeId,
+            resolvedNodeId,
             chunkSizeBytes: nextChunkSizeBytes,
             effectiveChunkSizeBytes,
             transportMaxChunkBytes: activeTransport.maxChunkBytes,
@@ -1722,7 +1838,8 @@ export function createPlanefsMcpRouter(deps: McpServerDeps) {
           if (!parsed.success) throw new ControlPlaneError(parsed.error.issues[0]?.message ?? "Invalid bot payload", 400);
           const d = parsed.data;
           const cleanToken = d.token.trim().replace(/^bot(?=\d+:)/i, "");
-          const { transport } = await deps.engine.resolveActiveTransport();
+          const [pool] = await db.select().from(schema.storagePools).where(eq(schema.storagePools.id, d.poolId)).limit(1);
+          const { transport } = await deps.engine.resolveActiveTransport(pool?.transportMode, pool?.processorNodeId);
           const probe = await transport.testBot(cleanToken);
           const id = `bot_${randomHex(8)}`;
           const now = Date.now();
@@ -1807,7 +1924,8 @@ export function createPlanefsMcpRouter(deps: McpServerDeps) {
             floodWaitUntil: botRow.floodWaitUntil,
           };
           const channel: StorageChannelInfo = { id: ch.id, poolId: ch.poolId, chatId: ch.chatId, title: ch.title, role: ch.role as any };
-          const { transport } = await deps.engine.resolveActiveTransport();
+          const [pool] = await db.select().from(schema.storagePools).where(eq(schema.storagePools.id, ch.poolId)).limit(1);
+          const { transport } = await deps.engine.resolveActiveTransport(pool?.transportMode, pool?.processorNodeId);
           const res = await transport.probeChannel(bot, channel);
           if (res.ok) {
             await db.update(schema.telegramChannels).set({ lastVerifiedAt: Date.now() }).where(eq(schema.telegramChannels.id, ch.id));
@@ -2017,6 +2135,148 @@ export function createPlanefsMcpRouter(deps: McpServerDeps) {
           return { ok: true, kekVersion: nextVer, rotated, envelopeScheme: "pfk2:mlkem768-aes256gcm" };
         }
         throw new ControlPlaneError(`Unknown maintenance action '${action}'`, 400);
+      },
+    },
+    {
+      name: "planefs_plan_storage_migration",
+      description:
+        "Instance Admin (dry-run): inspect a bucket/prefix and preview exact eligible objects, already-compliant skips, before/after chunk counts, and transport compatibility checks for rechunk, pool_migrate, replicate_repair, or verify_scrub.",
+      minTier: "instance_admin",
+      requiredPermissions: ["telegram:read"],
+      idempotent: true,
+      inputSchema: {
+        type: "object",
+        required: ["kind", "bucket"],
+        properties: {
+          kind: { type: "string", enum: ["rechunk", "pool_migrate", "replicate_repair", "verify_scrub"] },
+          bucket: { type: "string" },
+          prefix: { type: "string" },
+          targetPoolId: { type: "string" },
+          targetChunkBytes: { type: "integer", minimum: 65536 },
+          targetReplicationFactor: { type: "integer", minimum: 1, maximum: 3 },
+          pruneExcessReplicas: { type: "boolean" },
+          includeNonLatestVersions: { type: "boolean" },
+          verifyAfterWrite: { type: "boolean" },
+          switchBucketPoolOnComplete: { type: "boolean" },
+          gcMode: { type: "string", enum: ["deferred", "immediate"] },
+        },
+      },
+      execute: async (args) => {
+        const parsed = createStorageMigrationSchema.safeParse(args);
+        if (!parsed.success) {
+          throw new ControlPlaneError(parsed.error.issues[0]?.message ?? "Invalid migration plan arguments", 400);
+        }
+        return await migrations.planMigration(parsed.data);
+      },
+    },
+    {
+      name: "planefs_manage_storage_migrations",
+      description:
+        "Instance Admin: create, list, inspect, step, pause, resume, cancel, retry failed items, or delete resumable storage migration / re-chunking / cross-pool migration / replication repair / integrity scrub jobs.",
+      minTier: "instance_admin",
+      requiredPermissions: ["telegram:manage"],
+      mutating: true,
+      inputSchema: {
+        type: "object",
+        required: ["action"],
+        properties: {
+          action: {
+            type: "string",
+            enum: ["list", "get", "items", "create", "step", "pause", "resume", "cancel", "retry_failed", "delete"],
+          },
+          jobId: { type: "string" },
+          kind: { type: "string", enum: ["rechunk", "pool_migrate", "replicate_repair", "verify_scrub"] },
+          bucket: { type: "string" },
+          prefix: { type: "string" },
+          targetPoolId: { type: "string" },
+          targetChunkBytes: { type: "integer", minimum: 65536 },
+          targetReplicationFactor: { type: "integer", minimum: 1, maximum: 3 },
+          pruneExcessReplicas: { type: "boolean" },
+          includeNonLatestVersions: { type: "boolean" },
+          verifyAfterWrite: { type: "boolean" },
+          switchBucketPoolOnComplete: { type: "boolean" },
+          gcMode: { type: "string", enum: ["deferred", "immediate"] },
+          concurrency: { type: "integer", minimum: 1, maximum: 8 },
+          maxItems: { type: "integer", minimum: 1, maximum: 50 },
+          status: { type: "string" },
+          search: { type: "string" },
+          page: { type: "integer", minimum: 1 },
+          pageSize: { type: "integer", minimum: 1, maximum: 100 },
+        },
+      },
+      execute: async (args, { principal }) => {
+        const action = String(args.action ?? "");
+        if (action === "list") {
+          return await migrations.listJobs({
+            page: args.page ? Number(args.page) : 1,
+            pageSize: args.pageSize ? Number(args.pageSize) : 20,
+            status: args.status ? String(args.status) : undefined,
+            kind: args.kind ? String(args.kind) : undefined,
+            bucket: args.bucket ? String(args.bucket) : undefined,
+            search: args.search ? String(args.search) : undefined,
+          });
+        }
+        if (action === "get") {
+          const job = await migrations.getJob(String(args.jobId ?? ""));
+          if (!job) throw new ControlPlaneError("Migration job not found", 404, "NOT_FOUND");
+          return { job };
+        }
+        if (action === "items") {
+          const jobId = String(args.jobId ?? "");
+          const job = await migrations.getJob(jobId);
+          if (!job) throw new ControlPlaneError("Migration job not found", 404, "NOT_FOUND");
+          return await migrations.listJobItems(jobId, {
+            page: args.page ? Number(args.page) : 1,
+            pageSize: args.pageSize ? Number(args.pageSize) : 25,
+            status: args.status ? String(args.status) : undefined,
+            search: args.search ? String(args.search) : undefined,
+          });
+        }
+        if (action === "create") {
+          const parsed = createStorageMigrationSchema.safeParse(args);
+          if (!parsed.success) {
+            throw new ControlPlaneError(parsed.error.issues[0]?.message ?? "Invalid migration payload", 400);
+          }
+          const res = await migrations.createJob(parsed.data, {
+            userId: principal.userId,
+            organizationId: principal.activeOrganizationId,
+          });
+          await writeMcpAudit(principal, "storage:migration_create", `${res.job.kind} ${res.job.bucketName}`, "ok", {
+            jobId: res.job.id,
+            eligibleObjects: res.job.totalObjects,
+          });
+          return res;
+        }
+        if (action === "step") {
+          return await migrations.stepJob(String(args.jobId ?? ""), args.maxItems ? Number(args.maxItems) : 5);
+        }
+        if (action === "pause") {
+          const job = await migrations.pauseJob(String(args.jobId ?? ""));
+          await writeMcpAudit(principal, "storage:migration_pause", job.id, "ok");
+          return { job };
+        }
+        if (action === "resume") {
+          const job = await migrations.resumeJob(String(args.jobId ?? ""));
+          await writeMcpAudit(principal, "storage:migration_resume", job.id, "ok");
+          return { job };
+        }
+        if (action === "cancel") {
+          const job = await migrations.cancelJob(String(args.jobId ?? ""));
+          await writeMcpAudit(principal, "storage:migration_cancel", job.id, "warn");
+          return { job };
+        }
+        if (action === "retry_failed") {
+          const job = await migrations.retryFailedItems(String(args.jobId ?? ""));
+          await writeMcpAudit(principal, "storage:migration_retry", job.id, "ok");
+          return { job };
+        }
+        if (action === "delete") {
+          const jobId = String(args.jobId ?? "");
+          await migrations.deleteJob(jobId);
+          await writeMcpAudit(principal, "storage:migration_delete", jobId, "ok");
+          return { ok: true };
+        }
+        throw new ControlPlaneError(`Unknown migration action '${action}'`, 400);
       },
     },
   ];

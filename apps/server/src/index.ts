@@ -310,7 +310,7 @@ async function serveConsoleSpa(req: Request): Promise<Response> {
   });
 }
 
-const { app, engine } = createPlanefsApp({
+const { app, engine, migrations } = createPlanefsApp({
   db,
   dialect: "sqlite",
   authSchema: sqliteSchema.authSchemaSqlite,
@@ -363,6 +363,19 @@ const gcInterval = setInterval(() => {
   void engine.runGcSweep(false).catch((err) => console.error("[PlaneFS GC Error]", err));
 }, 10 * 60 * 1000);
 
+// Periodic non-overlapping Storage Migration & Re-Chunking background runner (every 4 seconds)
+let migrationTickInFlight = false;
+const migrationInterval = setInterval(() => {
+  if (migrationTickInFlight) return;
+  migrationTickInFlight = true;
+  void migrations
+    .tickActiveJobs(2, 4)
+    .catch((err) => console.error("[PlaneFS Migration Runner Error]", err))
+    .finally(() => {
+      migrationTickInFlight = false;
+    });
+}, 4_000);
+
 const server = Bun.serve({
   hostname: HOST,
   port: PORT,
@@ -396,6 +409,7 @@ console.log(`[PlaneFS] Mode:        ${TRANSPORT_MODE}${ENGINE_URL ? ` + engine($
 
 const shutdown = () => {
   clearInterval(gcInterval);
+  clearInterval(migrationInterval);
   server.stop();
   sqlite.close();
   process.exit(0);

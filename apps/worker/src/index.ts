@@ -476,18 +476,37 @@ export default {
   },
 
   async scheduled(_event: ScheduledEvent, env: CloudflareWorkerEnv, ctx: ExecutionContext): Promise<void> {
-    const { engine } = buildWorkerPlanefs(env, env.BETTER_AUTH_URL || "https://planefs.workers.dev", (p) => ctx.waitUntil(p));
-    ctx.waitUntil(engine.runGcSweep(false));
+    const { engine, migrations } = buildWorkerPlanefs(
+      env,
+      env.BETTER_AUTH_URL || "https://planefs.workers.dev",
+      (p) => ctx.waitUntil(p),
+    );
+    ctx.waitUntil(
+      (async () => {
+        await engine.runGcSweep(false);
+        await migrations.tickActiveJobs(1, 2);
+      })(),
+    );
   },
 
-  async queue(batch: MessageBatch<{ kind: string }>, env: CloudflareWorkerEnv, ctx: ExecutionContext): Promise<void> {
-    const { engine } = buildWorkerPlanefs(env, env.BETTER_AUTH_URL || "https://planefs.workers.dev", (p) => ctx.waitUntil(p));
+  async queue(batch: MessageBatch<{ kind: string; jobId?: string; maxItems?: number }>, env: CloudflareWorkerEnv, ctx: ExecutionContext): Promise<void> {
+    const { engine, migrations } = buildWorkerPlanefs(
+      env,
+      env.BETTER_AUTH_URL || "https://planefs.workers.dev",
+      (p) => ctx.waitUntil(p),
+    );
     for (const msg of batch.messages) {
       try {
         if (msg.body?.kind === "gc_chunks") {
           await engine.runGcSweep(false);
         } else if (msg.body?.kind === "manifest_snapshot") {
           await engine.createAndPinTelegramManifestSnapshot();
+        } else if (msg.body?.kind === "storage_migration") {
+          if (msg.body.jobId) {
+            await migrations.stepJob(msg.body.jobId, msg.body.maxItems ?? 2);
+          } else {
+            await migrations.tickActiveJobs(1, msg.body.maxItems ?? 2);
+          }
         }
         msg.ack();
       } catch {

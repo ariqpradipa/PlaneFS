@@ -10,6 +10,8 @@ import {
   createBucketSchema,
   createS3KeySchema,
   createScopedTokenSchema,
+  createStorageMigrationSchema,
+  createStoragePoolSchema,
   type DeploymentProfile,
   type GatewayCredentialKind,
   normalizeCorsRules,
@@ -58,6 +60,7 @@ import {
 } from "../security/hardening.js";
 import { detectMediaKind, isHlsPlaylistKey, resolveStreamingContentType, signStreamToken } from "../media/mime.js";
 import { S3DomainError, type PlanefsStorageEngine } from "../storage/engine.js";
+import { StorageMigrationManager } from "../storage/migrations.js";
 import { BotApiTransport, logOutFromCloudBotApi } from "../telegram/bot-api.js";
 import { RustEngineTransport } from "../telegram/engine-client.js";
 import type { DecryptedBot, StorageChannelInfo } from "../telegram/types.js";
@@ -234,6 +237,7 @@ export interface ManagementApiDeps {
   db: any;
   auth: PlanefsAuth;
   engine: PlanefsStorageEngine;
+  migrations?: StorageMigrationManager;
   masterEncryptionKey: string;
   baseURL: string;
   s3Region: string;
@@ -248,6 +252,7 @@ type AuthPrincipal = ResolvedPrincipal;
 export function createManagementApi(deps: ManagementApiDeps) {
   const api = new Hono();
   const db = deps.db;
+  const migrations = deps.migrations ?? new StorageMigrationManager(deps.engine);
   const cpDeps = {
     db,
     auth: deps.auth,
@@ -396,8 +401,28 @@ export function createManagementApi(deps: ManagementApiDeps) {
         "/uploads/presign-parts": { post: { summary: "Batch-presign SigV4 URLs for multipart upload parts" } },
         "/uploads/complete": { post: { summary: "Complete multipart upload in O(1) zero-copy metadata operation" } },
         "/uploads/abort": { post: { summary: "Abort multipart upload and release staged parts" } },
-        "/telegram/pools": { get: { summary: "List Telegram storage pools, active transport, effective chunk sizes, bots, channels, and DR snapshots" } },
-        "/telegram/pools/{id}": { patch: { summary: "Instance Admin: update storage pool name or chunkSizeBytes (0 = Auto, or 1 MiB–512 MiB)" } },
+        "/telegram/pools": {
+          get: { summary: "List Telegram storage pools, per-pool transport bindings, effective chunk sizes, bots, channels, and DR snapshots" },
+          post: { summary: "Instance Admin: create an additional Telegram storage pool (e.g. dual-pool Public Bot API 16 MiB + Local Bot API 64 MiB)" },
+        },
+        "/telegram/pools/{id}": {
+          patch: { summary: "Instance Admin: update storage pool name, processorNodeId ('auto' | 'direct' | nodeId), transportMode, or chunkSizeBytes" },
+        },
+        "/migrations/plan": { post: { summary: "Instance Admin: dry-run pre-flight planner for re-chunking, cross-pool migration, replication repair, or integrity scrub" } },
+        "/migrations": {
+          get: { summary: "Instance Admin: list storage migration & re-chunking jobs (paginated)" },
+          post: { summary: "Instance Admin: create and queue a resumable storage migration / re-chunking / replication repair / scrub job" },
+        },
+        "/migrations/{id}": {
+          get: { summary: "Instance Admin: get detailed progress and counters for a storage migration job" },
+          delete: { summary: "Instance Admin: delete a finished, paused, or cancelled storage migration job record" },
+        },
+        "/migrations/{id}/items": { get: { summary: "Instance Admin: list per-object migration item statuses, verified SHA-256 digests, and errors (paginated)" } },
+        "/migrations/{id}/step": { post: { summary: "Instance Admin: execute a bounded batch of pending items for a migration job" } },
+        "/migrations/{id}/pause": { post: { summary: "Instance Admin: pause a queued or running migration job" } },
+        "/migrations/{id}/resume": { post: { summary: "Instance Admin: resume a paused migration job" } },
+        "/migrations/{id}/cancel": { post: { summary: "Instance Admin: cancel a migration job cleanly without corrupting any objects" } },
+        "/migrations/{id}/retry-failed": { post: { summary: "Instance Admin: re-queue all failed items of a migration job for retry" } },
         "/telegram/bots/test": { post: { summary: "Probe a Telegram bot token against the active transport" } },
         "/telegram/bots/logout-cloud": { post: { summary: "Instance Admin: call Telegram Cloud Bot API logOut and clear stale cached file_paths for Local Bot API migration" } },
         "/telegram/bots": { post: { summary: "Instance Admin: add and encrypt a Telegram bot token into a storage pool" } },
@@ -2018,44 +2043,130 @@ export function createManagementApi(deps: ManagementApiDeps) {
     const bots = await db.select().from(schema.telegramBots);
     const channels = await db.select().from(schema.telegramChannels);
     const snapshots = await db.select().from(schema.manifestSnapshots).orderBy(desc(schema.manifestSnapshots.createdAt)).limit(20);
-    const { transport: activeTransport, hasActiveNode } = await deps.engine.resolveActiveTransport();
+
+    const hydratedPools = [];
+    for (const p of pools as any[]) {
+      let effectiveChunkSizeBytes = p.chunkSizeBytes;
+      let transportMaxChunkBytes = deps.engine.defaultTransport.maxChunkBytes;
+      let transportKind: string = deps.engine.defaultTransport.kind;
+      let resolvedNodeId: string | null = null;
+      let transportError: string | null = null;
+      try {
+        const resolved = await deps.engine.resolveActiveTransport(p.transportMode, p.processorNodeId);
+        effectiveChunkSizeBytes = deps.engine.resolveEffectiveChunkBytes(
+          p.chunkSizeBytes,
+          resolved.transport,
+          resolved.hasActiveNode,
+        );
+        transportMaxChunkBytes = resolved.transport.maxChunkBytes;
+        transportKind = resolved.transport.kind;
+        resolvedNodeId = resolved.resolvedNodeId;
+      } catch (err) {
+        transportError = err instanceof Error ? err.message : String(err);
+      }
+
+      hydratedPools.push({
+        ...p,
+        processorNodeId: p.processorNodeId ?? null,
+        resolvedNodeId,
+        transportError,
+        effectiveChunkSizeBytes,
+        transportMaxChunkBytes,
+        transportKind,
+        bots: bots
+          .filter((b: any) => b.poolId === p.id)
+          .map((b: any) => ({
+            id: b.id,
+            poolId: b.poolId,
+            label: b.label,
+            username: b.username,
+            tokenHint: b.tokenHint,
+            enabled: b.enabled,
+            weight: b.weight,
+            maxConcurrency: b.maxConcurrency,
+            floodWaitUntil: b.floodWaitUntil,
+            totalBytesTransferred: b.totalBytesTransferred,
+            lastHealthStatus: b.lastHealthStatus,
+            lastHealthCheckAt: b.lastHealthCheckAt,
+          })),
+        channels: channels.filter((ch: any) => ch.poolId === p.id),
+      });
+    }
 
     return c.json({
-      pools: pools.map((p: any) => {
-        const effectiveChunkSizeBytes =
-          p.transportMode === "memory"
-            ? deps.engine.resolveEffectiveChunkBytes(p.chunkSizeBytes, deps.engine.defaultTransport, false)
-            : deps.engine.resolveEffectiveChunkBytes(p.chunkSizeBytes, activeTransport, hasActiveNode);
-        const transportMaxChunkBytes =
-          p.transportMode === "memory" ? deps.engine.defaultTransport.maxChunkBytes : activeTransport.maxChunkBytes;
-        const transportKind =
-          p.transportMode === "memory" ? deps.engine.defaultTransport.kind : activeTransport.kind;
-        return {
-          ...p,
-          effectiveChunkSizeBytes,
-          transportMaxChunkBytes,
-          transportKind,
-          bots: bots
-            .filter((b: any) => b.poolId === p.id)
-            .map((b: any) => ({
-              id: b.id,
-              poolId: b.poolId,
-              label: b.label,
-              username: b.username,
-              tokenHint: b.tokenHint,
-              enabled: b.enabled,
-              weight: b.weight,
-              maxConcurrency: b.maxConcurrency,
-              floodWaitUntil: b.floodWaitUntil,
-              totalBytesTransferred: b.totalBytesTransferred,
-              lastHealthStatus: b.lastHealthStatus,
-              lastHealthCheckAt: b.lastHealthCheckAt,
-            })),
-          channels: channels.filter((ch: any) => ch.poolId === p.id),
-        };
-      }),
+      pools: hydratedPools,
       snapshots,
     });
+  });
+
+  api.post("/telegram/pools", async (c) => {
+    const principal = await requireAuth(c.req.raw, true);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    if (!requireAdminPerm(principal, "telegram:manage")) return c.json({ error: "Forbidden" }, 403);
+    const parsed = createStoragePoolSchema.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) return c.json({ error: parsed.error.issues[0]?.message ?? "Invalid storage pool" }, 400);
+
+    const d = parsed.data;
+    const normalizedNodeId =
+      d.processorNodeId === "auto" || d.processorNodeId === "" ? null : (d.processorNodeId ?? null);
+
+    // Validate pinned processor node exists if specified (other than "direct")
+    if (normalizedNodeId && normalizedNodeId !== "direct") {
+      const [node] = await db
+        .select({ id: schema.processorNodes.id })
+        .from(schema.processorNodes)
+        .where(eq(schema.processorNodes.id, normalizedNodeId))
+        .limit(1);
+      if (!node) return c.json({ error: `Processor node '${normalizedNodeId}' not found` }, 404);
+    }
+
+    const id = `pool_${randomHex(8)}`;
+    const now = Date.now();
+    if (d.isDefault) {
+      await db.update(schema.storagePools).set({ isDefault: false });
+    }
+    await db.insert(schema.storagePools).values({
+      id,
+      name: d.name,
+      scope: d.scope,
+      organizationId: d.scope === "organization" ? (d.organizationId ?? principal.activeOrganizationId ?? null) : null,
+      isDefault: d.isDefault,
+      transportMode: d.transportMode,
+      processorNodeId: normalizedNodeId,
+      chunkSizeBytes: d.chunkSizeBytes,
+      createdAt: now,
+    });
+
+    const { transport, hasActiveNode, resolvedNodeId } = await deps.engine.resolveActiveTransport(
+      d.transportMode,
+      normalizedNodeId,
+    );
+    const effectiveChunkSizeBytes = deps.engine.resolveEffectiveChunkBytes(d.chunkSizeBytes, transport, hasActiveNode);
+    await logAudit(principal, "telegram:create_pool", d.name, "ok", {
+      poolId: id,
+      transportMode: d.transportMode,
+      processorNodeId: normalizedNodeId,
+      chunkSizeBytes: d.chunkSizeBytes,
+      effectiveChunkSizeBytes,
+    });
+
+    return c.json(
+      {
+        id,
+        name: d.name,
+        scope: d.scope,
+        isDefault: d.isDefault,
+        transportMode: d.transportMode,
+        processorNodeId: normalizedNodeId,
+        resolvedNodeId,
+        chunkSizeBytes: d.chunkSizeBytes,
+        effectiveChunkSizeBytes,
+        transportMaxChunkBytes: transport.maxChunkBytes,
+        transportKind: transport.kind,
+        createdAt: now,
+      },
+      201,
+    );
   });
 
   api.patch("/telegram/pools/:id", async (c) => {
@@ -2076,16 +2187,42 @@ export function createManagementApi(deps: ManagementApiDeps) {
     const nextName = parsed.data.name?.trim() || existing.name;
     const nextChunkSizeBytes =
       typeof parsed.data.chunkSizeBytes === "number" ? parsed.data.chunkSizeBytes : existing.chunkSizeBytes;
+    const nextTransportMode = parsed.data.transportMode ?? existing.transportMode;
+    const nextProcessorNodeId =
+      parsed.data.processorNodeId === undefined
+        ? (existing.processorNodeId ?? null)
+        : parsed.data.processorNodeId === null || parsed.data.processorNodeId === "auto"
+          ? null
+          : parsed.data.processorNodeId;
+
+    if (nextProcessorNodeId && nextProcessorNodeId !== "direct") {
+      const [node] = await db
+        .select({ id: schema.processorNodes.id })
+        .from(schema.processorNodes)
+        .where(eq(schema.processorNodes.id, nextProcessorNodeId))
+        .limit(1);
+      if (!node) return c.json({ error: `Processor node '${nextProcessorNodeId}' not found` }, 404);
+    }
+
+    if (parsed.data.isDefault === true) {
+      await db.update(schema.storagePools).set({ isDefault: false });
+    }
 
     await db
       .update(schema.storagePools)
       .set({
         name: nextName,
+        transportMode: nextTransportMode,
+        processorNodeId: nextProcessorNodeId,
         chunkSizeBytes: nextChunkSizeBytes,
+        ...(typeof parsed.data.isDefault === "boolean" ? { isDefault: parsed.data.isDefault } : {}),
       })
       .where(eq(schema.storagePools.id, poolId));
 
-    const { transport: activeTransport, hasActiveNode } = await deps.engine.resolveActiveTransport(existing.transportMode);
+    const { transport: activeTransport, hasActiveNode, resolvedNodeId } = await deps.engine.resolveActiveTransport(
+      nextTransportMode,
+      nextProcessorNodeId,
+    );
     const effectiveChunkSizeBytes = deps.engine.resolveEffectiveChunkBytes(
       nextChunkSizeBytes,
       activeTransport,
@@ -2093,6 +2230,8 @@ export function createManagementApi(deps: ManagementApiDeps) {
     );
     await logAudit(principal, "telegram:update_pool", nextName, "ok", {
       poolId,
+      transportMode: nextTransportMode,
+      processorNodeId: nextProcessorNodeId,
       chunkSizeBytes: nextChunkSizeBytes,
       effectiveChunkSizeBytes,
       transportMaxChunkBytes: activeTransport.maxChunkBytes,
@@ -2101,6 +2240,9 @@ export function createManagementApi(deps: ManagementApiDeps) {
       ok: true,
       id: poolId,
       name: nextName,
+      transportMode: nextTransportMode,
+      processorNodeId: nextProcessorNodeId,
+      resolvedNodeId,
       chunkSizeBytes: nextChunkSizeBytes,
       effectiveChunkSizeBytes,
       transportMaxChunkBytes: activeTransport.maxChunkBytes,
@@ -2167,9 +2309,15 @@ export function createManagementApi(deps: ManagementApiDeps) {
   api.post("/telegram/bots/test", async (c) => {
     const principal = await requireAuth(c.req.raw);
     if (!principal) return c.json({ error: "Unauthorized" }, 401);
-    const { token } = (await c.req.json()) as { token: string };
+    const { token, poolId } = (await c.req.json()) as { token: string; poolId?: string };
     const cleanToken = (token ?? "").trim().replace(/^bot(?=\d+:)/i, "");
-    const { transport } = await deps.engine.resolveActiveTransport();
+    let transport = (await deps.engine.resolveActiveTransport()).transport;
+    if (poolId) {
+      const [pool] = await db.select().from(schema.storagePools).where(eq(schema.storagePools.id, poolId)).limit(1);
+      if (pool) {
+        transport = (await deps.engine.resolveActiveTransport(pool.transportMode, pool.processorNodeId)).transport;
+      }
+    }
     const result = await transport.testBot(cleanToken);
     return c.json(result);
   });
@@ -2183,7 +2331,8 @@ export function createManagementApi(deps: ManagementApiDeps) {
 
     const d = parsed.data;
     const cleanToken = d.token.trim().replace(/^bot(?=\d+:)/i, "");
-    const { transport } = await deps.engine.resolveActiveTransport();
+    const [pool] = await db.select().from(schema.storagePools).where(eq(schema.storagePools.id, d.poolId)).limit(1);
+    const { transport } = await deps.engine.resolveActiveTransport(pool?.transportMode, pool?.processorNodeId);
     const probe = await transport.testBot(cleanToken);
     const masterKey = await normalizeMasterKey(deps.masterEncryptionKey);
     const encToken = await encryptSecretString(masterKey, cleanToken, 1);
@@ -2279,7 +2428,8 @@ export function createManagementApi(deps: ManagementApiDeps) {
       title: ch.title,
       role: ch.role as any,
     };
-    const { transport } = await deps.engine.resolveActiveTransport();
+    const [pool] = await db.select().from(schema.storagePools).where(eq(schema.storagePools.id, ch.poolId)).limit(1);
+    const { transport } = await deps.engine.resolveActiveTransport(pool?.transportMode, pool?.processorNodeId);
     const res = await transport.probeChannel(bot, channel);
     if (res.ok) {
       await db.update(schema.telegramChannels).set({ lastVerifiedAt: Date.now() }).where(eq(schema.telegramChannels.id, ch.id));
@@ -3065,6 +3215,136 @@ export function createManagementApi(deps: ManagementApiDeps) {
       envelopeScheme: "pfk2:mlkem768-aes256gcm",
     });
     return c.json({ ok: true, kekVersion: nextVer, rotated, envelopeScheme: "pfk2:mlkem768-aes256gcm" });
+  });
+
+  // ==========================================================================
+  // 8B. STORAGE MIGRATIONS, RE-CHUNKING, REPLICATION REPAIR & INTEGRITY SCRUB
+  // ==========================================================================
+  api.post("/migrations/plan", async (c) => {
+    const principal = await requireAuth(c.req.raw);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    if (!requireAdminPerm(principal, "telegram:read")) return c.json({ error: "Forbidden" }, 403);
+    const parsed = createStorageMigrationSchema.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) return c.json({ error: parsed.error.issues[0]?.message ?? "Invalid migration plan payload" }, 400);
+    const plan = await migrations.planMigration(parsed.data);
+    return c.json({ plan });
+  });
+
+  api.get("/migrations", async (c) => {
+    const principal = await requireAuth(c.req.raw);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    if (!requireAdminPerm(principal, "telegram:read")) return c.json({ error: "Forbidden" }, 403);
+    const pg = parsePaginationParams((k) => c.req.query(k), { defaultPageSize: 20, maxPageSize: 100 });
+    const res = await migrations.listJobs({
+      page: pg.page,
+      pageSize: pg.pageSize,
+      status: c.req.query("status") ?? undefined,
+      kind: c.req.query("kind") ?? undefined,
+      bucket: c.req.query("bucket") ?? undefined,
+      search: c.req.query("search") ?? undefined,
+    });
+    return c.json(res);
+  });
+
+  api.post("/migrations", async (c) => {
+    const principal = await requireAuth(c.req.raw, true);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    if (!requireAdminPerm(principal, "telegram:manage")) return c.json({ error: "Forbidden" }, 403);
+    const parsed = createStorageMigrationSchema.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) return c.json({ error: parsed.error.issues[0]?.message ?? "Invalid migration job payload" }, 400);
+    const { job, plan } = await migrations.createJob(parsed.data, {
+      userId: principal.userId,
+      organizationId: principal.activeOrganizationId,
+    });
+    await logAudit(principal, "storage:migration_create", `${job.kind} ${job.bucketName}/${job.prefix}`, "ok", {
+      jobId: job.id,
+      eligibleObjects: job.totalObjects,
+      targetPoolId: job.targetPoolId,
+      targetChunkBytes: job.targetChunkBytes,
+      gcMode: job.gcMode,
+    });
+    return c.json({ job, plan }, 201);
+  });
+
+  api.get("/migrations/:id", async (c) => {
+    const principal = await requireAuth(c.req.raw);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    if (!requireAdminPerm(principal, "telegram:read")) return c.json({ error: "Forbidden" }, 403);
+    const job = await migrations.getJob(c.req.param("id"));
+    if (!job) return c.json({ error: "Migration job not found" }, 404);
+    return c.json({ job });
+  });
+
+  api.get("/migrations/:id/items", async (c) => {
+    const principal = await requireAuth(c.req.raw);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    if (!requireAdminPerm(principal, "telegram:read")) return c.json({ error: "Forbidden" }, 403);
+    const job = await migrations.getJob(c.req.param("id"));
+    if (!job) return c.json({ error: "Migration job not found" }, 404);
+    const pg = parsePaginationParams((k) => c.req.query(k), { defaultPageSize: 25, maxPageSize: 200 });
+    const res = await migrations.listJobItems(job.id, {
+      page: pg.page,
+      pageSize: pg.pageSize,
+      status: c.req.query("status") ?? undefined,
+      search: c.req.query("search") ?? undefined,
+    });
+    return c.json(res);
+  });
+
+  api.post("/migrations/:id/step", async (c) => {
+    const principal = await requireAuth(c.req.raw, true);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    if (!requireAdminPerm(principal, "telegram:manage")) return c.json({ error: "Forbidden" }, 403);
+    const body = (await c.req.json().catch(() => ({}))) as { maxItems?: number };
+    const maxItems = typeof body.maxItems === "number" && Number.isFinite(body.maxItems) ? body.maxItems : 5;
+    const res = await migrations.stepJob(c.req.param("id"), maxItems);
+    return c.json(res);
+  });
+
+  api.post("/migrations/:id/pause", async (c) => {
+    const principal = await requireAuth(c.req.raw, true);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    if (!requireAdminPerm(principal, "telegram:manage")) return c.json({ error: "Forbidden" }, 403);
+    const job = await migrations.pauseJob(c.req.param("id"));
+    await logAudit(principal, "storage:migration_pause", job.id, "ok");
+    return c.json({ job });
+  });
+
+  api.post("/migrations/:id/resume", async (c) => {
+    const principal = await requireAuth(c.req.raw, true);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    if (!requireAdminPerm(principal, "telegram:manage")) return c.json({ error: "Forbidden" }, 403);
+    const job = await migrations.resumeJob(c.req.param("id"));
+    await logAudit(principal, "storage:migration_resume", job.id, "ok");
+    return c.json({ job });
+  });
+
+  api.post("/migrations/:id/cancel", async (c) => {
+    const principal = await requireAuth(c.req.raw, true);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    if (!requireAdminPerm(principal, "telegram:manage")) return c.json({ error: "Forbidden" }, 403);
+    const job = await migrations.cancelJob(c.req.param("id"));
+    await logAudit(principal, "storage:migration_cancel", job.id, "warn");
+    return c.json({ job });
+  });
+
+  api.post("/migrations/:id/retry-failed", async (c) => {
+    const principal = await requireAuth(c.req.raw, true);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    if (!requireAdminPerm(principal, "telegram:manage")) return c.json({ error: "Forbidden" }, 403);
+    const job = await migrations.retryFailedItems(c.req.param("id"));
+    await logAudit(principal, "storage:migration_retry", job.id, "ok");
+    return c.json({ job });
+  });
+
+  api.delete("/migrations/:id", async (c) => {
+    const principal = await requireAuth(c.req.raw, true);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    if (!requireAdminPerm(principal, "telegram:manage")) return c.json({ error: "Forbidden" }, 403);
+    const jobId = c.req.param("id");
+    await migrations.deleteJob(jobId);
+    await logAudit(principal, "storage:migration_delete", jobId, "ok");
+    return c.json({ ok: true });
   });
 
   // ==========================================================================
