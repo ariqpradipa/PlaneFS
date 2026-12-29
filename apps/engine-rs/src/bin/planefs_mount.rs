@@ -231,23 +231,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     vfs_cfg.default_uid = args.uid.unwrap_or(cur_uid);
     vfs_cfg.default_gid = args.gid.unwrap_or(cur_gid);
     vfs_cfg.force_owner = args.uid.is_some() || args.gid.is_some();
-    vfs_cfg.dir_mode = args.dir_mode.unwrap_or_else(|| {
-        if args.read_only {
-            0o555
-        } else if args.allow_other {
-            0o777
-        } else {
-            0o755
-        }
+    vfs_cfg.dir_mode = args.dir_mode.unwrap_or(if args.read_only {
+        0o555
+    } else if args.allow_other {
+        0o777
+    } else {
+        0o755
     });
-    vfs_cfg.file_mode = args.file_mode.unwrap_or_else(|| {
-        if args.read_only {
-            0o444
-        } else if args.allow_other {
-            0o666
-        } else {
-            0o644
-        }
+    vfs_cfg.file_mode = args.file_mode.unwrap_or(if args.read_only {
+        0o444
+    } else if args.allow_other {
+        0o666
+    } else {
+        0o644
     });
     vfs_cfg.force_mode_bits =
         args.allow_other || args.dir_mode.is_some() || args.file_mode.is_some();
