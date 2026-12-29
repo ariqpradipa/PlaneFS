@@ -23,6 +23,7 @@ import {
   computeFullObjectCrc,
   computeS3Checksum,
   hexToBytes,
+  hmacSha256Bytes,
   md5Bytes,
   md5Hex,
   randomHex,
@@ -60,6 +61,7 @@ import {
   type StorageChannelInfo,
   TelegramFloodWaitError,
   type TelegramTransport,
+  type UploadedChunkReceipt,
 } from "../telegram/types.js";
 
 export interface MicroR2Adapter {
@@ -570,51 +572,86 @@ export class PlanefsStorageEngine {
     dekBytes: Uint8Array;
     tenantId: string;
     tenantKek: Uint8Array;
-  }): Promise<{ chunkHash: string; plaintextSize: number; storedSize: number; cipherSpec: string }> {
+    disableDedup?: boolean;
+  }): Promise<{
+    chunkHash: string;
+    plaintextSize: number;
+    storedSize: number;
+    cipherSpec: string;
+    chunkDek?: string;
+    chunkSalt?: string;
+  }> {
     const encrypt = params.bucket.encryptionEnabled;
-    const dedup = params.bucket.dedupEnabled;
+    const dedup = Boolean(params.bucket.dedupEnabled) && !params.disableDedup;
 
-    // Content-addressed chunk hash (convergent tenant-scoped HMAC when dedup enabled, else random-salted unique)
-    const chunkHash = dedup
-      ? await computeTenantDedupHash(params.tenantKek, params.plaintext)
-      : await sha256Hex(`${params.objectId}:${params.chunkIndex}:${randomHex(16)}:${params.plaintext.length}`);
+    // Content-addressed chunk hash (tenant+bucket-scoped HMAC when dedup enabled so PFENC1 bucketId AAD
+    // stays isolated per bucket, else random-salted unique hash)
+    let chunkHash: string;
+    let effectiveDekBytes = params.dekBytes;
+    let effectiveChunkDek: string | undefined;
+    let effectiveChunkSalt: string | undefined;
+    let aadObjectId = params.objectId;
+    let aadChunkIndex = params.chunkIndex;
 
-    // If dedup enabled and chunk already exists (or pending_gc), resurrect/increment ref_count without re-uploading!
     if (dedup) {
+      const tenantHash = await computeTenantDedupHash(params.tenantKek, params.plaintext);
+      chunkHash = await sha256Hex(`${params.bucket.id}:${tenantHash}`);
+      if (encrypt) {
+        // Convergent tenant+bucket-scoped DEK & deterministic AAD so deduplicated encrypted chunks
+        // decrypt cleanly across distinct objects & arbitrary chunk positions!
+        effectiveDekBytes = await hmacSha256Bytes(params.tenantKek, `pfenc1-dedup-dek:v1:${chunkHash}`);
+        effectiveChunkDek = await wrapKeyBytes(params.tenantKek, effectiveDekBytes, 1);
+        effectiveChunkSalt = `dedup:${chunkHash}`;
+        aadObjectId = effectiveChunkSalt;
+        aadChunkIndex = 0;
+      }
+
+      // Reuse ONLY when the chunk row is live AND has >= 1 physical Telegram replica (guards against orphans!)
       const [existing] = await this.db
         .select()
         .from(schema.chunks)
         .where(eq(schema.chunks.chunkHash, chunkHash))
         .limit(1);
       if (existing && existing.status !== "deleted") {
-        await this.db
-          .update(schema.chunks)
-          .set({
-            refCount: sql`${schema.chunks.refCount} + 1`,
-            status: "active",
-            gcAfterTs: null,
-          })
-          .where(eq(schema.chunks.chunkHash, chunkHash));
-        return {
-          chunkHash,
-          plaintextSize: existing.plaintextSize,
-          storedSize: existing.storedSize,
-          cipherSpec: existing.cipherSpec,
-        };
+        const [replica] = await this.db
+          .select({ id: schema.chunkReplicas.id })
+          .from(schema.chunkReplicas)
+          .where(eq(schema.chunkReplicas.chunkHash, chunkHash))
+          .limit(1);
+        if (replica) {
+          await this.db
+            .update(schema.chunks)
+            .set({
+              refCount: sql`${schema.chunks.refCount} + 1`,
+              status: "active",
+              gcAfterTs: null,
+            })
+            .where(eq(schema.chunks.chunkHash, chunkHash));
+          return {
+            chunkHash,
+            plaintextSize: existing.plaintextSize,
+            storedSize: existing.storedSize,
+            cipherSpec: existing.cipherSpec,
+            chunkDek: effectiveChunkDek,
+            chunkSalt: effectiveChunkSalt,
+          };
+        }
       }
+    } else {
+      chunkHash = await sha256Hex(`${params.objectId}:${params.chunkIndex}:${randomHex(16)}:${params.plaintext.length}`);
     }
 
     let payloadToStore: Uint8Array;
     let cipherSpec = "PLAINTEXT";
     if (encrypt) {
       const enc = await encryptChunkPfenc1(
-        params.dekBytes,
+        effectiveDekBytes,
         params.plaintext,
         {
           tenantId: params.tenantId,
           bucketId: params.bucket.id,
-          objectId: params.objectId,
-          chunkIndex: params.chunkIndex,
+          objectId: aadObjectId,
+          chunkIndex: aadChunkIndex,
         },
         PFENC1_FRAME_SIZE,
       );
@@ -625,6 +662,9 @@ export class PlanefsStorageEngine {
     }
 
     const { bots, channels, transport } = await this.resolvePoolContext(params.bucket);
+    if (bots.length === 0) {
+      throw new S3DomainError("ServiceUnavailable", "No enabled Telegram bots configured in storage pool", 503);
+    }
     const primaryChannels = channels.filter((c) => c.role === "primary");
     const replicaChannels = channels.filter((c) => c.role === "replica");
     if (primaryChannels.length === 0) {
@@ -641,23 +681,19 @@ export class PlanefsStorageEngine {
       }
     }
 
-    const now = Date.now();
-    await this.db.insert(schema.chunks).values({
-      chunkHash,
-      plaintextSize: params.plaintext.length,
-      storedSize: payloadToStore.length,
-      cipherSpec,
-      frameSize: PFENC1_FRAME_SIZE,
-      refCount: 1,
-      status: "active",
-      createdAt: now,
-    });
+    // Upload to Telegram FIRST before mutating DB so failed uploads NEVER leave orphan zero-replica chunks!
+    const uploadedReceipts: Array<{ channel: StorageChannelInfo; receipt: UploadedChunkReceipt }> = [];
+    const maxAttempts = Math.min(3, Math.max(1, bots.length));
 
     for (const channel of targetChannels) {
       let uploaded = false;
       let lastErr: unknown;
-      for (let attempt = 0; attempt < Math.min(3, Math.max(1, bots.length)); attempt++) {
-        const lease = await this.coordinator.acquireBot(bots);
+      const triedBotIds = new Set<string>();
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        const remainingBots = bots.filter((b) => !triedBotIds.has(b.id));
+        const candidateBots = remainingBots.length > 0 ? remainingBots : bots;
+        const lease = await this.coordinator.acquireBot(candidateBots);
+        triedBotIds.add(lease.bot.id);
         try {
           const receipt = await transport.uploadChunk({
             bot: lease.bot,
@@ -665,34 +701,8 @@ export class PlanefsStorageEngine {
             data: payloadToStore,
             obfuscatedFilename: `${randomHex(16)}.bin`,
           });
-          await this.db.insert(schema.chunkReplicas).values({
-            id: `rep_${randomHex(10)}`,
-            chunkHash,
-            channelId: channel.id,
-            messageId: receipt.messageId,
-            uploaderBotId: receipt.botId,
-            botFileId: receipt.botFileId,
-            fileUniqueId: receipt.fileUniqueId,
-            dcId: receipt.dcId ?? null,
-            cachedFilePath: receipt.cachedFilePath ?? null,
-            filePathExpiresAt: receipt.filePathExpiresAt ?? null,
-            createdAt: now,
-          });
-          await this.db
-            .update(schema.telegramChannels)
-            .set({
-              chunkCount: sql`${schema.telegramChannels.chunkCount} + 1`,
-              storedBytes: sql`${schema.telegramChannels.storedBytes} + ${payloadToStore.length}`,
-            })
-            .where(eq(schema.telegramChannels.id, channel.id));
-          await this.db
-            .update(schema.telegramBots)
-            .set({
-              totalBytesTransferred: sql`${schema.telegramBots.totalBytesTransferred} + ${payloadToStore.length}`,
-              lastHealthStatus: "healthy",
-            })
-            .where(eq(schema.telegramBots.id, lease.bot.id));
           lease.release(payloadToStore.length);
+          uploadedReceipts.push({ channel, receipt });
           uploaded = true;
           break;
         } catch (err) {
@@ -701,6 +711,10 @@ export class PlanefsStorageEngine {
           if (err instanceof TelegramFloodWaitError) {
             await lease.reportFloodWait(err.retryAfterSeconds);
             this.onMetricsEvent?.({ kind: "floodwait", bytes: 0, bucket: params.bucket.name });
+            continue;
+          }
+          // Fail over to another bot in the pool on transient errors when multiple bots exist
+          if (attempt + 1 < maxAttempts) {
             continue;
           }
           throw err;
@@ -714,12 +728,71 @@ export class PlanefsStorageEngine {
       }
     }
 
+    const now = Date.now();
+    // Upsert cleanly so re-uploading a previously GC-deleted dedup chunk_hash never fails with UNIQUE constraint!
+    await this.db
+      .insert(schema.chunks)
+      .values({
+        chunkHash,
+        plaintextSize: params.plaintext.length,
+        storedSize: payloadToStore.length,
+        cipherSpec,
+        frameSize: PFENC1_FRAME_SIZE,
+        refCount: 1,
+        status: "active",
+        createdAt: now,
+      })
+      .onConflictDoUpdate({
+        target: schema.chunks.chunkHash,
+        set: {
+          plaintextSize: params.plaintext.length,
+          storedSize: payloadToStore.length,
+          cipherSpec,
+          frameSize: PFENC1_FRAME_SIZE,
+          refCount: sql`CASE WHEN ${schema.chunks.status} = 'deleted' THEN 1 ELSE ${schema.chunks.refCount} + 1 END`,
+          status: "active",
+          gcAfterTs: null,
+        },
+      });
+
+    for (const { channel, receipt } of uploadedReceipts) {
+      await this.db.insert(schema.chunkReplicas).values({
+        id: `rep_${randomHex(10)}`,
+        chunkHash,
+        channelId: channel.id,
+        messageId: receipt.messageId,
+        uploaderBotId: receipt.botId,
+        botFileId: receipt.botFileId,
+        fileUniqueId: receipt.fileUniqueId,
+        dcId: receipt.dcId ?? null,
+        cachedFilePath: receipt.cachedFilePath ?? null,
+        filePathExpiresAt: receipt.filePathExpiresAt ?? null,
+        createdAt: now,
+      });
+      await this.db
+        .update(schema.telegramChannels)
+        .set({
+          chunkCount: sql`${schema.telegramChannels.chunkCount} + 1`,
+          storedBytes: sql`${schema.telegramChannels.storedBytes} + ${payloadToStore.length}`,
+        })
+        .where(eq(schema.telegramChannels.id, channel.id));
+      await this.db
+        .update(schema.telegramBots)
+        .set({
+          totalBytesTransferred: sql`${schema.telegramBots.totalBytesTransferred} + ${payloadToStore.length}`,
+          lastHealthStatus: "healthy",
+        })
+        .where(eq(schema.telegramBots.id, receipt.botId));
+    }
+
     this.onMetricsEvent?.({ kind: "put", bytes: payloadToStore.length, bucket: params.bucket.name });
     return {
       chunkHash,
       plaintextSize: params.plaintext.length,
       storedSize: payloadToStore.length,
       cipherSpec,
+      chunkDek: effectiveChunkDek,
+      chunkSalt: effectiveChunkSalt,
     };
   }
 
@@ -1125,31 +1198,40 @@ export class PlanefsStorageEngine {
       const maxChunk = Math.max(64 * 1024, effectiveChunkBytes);
       let offset = 0;
       let chunkIndex = 0;
-      while (offset < input.body.length) {
-        const end = Math.min(offset + maxChunk, input.body.length);
-        const slice = input.body.subarray(offset, end);
-        const uploaded = await this.uploadSingleChunkToTelegram({
-          bucket: input.bucket,
-          objectId: versionId,
-          chunkIndex,
-          plaintext: slice,
-          dekBytes,
-          tenantId,
-          tenantKek: tkek,
-        });
-        uploadedChunkLinks.push({
-          partNumber: 1,
-          chunkIndex,
-          chunkHash: uploaded.chunkHash,
-          chunkSliceOffset: 0,
-          chunkSliceLength: slice.length,
-          logicalOffset: offset,
-          logicalLength: slice.length,
-          chunkDek: wrappedDek,
-          chunkSalt: versionId,
-        });
-        offset = end;
-        chunkIndex++;
+      try {
+        while (offset < input.body.length) {
+          const end = Math.min(offset + maxChunk, input.body.length);
+          const slice = input.body.subarray(offset, end);
+          const uploaded = await this.uploadSingleChunkToTelegram({
+            bucket: input.bucket,
+            objectId: versionId,
+            chunkIndex,
+            plaintext: slice,
+            dekBytes,
+            tenantId,
+            tenantKek: tkek,
+            disableDedup: Boolean(input.sseCustomerKey),
+          });
+          uploadedChunkLinks.push({
+            partNumber: 1,
+            chunkIndex,
+            chunkHash: uploaded.chunkHash,
+            chunkSliceOffset: 0,
+            chunkSliceLength: slice.length,
+            logicalOffset: offset,
+            logicalLength: slice.length,
+            chunkDek: uploaded.chunkDek ?? wrappedDek,
+            chunkSalt: uploaded.chunkSalt ?? versionId,
+          });
+          offset = end;
+          chunkIndex++;
+        }
+      } catch (err) {
+        if (uploadedChunkLinks.length > 0) {
+          await this.decrementChunkRefs(uploadedChunkLinks.map((c) => c.chunkHash));
+        }
+        await this.releaseQuota(ownerType, ownerId, input.body.length);
+        throw err;
       }
     }
 
@@ -1426,6 +1508,7 @@ export class PlanefsStorageEngine {
           dekBytes,
           tenantId,
           tenantKek: tkek,
+          disableDedup: Boolean(input.sseCustomerKey),
         }),
       ]);
 
@@ -1439,8 +1522,8 @@ export class PlanefsStorageEngine {
         chunkSliceLength: chunkPlaintext.length,
         logicalOffset: totalBytes,
         logicalLength: chunkPlaintext.length,
-        chunkDek: wrappedDek,
-        chunkSalt: versionId,
+        chunkDek: uploaded.chunkDek ?? wrappedDek,
+        chunkSalt: uploaded.chunkSalt ?? versionId,
       });
       totalBytes += chunkPlaintext.length;
       chunkIndex++;
@@ -1861,14 +1944,16 @@ export class PlanefsStorageEngine {
             }
             dekB64 = cached;
           }
+          const aadObjectId = item.row.link.chunkSalt ?? v.versionId;
+          const aadChunkIndex = aadObjectId.startsWith("dedup:") ? 0 : item.row.link.chunkIndex;
           engineChunks.push({
             replicas: mappedReps,
             cipher_spec: item.row.chunk.cipherSpec,
             dek_b64: item.row.chunk.cipherSpec === "PFENC1-AES256GCM" ? dekB64 : undefined,
             tenant_id: tenantId,
             bucket_id: params.bucket.id,
-            object_id: item.row.link.chunkSalt ?? v.versionId,
-            chunk_index: item.row.link.chunkIndex,
+            object_id: aadObjectId,
+            chunk_index: aadChunkIndex,
             plaintext_size: item.row.chunk.plaintextSize,
             slice_start: item.sliceStart,
             slice_end_inclusive: item.sliceEndInclusive,
@@ -1917,13 +2002,15 @@ export class PlanefsStorageEngine {
 
       const p = (async () => {
         const chunkDek = await resolveChunkDek(link.chunkDek);
+        const aadObjectId = link.chunkSalt ?? v.versionId;
+        const aadChunkIndex = aadObjectId.startsWith("dedup:") ? 0 : link.chunkIndex;
         const { bytes } = await engine.readStoredChunkBytes({
           bucket: params.bucket,
           chunk: item.row.chunk,
           dekBytes: chunkDek,
           tenantId,
-          objectId: link.chunkSalt ?? v.versionId,
-          chunkIndex: link.chunkIndex,
+          objectId: aadObjectId,
+          chunkIndex: aadChunkIndex,
           sliceStart: item.sliceStart,
           sliceEndInclusive: item.sliceEndInclusive,
           pinInMicroR2: isMediaBoundaryChunk,
@@ -2689,8 +2776,8 @@ export class PlanefsStorageEngine {
               chunkSliceLength: slice.length,
               logicalOffset: seg.start + localOff,
               logicalLength: slice.length,
-              chunkDek: wrappedDek,
-              chunkSalt: versionId,
+              chunkDek: uploaded.chunkDek ?? wrappedDek,
+              chunkSalt: uploaded.chunkSalt ?? versionId,
               reused: false,
             });
             uploadedChunks++;
@@ -2722,8 +2809,8 @@ export class PlanefsStorageEngine {
               chunkSliceLength: take,
               logicalOffset: pos,
               logicalLength: take,
-              chunkDek: wrappedDek,
-              chunkSalt: versionId,
+              chunkDek: uploaded.chunkDek ?? wrappedDek,
+              chunkSalt: uploaded.chunkSalt ?? versionId,
               reused: false,
             });
             uploadedChunks++;
@@ -2947,31 +3034,39 @@ export class PlanefsStorageEngine {
     const insertedChunks: Array<typeof schema.multipartPartChunks.$inferInsert> = [];
 
     if (params.body.length > 0) {
-      while (offset < params.body.length) {
-        const end = Math.min(offset + maxChunk, params.body.length);
-        const slice = params.body.subarray(offset, end);
-        const uploaded = await this.uploadSingleChunkToTelegram({
-          bucket: params.bucket,
-          objectId: partSalt,
-          chunkIndex,
-          plaintext: slice,
-          dekBytes,
-          tenantId,
-          tenantKek: tkek,
-        });
-        insertedChunks.push({
-          uploadId: params.uploadId,
-          partNumber: params.partNumber,
-          chunkIndex,
-          chunkHash: uploaded.chunkHash,
-          chunkSliceOffset: 0,
-          chunkSliceLength: slice.length,
-          partOffset: offset,
-          chunkDek: upload.wrappedDek,
-          chunkSalt: partSalt,
-        });
-        offset = end;
-        chunkIndex++;
+      try {
+        while (offset < params.body.length) {
+          const end = Math.min(offset + maxChunk, params.body.length);
+          const slice = params.body.subarray(offset, end);
+          const uploaded = await this.uploadSingleChunkToTelegram({
+            bucket: params.bucket,
+            objectId: partSalt,
+            chunkIndex,
+            plaintext: slice,
+            dekBytes,
+            tenantId,
+            tenantKek: tkek,
+            disableDedup: Boolean(params.sseCustomerKey),
+          });
+          insertedChunks.push({
+            uploadId: params.uploadId,
+            partNumber: params.partNumber,
+            chunkIndex,
+            chunkHash: uploaded.chunkHash,
+            chunkSliceOffset: 0,
+            chunkSliceLength: slice.length,
+            partOffset: offset,
+            chunkDek: uploaded.chunkDek ?? upload.wrappedDek,
+            chunkSalt: uploaded.chunkSalt ?? partSalt,
+          });
+          offset = end;
+          chunkIndex++;
+        }
+      } catch (err) {
+        if (insertedChunks.length > 0) {
+          await this.decrementChunkRefs(insertedChunks.map((c) => c.chunkHash));
+        }
+        throw err;
       }
     }
 

@@ -37,8 +37,10 @@ server {
     proxy_read_timeout    3600s;
     send_timeout          3600s;
 
-    # Preserve exact URI encoding for S3 keys & WebDAV paths (no double-decoding!)
+    # Preserve exact URI encoding & double slashes for S3 SigV4 keys & WebDAV paths (no collapse/double-decoding!)
     ignore_invalid_headers off;
+    merge_slashes off;
+    chunked_transfer_encoding on;
 
     location / {
         proxy_pass http://planefs_backend;
@@ -48,7 +50,8 @@ server {
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header Connection        "";
 
-        # Preserve WebDAV Destination & Expect headers cleanly
+        # Preserve WebDAV Destination & S3 headers cleanly (Nginx handles Expect: 100-continue hop-by-hop;
+        # PlaneFS SigV4 automatically accepts proxy-stripped `expect` in SignedHeaders).
         proxy_pass_request_headers on;
     }
 }

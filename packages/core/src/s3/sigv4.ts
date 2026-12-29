@@ -88,7 +88,11 @@ export function extractCanonicalUri(rawUrl: string): string {
     .join("/");
 }
 
-export function extractCanonicalQueryString(rawUrl: string, excludeSignature = false): string {
+export function extractCanonicalQueryString(
+  rawUrl: string,
+  excludeSignature = false,
+  plusAsSpace = false,
+): string {
   const qIdx = rawUrl.indexOf("?");
   if (qIdx < 0) return "";
   const rawQuery = rawUrl.slice(qIdx + 1);
@@ -103,12 +107,12 @@ export function extractCanonicalQueryString(rawUrl: string, excludeSignature = f
     let decK = rawK;
     let decV = rawV;
     try {
-      decK = decodeURIComponent(rawK.replace(/\+/g, " "));
+      decK = decodeURIComponent(plusAsSpace ? rawK.replace(/\+/g, " ") : rawK);
     } catch {
       // keep raw
     }
     try {
-      decV = decodeURIComponent(rawV.replace(/\+/g, " "));
+      decV = decodeURIComponent(plusAsSpace ? rawV.replace(/\+/g, " ") : rawV);
     } catch {
       // keep raw
     }
@@ -126,6 +130,12 @@ export function extractCanonicalQueryString(rawUrl: string, excludeSignature = f
   });
 
   return pairs.map(([k, v]) => `${k}=${v}`).join("&");
+}
+
+function formatAmzDateUtc(tsMs: number): string {
+  const d = new Date(tsMs);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}T${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}Z`;
 }
 
 function parseAmzDateMs(amzDate: string): number | null {
@@ -158,7 +168,17 @@ export function parseSigV4Request(req: Request): ParsedSigV4 | null {
     const credParts = cred.split("/");
     if (credParts.length !== 5 || credParts[4] !== "aws4_request") return null;
 
-    const amzDate = req.headers.get("x-amz-date") ?? "";
+    // AWS SigV4 allows timestamp via X-Amz-Date OR standard RFC 7231 HTTP Date header
+    let amzDate = req.headers.get("x-amz-date")?.trim() ?? "";
+    if (!amzDate) {
+      const httpDate = req.headers.get("date")?.trim();
+      if (httpDate) {
+        const parsedHttpTs = Date.parse(httpDate);
+        if (!Number.isNaN(parsedHttpTs)) {
+          amzDate = formatAmzDateUtc(parsedHttpTs);
+        }
+      }
+    }
     const payloadHash = req.headers.get("x-amz-content-sha256") ?? "UNSIGNED-PAYLOAD";
 
     return {
@@ -218,7 +238,14 @@ export async function deriveSigV4SigningKey(
   return await hmacSha256Bytes(kService, "aws4_request");
 }
 
-function getCanonicalHeaderValue(req: Request, headerName: string): string {
+function getCanonicalHeaderValue(
+  req: Request,
+  headerName: string,
+  overrides?: Record<string, string>,
+): string {
+  if (overrides && Object.prototype.hasOwnProperty.call(overrides, headerName)) {
+    return overrides[headerName]!;
+  }
   if (headerName === "host") {
     const h = req.headers.get("host");
     if (h) return h.trim();
@@ -227,6 +254,71 @@ function getCanonicalHeaderValue(req: Request, headerName: string): string {
   }
   const val = req.headers.get(headerName) ?? "";
   return val.trim().replace(/\s+/g, " ");
+}
+
+function buildProxyHeaderOverrideCandidates(req: Request, signedHeaders: string[]): Array<Record<string, string>> {
+  const signedSet = new Set(signedHeaders);
+
+  // 1. Hop-by-hop `Expect: 100-continue` is stripped by Nginx, Caddy, Cloudflare, and Envoy
+  //    even when `rclone` / `aws-sdk-go` / `restic` / `minio-mc` sign `expect` in SignedHeaders!
+  const expectVals: Array<string | undefined> = [undefined];
+  if (signedSet.has("expect") && req.headers.get("expect") === null) {
+    expectVals.push("100-continue");
+  }
+
+  // 2. Proxies (HTTP/2 -> HTTP/1.1, Nginx, Cloudflare) may strip `Content-Length: 0` on empty requests
+  //    or convert Content-Length to Transfer-Encoding: chunked while preserving x-amz-decoded-content-length.
+  const contentLenVals: Array<string | undefined> = [undefined];
+  if (signedSet.has("content-length") && req.headers.get("content-length") === null) {
+    contentLenVals.push("0");
+    const decodedLen = req.headers.get("x-amz-decoded-content-length")?.trim();
+    if (decodedLen && decodedLen !== "0") {
+      contentLenVals.push(decodedLen);
+    }
+  }
+
+  // 3. Reverse proxies may strip/append default ports (:443 / :80) or rewrite Host while setting X-Forwarded-Host.
+  const hostVals: Array<string | undefined> = [undefined];
+  if (signedSet.has("host")) {
+    const primaryHost = (req.headers.get("host")?.trim() || new URL(req.url).host).trim();
+    const seen = new Set<string>([primaryHost]);
+    const pushHost = (candidate: string | null | undefined) => {
+      const c = candidate?.trim();
+      if (c && !seen.has(c) && hostVals.length < 4) {
+        seen.add(c);
+        hostVals.push(c);
+      }
+    };
+    const proto = (req.headers.get("x-forwarded-proto")?.split(",")[0]?.trim() || new URL(req.url).protocol.replace(":", "")).toLowerCase();
+    if (primaryHost.endsWith(":443") || primaryHost.endsWith(":80")) {
+      pushHost(primaryHost.replace(/:(?:443|80)$/, ""));
+    } else if (!primaryHost.includes(":")) {
+      pushHost(`${primaryHost}:${proto === "http" ? "80" : "443"}`);
+    }
+    const xfHost = req.headers.get("x-forwarded-host")?.split(",")[0]?.trim();
+    if (xfHost) {
+      pushHost(xfHost);
+      if (xfHost.endsWith(":443") || xfHost.endsWith(":80")) {
+        pushHost(xfHost.replace(/:(?:443|80)$/, ""));
+      }
+    }
+  }
+
+  const combos: Array<Record<string, string>> = [];
+  for (const h of hostVals) {
+    for (const e of expectVals) {
+      for (const cl of contentLenVals) {
+        if (h === undefined && e === undefined && cl === undefined) continue;
+        const ov: Record<string, string> = {};
+        if (h !== undefined) ov.host = h;
+        if (e !== undefined) ov.expect = e;
+        if (cl !== undefined) ov["content-length"] = cl;
+        combos.push(ov);
+        if (combos.length >= 12) return combos;
+      }
+    }
+  }
+  return combos;
 }
 
 export interface SigV4VerifyResult {
@@ -271,43 +363,70 @@ export async function verifySigV4Request(
     }
   }
 
+  const methodUpper = req.method.toUpperCase();
   const canonicalUri = extractCanonicalUri(req.url);
-  const canonicalQuery = extractCanonicalQueryString(req.url, parsed.kind === "presigned");
-
-  const canonicalHeaders = parsed.signedHeaders
-    .map((h) => `${h}:${getCanonicalHeaderValue(req, h)}\n`)
-    .join("");
+  const canonicalQuery = extractCanonicalQueryString(req.url, parsed.kind === "presigned", false);
   const signedHeadersStr = parsed.signedHeaders.join(";");
-
-  const canonicalRequest = [
-    req.method.toUpperCase(),
-    canonicalUri,
-    canonicalQuery,
-    canonicalHeaders,
-    signedHeadersStr,
-    parsed.payloadHash,
-  ].join("\n");
-
   const credentialScope = `${parsed.dateStamp}/${parsed.region}/${parsed.service}/aws4_request`;
-  const stringToSign = [
-    "AWS4-HMAC-SHA256",
-    parsed.amzDate,
-    credentialScope,
-    await sha256Hex(canonicalRequest),
-  ].join("\n");
-
   const signingKey = await deriveSigV4SigningKey(secretAccessKey, parsed.dateStamp, parsed.region, parsed.service);
-  const expectedSig = await hmacSha256Hex(signingKey, stringToSign);
 
-  if (!timingSafeEqualString(expectedSig, parsed.signature)) {
-    return {
-      valid: false,
-      errorCode: "SignatureDoesNotMatch",
-      errorMessage: "The request signature we calculated does not match the signature you provided.",
-    };
+  const checkCandidate = async (queryStr: string, overrides?: Record<string, string>): Promise<boolean> => {
+    const canonicalHeaders = parsed.signedHeaders
+      .map((h) => `${h}:${getCanonicalHeaderValue(req, h, overrides)}\n`)
+      .join("");
+    const canonicalRequest = [
+      methodUpper,
+      canonicalUri,
+      queryStr,
+      canonicalHeaders,
+      signedHeadersStr,
+      parsed.payloadHash,
+    ].join("\n");
+    const stringToSign = [
+      "AWS4-HMAC-SHA256",
+      parsed.amzDate,
+      credentialScope,
+      await sha256Hex(canonicalRequest),
+    ].join("\n");
+    const expectedSig = await hmacSha256Hex(signingKey, stringToSign);
+    return timingSafeEqualString(expectedSig, parsed.signature);
+  };
+
+  // Fast path: exact literal headers & strict RFC 3986 query canonicalization
+  if (await checkCandidate(canonicalQuery)) {
+    return { valid: true, signingKey, credentialScope };
   }
 
-  return { valid: true, signingKey, credentialScope };
+  // Proxy-resilient fallback: handle hop-by-hop stripped headers (Expect: 100-continue, Content-Length: 0,
+  // Host default port / X-Forwarded-Host) without weakening HMAC-SHA256 cryptographic verification!
+  const headerOverrides = buildProxyHeaderOverrideCandidates(req, parsed.signedHeaders);
+  for (const ov of headerOverrides) {
+    if (await checkCandidate(canonicalQuery, ov)) {
+      return { valid: true, signingKey, credentialScope };
+    }
+  }
+
+  // Legacy form-encoded `+` as space fallback ONLY when raw query contains literal `+`
+  const qIdx = req.url.indexOf("?");
+  if (qIdx >= 0 && req.url.slice(qIdx + 1).includes("+")) {
+    const legacyQuery = extractCanonicalQueryString(req.url, parsed.kind === "presigned", true);
+    if (legacyQuery !== canonicalQuery) {
+      if (await checkCandidate(legacyQuery)) {
+        return { valid: true, signingKey, credentialScope };
+      }
+      for (const ov of headerOverrides) {
+        if (await checkCandidate(legacyQuery, ov)) {
+          return { valid: true, signingKey, credentialScope };
+        }
+      }
+    }
+  }
+
+  return {
+    valid: false,
+    errorCode: "SignatureDoesNotMatch",
+    errorMessage: "The request signature we calculated does not match the signature you provided.",
+  };
 }
 
 // Generate an AWS SigV4 Presigned URL (used by Console UI downloads, previews, and browser multipart PUTs!)
