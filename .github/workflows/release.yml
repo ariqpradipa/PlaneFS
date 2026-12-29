@@ -299,7 +299,7 @@ jobs:
           path: ${{ runner.temp }}/planefs-tbapi-cache
           key: telegram-bot-api-static-v1-${{ matrix.target_label }}-${{ steps.meta.outputs.sha }}
 
-      - name: Reuse matching static binary from latest GitHub Release (if Actions cache expired)
+      - name: Reuse matching static binary from recent GitHub Releases (if Actions cache expired)
         id: reuse-release
         if: steps.cache-tbapi.outputs.cache-hit != 'true'
         shell: bash
@@ -308,26 +308,38 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          echo "reused=false" >> "$GITHUB_OUTPUT"
-          LATEST_TAG="$(gh release view --json tagName -q '.tagName' 2>/dev/null || true)"
-          if [[ -z "$LATEST_TAG" ]]; then
-            exit 0
-          fi
-          ASSET="planefs-telegram-bot-api-${LATEST_TAG}-${{ matrix.target_label }}.tar.gz"
+          REUSED="false"
           TMP_DL="$(mktemp -d)"
           trap 'rm -rf "$TMP_DL"' EXIT
-          if gh release download "${LATEST_TAG}" -p "${ASSET}" -D "${TMP_DL}" 2>/dev/null; then
-            tar -xzf "${TMP_DL}/${ASSET}" -C "${TMP_DL}"
-            BUNDLE="${TMP_DL}/planefs-telegram-bot-api-${LATEST_TAG}-${{ matrix.target_label }}"
-            if [[ -x "${BUNDLE}/bin/telegram-bot-api" && -f "${BUNDLE}/VERSION" ]] \
-              && grep -qx "upstream_commit=${{ steps.meta.outputs.sha }}" "${BUNDLE}/VERSION"; then
-              mkdir -p "${{ runner.temp }}/planefs-tbapi-cache"
-              install -m 0755 "${BUNDLE}/bin/telegram-bot-api" "${{ runner.temp }}/planefs-tbapi-cache/telegram-bot-api"
-              cp "${BUNDLE}/LICENSE_1_0.txt" "${{ runner.temp }}/planefs-tbapi-cache/LICENSE_1_0.txt"
-              echo "reused=true" >> "$GITHUB_OUTPUT"
-              echo "Reused matching static binary (${{ steps.meta.outputs.sha }}) from release ${LATEST_TAG}!"
+
+          TAGS="$(gh release list --exclude-drafts --limit 5 --json tagName -q '.[].tagName' 2>/dev/null || true)"
+          for REL_TAG in $TAGS; do
+            ASSET="planefs-telegram-bot-api-${REL_TAG}-${{ matrix.target_label }}.tar.gz"
+            rm -rf "${TMP_DL:?}"/*
+            if gh release download "${REL_TAG}" -p "${ASSET}" -D "${TMP_DL}" 2>/dev/null; then
+              if gh release download "${REL_TAG}" -p "SHA256SUMS.txt" -D "${TMP_DL}" 2>/dev/null; then
+                EXPECTED="$(awk -v a="${ASSET}" '$2 == a || $2 == ("*" a) { print $1; exit }' "${TMP_DL}/SHA256SUMS.txt")"
+                ACTUAL="$(sha256sum "${TMP_DL}/${ASSET}" | awk '{print $1}')"
+                if [[ -n "$EXPECTED" && "$EXPECTED" != "$ACTUAL" ]]; then
+                  echo "SHA-256 mismatch on ${REL_TAG}/${ASSET}; skipping."
+                  continue
+                fi
+              fi
+              tar -xzf "${TMP_DL}/${ASSET}" -C "${TMP_DL}"
+              BUNDLE="${TMP_DL}/planefs-telegram-bot-api-${REL_TAG}-${{ matrix.target_label }}"
+              if [[ -x "${BUNDLE}/bin/telegram-bot-api" && -f "${BUNDLE}/VERSION" ]] \
+                && grep -qx "upstream_commit=${{ steps.meta.outputs.sha }}" "${BUNDLE}/VERSION"; then
+                mkdir -p "${{ runner.temp }}/planefs-tbapi-cache"
+                install -m 0755 "${BUNDLE}/bin/telegram-bot-api" "${{ runner.temp }}/planefs-tbapi-cache/telegram-bot-api"
+                cp "${BUNDLE}/LICENSE_1_0.txt" "${{ runner.temp }}/planefs-tbapi-cache/LICENSE_1_0.txt"
+                REUSED="true"
+                echo "Reused SHA-256 verified static binary (${{ steps.meta.outputs.sha }}) from release ${REL_TAG}!"
+                break
+              fi
             fi
-          fi
+          done
+
+          echo "reused=${REUSED}" >> "$GITHUB_OUTPUT"
 
       - name: Compile 100% static musl telegram-bot-api inside Alpine 3.21
         if: steps.cache-tbapi.outputs.cache-hit != 'true' && steps.reuse-release.outputs.reused != 'true'
