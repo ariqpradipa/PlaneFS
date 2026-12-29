@@ -111,12 +111,10 @@ curl -fsSL https://raw.githubusercontent.com/ariqpradipa/PlaneFS/main/deploy/sys
   --chunk-size-mb 64
 ```
 
-How `install.sh --local-bot-api` provisions `telegram-bot-api` automatically per OS:
-1. **Alpine Linux (OpenRC):** Installs the official native `apk add telegram-bot-api` package + `/etc/init.d/planefs-local-bot-api`.
-2. **Existing binary in `$PATH` / `/usr/local/bin/telegram-bot-api` (e.g., Arch AUR `yay -S telegram-bot-api`):** Uses it directly under hardened `planefs-local-bot-api.service` (`User=planefs`, bound strictly to `127.0.0.1:8081`).
-3. **Debian / Ubuntu / Fedora / RHEL / openSUSE:**
-   - If `podman` or `docker` is installed: deploys a hardened loopback-only `planefs-local-bot-api.service` container unit running under host `planefs:planefs` UID:GID sharing `/var/lib/planefs/telegram-bot-api` (5-second setup, zero C++ compile).
-   - Or pass **`--build-local-bot-api`** to compile official `tdlib/telegram-bot-api` natively from source via CMake into `/usr/local/bin/telegram-bot-api` (recommended on VMs with ≥ 4 GB RAM).
+How `install.sh --local-bot-api` provisions `telegram-bot-api` automatically per OS (**zero Docker, zero Podman, zero compiling on the VPS!**):
+1. **Debian / Ubuntu / Arch / Fedora / RHEL / openSUSE (Default Pre-Built Release):** Downloads **`planefs-telegram-bot-api-<tag>-linux-<arch>.tar.gz`** (`x86_64` & `aarch64`, 100% statically linked musl ELF binary with zero shared-library dependencies) from GitHub Releases, verifies its SHA-256 against `SHA256SUMS.txt`, installs `/usr/local/bin/telegram-bot-api`, and runs hardened native `planefs-local-bot-api.service` (`User=planefs`, bound strictly to `127.0.0.1:8081`).
+2. **Alpine Linux (OpenRC):** Installs the official native `apk add telegram-bot-api` package + `/etc/init.d/planefs-local-bot-api`.
+3. **Opt-In Local Source Build / Older Release Fallback:** Pass **`--build-local-bot-api`** if you prefer compiling `tdlib/telegram-bot-api` locally via CMake, or if pinning an older pre-static release tag, `install.sh` gracefully falls back to an existing `/usr/local/bin/telegram-bot-api` binary or a Podman/Docker loopback container unit (`aiogram/telegram-bot-api:latest`). *(Full Docker Compose `--profile local-bot-api` deployments remain 100% supported as well.)*
 4. **Automatic Disk Cache Pruning:** `install.sh` automatically enables `planefs-local-bot-api-gc.timer` (hourly prune of downloaded `--local` media cache files older than 6 hours so streaming multi-hundred-GB libraries never fills your VPS disk).
 
 #### Declarative NixOS (`deploy/systemd/nixos/module.nix`)

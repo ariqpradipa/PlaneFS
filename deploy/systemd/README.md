@@ -59,7 +59,7 @@ curl -fsSL https://raw.githubusercontent.com/ariqpradipa/PlaneFS/main/deploy/sys
   --local-bot-api --tg-api-id 12345678 --tg-api-hash your_32_char_api_hash --chunk-size-mb 64
 ```
 
-*(Alpine uses official `apk add telegram-bot-api`; NixOS uses `enableLocalBotApi = true;` with `pkgs.telegram-bot-api`; Debian/Ubuntu/RHEL auto-use an existing binary, Podman/Docker loopback unit, or opt-in `--build-local-bot-api`. Full walkthrough in **[`docs/local-bot-api.md`](../../docs/local-bot-api.md)**.)*
+*(Downloads a **SHA-256 verified 100% static pre-built `telegram-bot-api` binary** from GitHub Releases on Debian/Ubuntu/Arch/Fedora/RHEL/openSUSE — **zero Docker, zero Podman, zero compiling on the VPS!** Alpine uses official `apk add telegram-bot-api`; NixOS uses `enableLocalBotApi = true;` with `pkgs.telegram-bot-api`; opt-in `--build-local-bot-api` and Docker Compose `--profile local-bot-api` remain fully supported. Full walkthrough in **[`docs/local-bot-api.md`](../../docs/local-bot-api.md)**.)*
 
 ### Upgrade, Pin a Release Version, or Opt-In Local Source Build
 

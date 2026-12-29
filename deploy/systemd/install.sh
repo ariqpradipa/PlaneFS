@@ -100,8 +100,9 @@ Options:
   --data-dir <path>              Persistent data/WAL root (default: /var/lib/planefs)
   --local-bot-api                Enable Local Telegram Bot API Server (--local on 127.0.0.1:8081)
                                    Unlocks 64–512 MiB chunks (up to 2,000 MiB) & direct disk reads!
-                                   Uses native package on Alpine, existing binary if present,
-                                   Podman/Docker lightweight unit fallback, or --build-local-bot-api.
+                                   Downloads SHA-256 verified pre-built static binary from GitHub Releases
+                                   (zero Docker, zero Podman, zero compiling on the VM!), uses native apk
+                                   on Alpine, or falls back to --build-local-bot-api / Podman / Docker.
   --tg-api-id <id>               Telegram API ID from https://my.telegram.org (with --local-bot-api)
   --tg-api-hash <hash>           Telegram API Hash from https://my.telegram.org (with --local-bot-api)
   --chunk-size-mb <16..512>      Chunk size in MiB when --local-bot-api is enabled (default: 64)
@@ -562,6 +563,7 @@ install_prebuilt_release() {
   fi
   local server_asset="planefs-server-${RESOLVED_VERSION}-${server_suffix}.tar.gz"
   local rust_asset="planefs-rust-${RESOLVED_VERSION}-linux-${ARCH}.tar.gz"
+  local tbapi_asset="planefs-telegram-bot-api-${RESOLVED_VERSION}-linux-${ARCH}.tar.gz"
   local base_url="https://github.com/${GH_REPO}/releases/download/${RESOLVED_VERSION}"
 
   if [[ "$DRY_RUN" -eq 1 ]]; then
@@ -572,6 +574,11 @@ install_prebuilt_release() {
     if [[ "$PROFILE" == "fullstack" ]]; then
       echo "[dry-run] download & SHA-256 verify ${base_url}/${rust_asset}"
       echo "[dry-run] atomic install /usr/local/bin/planefs-{engine,gateway,mount,sync-smb}"
+    fi
+    if [[ "$LOCAL_BOT_API" -eq 1 && "$BUILD_LOCAL_BOT_API" -eq 0 && "$DISTRO" != "alpine" ]]; then
+      echo "[dry-run] download & SHA-256 verify ${base_url}/${tbapi_asset}"
+      echo "[dry-run] atomic install /usr/local/bin/telegram-bot-api (pre-built static binary — zero Docker/Podman)"
+      LOCAL_BOT_API_MODE="native"
     fi
     BUNDLE_SYSTEMD_DIR="${LOCAL_SCRIPT_DIR:-<release-bundle>/deploy/systemd}"
     BUNDLE_SMB_TEMPLATE="<release-bundle>/deploy/docker/smb/smb.conf.template"
@@ -627,6 +634,29 @@ install_prebuilt_release() {
     atomic_install_bin "${rust_bin_dir}/planefs-gateway" "/usr/local/bin/planefs-gateway"
     atomic_install_bin "${rust_bin_dir}/planefs-mount" "/usr/local/bin/planefs-mount"
     atomic_install_bin "${server_bundle}/deploy/docker/smb/sync-smb.py" "/usr/local/bin/planefs-sync-smb"
+  fi
+
+  if [[ "$LOCAL_BOT_API" -eq 1 && "$BUILD_LOCAL_BOT_API" -eq 0 && "$DISTRO" != "alpine" ]]; then
+    if grep -qE "[[:space:]]\*?${tbapi_asset}\$" "${dl_dir}/SHA256SUMS.txt"; then
+      log "Downloading pre-built static Local Telegram Bot API Server (${tbapi_asset})..."
+      curl -fL --retry 3 --retry-delay 2 -sS "${base_url}/${tbapi_asset}" -o "${dl_dir}/${tbapi_asset}"
+      verify_sha256 "${dl_dir}/SHA256SUMS.txt" "${tbapi_asset}" "${dl_dir}/${tbapi_asset}"
+
+      tar -xzf "${dl_dir}/${tbapi_asset}" -C "$extract_dir"
+      local tbapi_bundle="${extract_dir}/planefs-telegram-bot-api-${RESOLVED_VERSION}-linux-${ARCH}"
+      local tbapi_bin="${tbapi_bundle}/bin/telegram-bot-api"
+      if [[ ! -x "$tbapi_bin" ]]; then
+        echo "ERROR: Expected executable '${tbapi_bin}' inside ${tbapi_asset}." >&2
+        exit 1
+      fi
+      atomic_install_bin "$tbapi_bin" "/usr/local/bin/telegram-bot-api"
+      printf '%s\n' "${RESOLVED_VERSION}" > "${INSTALL_DIR}/LOCAL_BOT_API_MANAGED"
+      chown planefs:planefs "${INSTALL_DIR}/LOCAL_BOT_API_MANAGED"
+      LOCAL_BOT_API_MODE="native"
+      log "Installed pre-built static /usr/local/bin/telegram-bot-api (zero Docker, zero compiling!)"
+    else
+      log "NOTE: Release ${RESOLVED_VERSION} does not include ${tbapi_asset}; falling back to local runtime detection."
+    fi
   fi
 }
 
@@ -739,7 +769,11 @@ prepare_local_bot_api_runtime() {
     CHUNK_SIZE_MB=64
   fi
 
-  if command -v telegram-bot-api >/dev/null 2>&1 || [[ -x /usr/local/bin/telegram-bot-api ]]; then
+  if [[ "$LOCAL_BOT_API_MODE" == "native" ]]; then
+    return 0
+  fi
+
+  if [[ "$BUILD_LOCAL_BOT_API" -eq 0 ]] && (command -v telegram-bot-api >/dev/null 2>&1 || [[ -x /usr/local/bin/telegram-bot-api ]]); then
     LOCAL_BOT_API_MODE="native"
     log "Local Telegram Bot API binary detected ($(command -v telegram-bot-api || echo /usr/local/bin/telegram-bot-api))"
     return 0
@@ -787,9 +821,9 @@ prepare_local_bot_api_runtime() {
   LOCAL_BOT_API_MODE="pending"
   log "WARNING: No native 'telegram-bot-api' binary (or podman/docker) found on ${DISTRO}."
   log "         Unit & env config will still be installed. To finish setup, either:"
-  log "         (a) Re-run with --build-local-bot-api (compiles official tdlib/telegram-bot-api from source), OR"
-  log "         (b) Install podman/docker and re-run with --local-bot-api, OR"
-  log "         (c) Place a compiled telegram-bot-api binary at /usr/local/bin/telegram-bot-api."
+  log "         (a) Upgrade to the latest PlaneFS release (bundles static pre-built telegram-bot-api), OR"
+  log "         (b) Re-run with --build-local-bot-api (compiles official tdlib/telegram-bot-api from source), OR"
+  log "         (c) Install podman/docker and re-run with --local-bot-api."
 }
 
 provision_env_file() {
@@ -1046,12 +1080,12 @@ configure_proxy() {
 
 install_os_packages
 create_user_and_dirs
-prepare_local_bot_api_runtime
 if [[ "$BUILD_FROM_SOURCE" -eq 1 ]]; then
   build_and_install_from_source
 else
   install_prebuilt_release
 fi
+prepare_local_bot_api_runtime
 provision_env_file
 configure_native_samba
 install_services

@@ -259,9 +259,124 @@ jobs:
           name: server-web-and-cli
           path: dist-out/*
 
+  build-telegram-bot-api:
+    name: Build Static Local Bot API Binary (${{ matrix.target_label }})
+    needs: verify
+    if: ${{ !inputs.macos_only }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target_label: linux-x86_64
+            os: ubuntu-24.04
+          - target_label: linux-aarch64
+            os: ubuntu-24.04-arm
+
+    steps:
+      - name: Determine release tag & upstream tdlib/telegram-bot-api SHA
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.tag || github.ref_name }}"
+          UPSTREAM_SHA="$(git ls-remote https://github.com/tdlib/telegram-bot-api.git refs/heads/master | awk 'NR==1 {print $1}')"
+          test -n "${UPSTREAM_SHA}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "sha=${UPSTREAM_SHA}" >> "$GITHUB_OUTPUT"
+          echo "Upstream tdlib/telegram-bot-api commit: ${UPSTREAM_SHA}"
+
+      - name: Cache compiled static telegram-bot-api binary
+        id: cache-tbapi
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/planefs-tbapi-cache
+          key: telegram-bot-api-static-v1-${{ matrix.target_label }}-${{ steps.meta.outputs.sha }}
+
+      - name: Compile 100% static musl telegram-bot-api inside Alpine 3.21
+        if: steps.cache-tbapi.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${{ runner.temp }}/planefs-tbapi-cache"
+          docker run --rm \
+            -v "${{ runner.temp }}/planefs-tbapi-cache:/cache-out" \
+            alpine:3.21 sh -euxc '
+              apk add --no-cache \
+                alpine-sdk linux-headers git cmake ninja gperf \
+                zlib-dev zlib-static openssl-dev openssl-libs-static
+              git clone --depth 1 --recursive --shallow-submodules \
+                https://github.com/tdlib/telegram-bot-api.git /src/telegram-bot-api
+              mkdir -p /src/telegram-bot-api/build
+              cd /src/telegram-bot-api/build
+              JOBS="$(nproc)"
+              if [ "$JOBS" -gt 3 ]; then JOBS=3; fi
+              cmake -G Ninja \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_INSTALL_PREFIX=/out \
+                -DOPENSSL_USE_STATIC_LIBS=ON \
+                -DZLIB_USE_STATIC_LIBS=ON \
+                -DCMAKE_FIND_LIBRARY_SUFFIXES=".a" \
+                -DCMAKE_EXE_LINKER_FLAGS="-static" \
+                ..
+              cmake --build . --target install -j "${JOBS}"
+              strip /out/bin/telegram-bot-api
+              install -m 0755 /out/bin/telegram-bot-api /cache-out/telegram-bot-api
+              cp /src/telegram-bot-api/LICENSE_1_0.txt /cache-out/LICENSE_1_0.txt
+            '
+
+      - name: Smoke-test static binary natively on Ubuntu glibc host (zero Docker)
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="${{ runner.temp }}/planefs-tbapi-cache/telegram-bot-api"
+          chmod 0755 "$BIN"
+          file "$BIN"
+          file "$BIN" | grep -qiE 'statically linked|static-pie linked'
+          "$BIN" --version
+          TMP_RUN="$(mktemp -d)"
+          mkdir -p "$TMP_RUN/data" "$TMP_RUN/tmp"
+          TELEGRAM_API_ID=12345 TELEGRAM_API_HASH=0123456789abcdef0123456789abcdef \
+            "$BIN" --local \
+            --http-ip-address=127.0.0.1 --http-port=18081 \
+            --http-stat-ip-address=127.0.0.1 --http-stat-port=18082 \
+            --dir="$TMP_RUN/data" --temp-dir="$TMP_RUN/tmp" --verbosity=1 &
+          TBAPI_PID=$!
+          trap 'kill "$TBAPI_PID" 2>/dev/null || true; rm -rf "$TMP_RUN"' EXIT
+          for _ in $(seq 1 40); do
+            if curl -fsS http://127.0.0.1:18082/ >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.25
+          done
+          curl -fsS http://127.0.0.1:18082/ | grep -qi 'uptime'
+          kill "$TBAPI_PID" 2>/dev/null || true
+          wait "$TBAPI_PID" 2>/dev/null || true
+
+      - name: Package static telegram-bot-api release archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          ARCHIVE_BASE="planefs-telegram-bot-api-${TAG}-${{ matrix.target_label }}"
+          STAGE="dist-stage/${ARCHIVE_BASE}"
+          mkdir -p "${STAGE}/bin" dist-out
+          install -m 0755 "${{ runner.temp }}/planefs-tbapi-cache/telegram-bot-api" "${STAGE}/bin/telegram-bot-api"
+          cp "${{ runner.temp }}/planefs-tbapi-cache/LICENSE_1_0.txt" "${STAGE}/LICENSE_1_0.txt"
+          printf 'release=%s\nupstream_commit=%s\ntarget=%s\nlinking=static-musl\n' \
+            "${TAG}" "${{ steps.meta.outputs.sha }}" "${{ matrix.target_label }}" > "${STAGE}/VERSION"
+          tar -C dist-stage -czf "dist-out/${ARCHIVE_BASE}.tar.gz" "${ARCHIVE_BASE}"
+
+      - name: Upload static telegram-bot-api artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: telegram-bot-api-${{ matrix.target_label }}
+          path: dist-out/*
+
   publish-release:
     name: Publish GitHub Release & Checksums
-    needs: [build-rust-binaries, build-server-web-cli]
+    needs: [build-rust-binaries, build-server-web-cli, build-telegram-bot-api]
     if: ${{ !inputs.macos_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -315,6 +430,9 @@ jobs:
 
             # Fullstack (~130–220 MB RAM — adds pre-built Rust engine, NFSv3+TLS, native SMB 3.1.1 & iSCSI)
             curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/${{ steps.meta.outputs.tag }}/deploy/systemd/install.sh | sudo bash -s -- --version ${{ steps.meta.outputs.tag }} --profile fullstack --domain storage.example.com --bind-ip 10.66.0.1 --proxy caddy
+
+            # Optional: Add zero-Docker pre-built static Local Telegram Bot API Server (--local, 64–512 MiB chunks)
+            curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/${{ steps.meta.outputs.tag }}/deploy/systemd/install.sh | sudo bash -s -- --version ${{ steps.meta.outputs.tag }} --profile fullstack --domain storage.example.com --bind-ip 10.66.0.1 --proxy caddy --local-bot-api --tg-api-id YOUR_API_ID --tg-api-hash YOUR_API_HASH --chunk-size-mb 64
             ```
 
             *(Prefer compiling locally on the VM? Append `--build-from-source`.)*

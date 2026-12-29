@@ -180,7 +180,7 @@ curl -fsSL https://raw.githubusercontent.com/ariqpradipa/PlaneFS/main/deploy/sys
 # Install Fullstack (1 GB RAM ready — adds pre-built Rust engine, NFSv3+TLS, native SMB 3.1.1 & iSCSI):
 curl -fsSL https://raw.githubusercontent.com/ariqpradipa/PlaneFS/main/deploy/systemd/install.sh | sudo bash -s -- --profile fullstack --domain storage.example.com --bind-ip 10.66.0.1 --proxy caddy
 
-# Optional: Enable Local Telegram Bot API Server (--local, 64–512 MiB chunks, zero-migration upgrade):
+# Optional: Enable Local Telegram Bot API Server (--local, 64–512 MiB chunks, zero Docker/zero compile — downloads pre-built static binary):
 # Add `--local-bot-api --tg-api-id YOUR_ID --tg-api-hash YOUR_HASH --chunk-size-mb 64` to either install command,
 # then run `planefs telegram logout-cloud` once if migrating existing bots from api.telegram.org.
 

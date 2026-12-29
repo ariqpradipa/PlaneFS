@@ -49,6 +49,10 @@ elif command -v rc-service >/dev/null 2>&1; then
   done
 fi
 
+if [[ -f /opt/planefs/LOCAL_BOT_API_MANAGED ]]; then
+  rm -f /usr/local/bin/telegram-bot-api
+fi
+
 rm -f /usr/local/bin/planefs-server \
       /usr/local/bin/planefs \
       /usr/local/bin/planefs-engine \
