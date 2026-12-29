@@ -141,7 +141,9 @@ export function isS3ActionAllowedByScopes(
 ): boolean {
   for (const rule of scopes) {
     const bucketOk = globMatch(rule.bucket, bucketName);
-    const prefixOk = globMatch(rule.prefix || "*", objectKey);
+    const rawPrefix = rule.prefix || "*";
+    const normalizedPrefix = !rawPrefix.includes("*") && rawPrefix.endsWith("/") ? `${rawPrefix}*` : rawPrefix;
+    const prefixOk = globMatch(normalizedPrefix, objectKey);
     const actionOk = rule.actions.includes("admin") || rule.actions.includes(action);
     if (bucketOk && prefixOk && actionOk) return true;
   }

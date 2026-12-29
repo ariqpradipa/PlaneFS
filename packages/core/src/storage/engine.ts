@@ -46,6 +46,7 @@ import {
 } from "../crypto/pfenc.js";
 import { signPqcMlDsa65, verifyPqcMlDsa65 } from "../crypto/pqc.js";
 import { isStreamableMediaKey } from "../media/mime.js";
+import { decodeXmlEntities } from "../s3/xml.js";
 import * as schema from "../db/schema.sqlite.js";
 import {
   BotApiTransport,
@@ -3122,18 +3123,6 @@ export class PlanefsStorageEngine {
       checksums[algo] = actual;
     }
 
-    // If overwriting an existing partNumber, decrement its old chunks
-    const oldPartChunks = await this.db
-      .select({ chunkHash: schema.multipartPartChunks.chunkHash })
-      .from(schema.multipartPartChunks)
-      .where(and(eq(schema.multipartPartChunks.uploadId, params.uploadId), eq(schema.multipartPartChunks.partNumber, params.partNumber)));
-    if (oldPartChunks.length > 0) {
-      await this.db
-        .delete(schema.multipartPartChunks)
-        .where(and(eq(schema.multipartPartChunks.uploadId, params.uploadId), eq(schema.multipartPartChunks.partNumber, params.partNumber)));
-      await this.decrementChunkRefs(oldPartChunks.map((c: any) => c.chunkHash));
-    }
-
     const { tenantId, tkek } = await this.resolveTenantKek(params.bucket);
     const dekBytes = params.sseCustomerKey
       ? params.sseCustomerKey
@@ -3184,6 +3173,18 @@ export class PlanefsStorageEngine {
         }
         throw err;
       }
+    }
+
+    // Atomically replace any previous chunks for this partNumber ONLY after new chunks succeeded
+    const oldPartChunks = await this.db
+      .select({ chunkHash: schema.multipartPartChunks.chunkHash })
+      .from(schema.multipartPartChunks)
+      .where(and(eq(schema.multipartPartChunks.uploadId, params.uploadId), eq(schema.multipartPartChunks.partNumber, params.partNumber)));
+    if (oldPartChunks.length > 0) {
+      await this.db
+        .delete(schema.multipartPartChunks)
+        .where(and(eq(schema.multipartPartChunks.uploadId, params.uploadId), eq(schema.multipartPartChunks.partNumber, params.partNumber)));
+      await this.decrementChunkRefs(oldPartChunks.map((c: any) => c.chunkHash));
     }
 
     const now = Date.now();
@@ -3355,7 +3356,11 @@ export class PlanefsStorageEngine {
       if (!stored) {
         throw new S3DomainError("InvalidPart", `Part ${reqPart.partNumber} not found`, 400);
       }
-      const reqEtagClean = reqPart.etag.replace(/^W\//, "").replace(/^"|"$/g, "").toLowerCase();
+      const reqEtagClean = decodeXmlEntities(reqPart.etag)
+        .trim()
+        .replace(/^W\//i, "")
+        .replace(/^"+|"+$/g, "")
+        .toLowerCase();
       if (stored.etag.toLowerCase() !== reqEtagClean) {
         throw new S3DomainError("InvalidPart", `ETag mismatch for part ${reqPart.partNumber}`, 400);
       }

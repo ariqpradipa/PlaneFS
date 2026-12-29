@@ -4,14 +4,66 @@ import { awsUriEncode } from "./sigv4.js";
 
 export const S3_XMLNS = "http://s3.amazonaws.com/doc/2006-03-01/";
 
+const MAX_S3_XML_BYTES = 8 * 1024 * 1024; // 8 MiB (supports up to 10,000-part CompleteMultipartUpload XML)
+const DOCTYPE_OR_ENTITY_RE = /<!\s*(?:DOCTYPE|ENTITY)\b/i;
+
 const xmlParser = new XMLParser({
   ignoreAttributes: true,
+  removeNSPrefix: true, // handle prefixed XML namespaces (e.g. <s3:CompleteMultipartUpload>)
+  processEntities: false, // disable DTD entity expansion (XXE / Billion Laughs protection)
+  htmlEntities: false,
   parseTagValue: false, // keep strings exact (ETags, keys, numbers) so leading zeroes/quotes aren't mangled!
   trimValues: true,
 });
 
+/**
+ * Single-pass XML 1.0 character & predefined entity decoder.
+ * Properly decodes Go `encoding/xml` numeric entities (`&#34;`, `&#39;`, `&#x22;`, etc.)
+ * as well as `&quot;`, `&apos;`, `&lt;`, `&gt;`, `&amp;` without ever double-decoding `&amp;#34;`.
+ */
+export function decodeXmlEntities(input: string): string {
+  if (!input.includes("&")) return input;
+  return input.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|quot|apos|lt|gt|amp);/gi, (match, ent: string) => {
+    const lower = ent.toLowerCase();
+    if (lower === "quot") return '"';
+    if (lower === "apos") return "'";
+    if (lower === "lt") return "<";
+    if (lower === "gt") return ">";
+    if (lower === "amp") return "&";
+    let cp = Number.NaN;
+    if (lower.startsWith("#x")) {
+      cp = Number.parseInt(lower.slice(2), 16);
+    } else if (lower.startsWith("#")) {
+      cp = Number.parseInt(lower.slice(1), 10);
+    }
+    if (Number.isInteger(cp) && cp >= 0x09 && cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff)) {
+      return String.fromCodePoint(cp);
+    }
+    return match;
+  });
+}
+
+function decodeParsedXmlTree(value: unknown): unknown {
+  if (typeof value === "string") return decodeXmlEntities(value);
+  if (Array.isArray(value)) return value.map(decodeParsedXmlTree);
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = decodeParsedXmlTree(v);
+    }
+    return out;
+  }
+  return value;
+}
+
 export function parseS3Xml<T = Record<string, any>>(xml: string): T {
-  return xmlParser.parse(xml) as T;
+  if (xml.length > MAX_S3_XML_BYTES) {
+    throw new Error("S3 XML payload exceeds maximum allowed size");
+  }
+  if (DOCTYPE_OR_ENTITY_RE.test(xml)) {
+    throw new Error("XML DOCTYPE/ENTITY declarations are forbidden");
+  }
+  return decodeParsedXmlTree(xmlParser.parse(xml)) as T;
 }
 
 export function xmlEscape(input: string): string {

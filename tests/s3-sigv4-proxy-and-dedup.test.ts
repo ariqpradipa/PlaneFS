@@ -3,6 +3,8 @@ import { describe, expect, it } from "bun:test";
 import {
   applySqliteSchemaSync,
   createPlanefsApp,
+  createS3AccessKeyRecord,
+  decodeXmlEntities,
   deriveSigV4SigningKey,
   EMPTY_SHA256_HEX,
   extractCanonicalQueryString,
@@ -11,6 +13,7 @@ import {
   isRequestHttps,
   isRequestSecureOrLoopback,
   MemoryTelegramTransport,
+  parseS3Xml,
   parseSigV4Request,
   PlanefsStorageEngine,
   resolvePublicRequestOrigin,
@@ -539,6 +542,345 @@ describe("Cross-Protocol Reverse-Proxy Origin Resolution (WebDAV, Streaming, FUS
         }),
       );
       expect(davMoveRes.status).toBe(201);
+    } finally {
+      sqlite.close();
+    }
+  });
+});
+
+async function signLiveS3Request(opts: {
+  accessKeyId: string;
+  secretAccessKey: string;
+  method: string;
+  url: string;
+  body?: Uint8Array | string;
+  extraHeaders?: Record<string, string>;
+}): Promise<Request> {
+  const now = new Date();
+  const iso = now.toISOString().replace(/[:-]|\.\d{3}/g, "");
+  const dateStamp = iso.slice(0, 8);
+  const bodyBytes =
+    typeof opts.body === "string"
+      ? new TextEncoder().encode(opts.body)
+      : opts.body ?? new Uint8Array(0);
+  const payloadHash = bodyBytes.length > 0 ? await sha256Hex(bodyBytes) : EMPTY_SHA256_HEX;
+  const parsedUrl = new URL(opts.url);
+
+  const headersToSign: Record<string, string> = {
+    host: parsedUrl.host,
+    "x-amz-content-sha256": payloadHash,
+    "x-amz-date": iso,
+  };
+  if (opts.extraHeaders) {
+    for (const [k, v] of Object.entries(opts.extraHeaders)) {
+      headersToSign[k.toLowerCase()] = v.trim();
+    }
+  }
+
+  const sortedNames = Object.keys(headersToSign).sort();
+  const canonicalHeaders = sortedNames.map((k) => `${k}:${headersToSign[k]}\n`).join("");
+  const signedHeadersStr = sortedNames.join(";");
+  const canonicalRequest = [
+    opts.method.toUpperCase(),
+    extractCanonicalUri(opts.url),
+    extractCanonicalQueryString(opts.url, false, false),
+    canonicalHeaders,
+    signedHeadersStr,
+    payloadHash,
+  ].join("\n");
+
+  const scope = `${dateStamp}/${REGION}/s3/aws4_request`;
+  const sts = ["AWS4-HMAC-SHA256", iso, scope, await sha256Hex(canonicalRequest)].join("\n");
+  const signingKey = await deriveSigV4SigningKey(opts.secretAccessKey, dateStamp, REGION, "s3");
+  const signature = await hmacSha256Hex(signingKey, sts);
+
+  const headers = new Headers(headersToSign);
+  headers.set(
+    "authorization",
+    `AWS4-HMAC-SHA256 Credential=${opts.accessKeyId}/${scope}, SignedHeaders=${signedHeadersStr}, Signature=${signature}`,
+  );
+  return new Request(opts.url, {
+    method: opts.method,
+    headers,
+    ...(opts.method !== "GET" && opts.method !== "HEAD" && opts.body !== undefined ? { body: bodyBytes } : {}),
+  });
+}
+
+describe("Go S3 Clients (rclone / aws-sdk-go) XML Numeric Entities, Write-Only Backup Keys, & Batch Delete Prefix Guard", () => {
+  it("decodes numeric and named XML 1.0 entities without double-decoding, handles NS prefixes, and rejects XXE DOCTYPE/ENTITY", () => {
+    expect(decodeXmlEntities("&#34;a06cc383&#34;")).toBe('"a06cc383"');
+    expect(decodeXmlEntities("&#x22;405a1d7e&#x22;")).toBe('"405a1d7e"');
+    expect(decodeXmlEntities("bob&#39;s &amp; alice&#x27;s &lt;file&gt;")).toBe("bob's & alice's <file>");
+    // MUST NEVER double-decode &amp;#34; -> must stay literal &#34;
+    expect(decodeXmlEntities("&amp;#34;literal&amp;quot;")).toBe("&#34;literal&quot;");
+
+    const goCompleteXml =
+      '<s3:CompleteMultipartUpload xmlns:s3="http://s3.amazonaws.com/doc/2006-03-01/">' +
+      "<s3:Part><s3:ETag>&#34;a06cc3836895552fb5af600e2c804b24&#34;</s3:ETag><s3:PartNumber>1</s3:PartNumber></s3:Part>" +
+      "<s3:Part><s3:ETag>&#x22;405a1d7e9cf4dc1392b9b1e157b47d81&#x22;</s3:ETag><s3:PartNumber>2</s3:PartNumber></s3:Part>" +
+      "</s3:CompleteMultipartUpload>";
+    const parsed = parseS3Xml(goCompleteXml);
+    expect(parsed.CompleteMultipartUpload.Part).toHaveLength(2);
+    expect(parsed.CompleteMultipartUpload.Part[0].ETag).toBe('"a06cc3836895552fb5af600e2c804b24"');
+    expect(parsed.CompleteMultipartUpload.Part[1].ETag).toBe('"405a1d7e9cf4dc1392b9b1e157b47d81"');
+
+    // XXE / Billion Laughs DOCTYPE MUST be rejected
+    expect(() =>
+      parseS3Xml('<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><Delete><Object><Key>&xxe;</Key></Object></Delete>'),
+    ).toThrow(/DOCTYPE|ENTITY/i);
+  });
+
+  it("completes rclone/Go &#34;-encoded multipart uploads, allows write-only backup keys to abort/list-parts while blocking object delete, and enforces prefix guard on batch DeleteObjects", async () => {
+    const sqlite = new Database(":memory:");
+    applySqliteSchemaSync((stmt) => sqlite.exec(stmt));
+    const db = drizzle(sqlite, { schema: sqliteSchema.fullSchemaSqlite });
+    const masterKey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    try {
+      const { app } = createPlanefsApp({
+        db,
+        dialect: "sqlite",
+        authSchema: sqliteSchema.authSchemaSqlite,
+        baseURL: "https://storage.example.com",
+        authSecret: "go-s3-multipart-backup-test-secret-32-chars-minimum-123456",
+        masterEncryptionKey: masterKey,
+        deploymentProfile: "systemd",
+        capabilities: {
+          hasD1: false,
+          hasDurableObjects: false,
+          hasKv: false,
+          hasR2: false,
+          hasQueues: false,
+          hasWorkflows: false,
+          hasContainers: false,
+          hasExternalProcessor: false,
+          hasTurnstile: false,
+          hasTelegramOidc: false,
+          hasCfAccess: false,
+          maxSingleRequestBytes: 512 * 1024 * 1024,
+          recommendedPartSizeBytes: 16 * 1024 * 1024,
+          databaseDialect: "sqlite",
+          transportMode: "memory",
+        },
+        transport: new MemoryTelegramTransport({ maxChunkBytes: 8 * 1024 * 1024 }),
+      });
+
+      // Bootstrap user & bucket
+      const signup = await app.fetch(
+        new Request("https://storage.example.com/_planefs/api/auth/sign-up/email", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            origin: "https://storage.example.com",
+            "x-forwarded-for": "10.200.12.1",
+          },
+          body: JSON.stringify({ name: "Backup Admin", email: "backup@example.com", password: "BackupPassword2026!" }),
+        }),
+      );
+      expect(signup.status).toBe(200);
+      const cookie = (signup.headers.get("set-cookie") ?? "").split(";")[0]!;
+      const userId = ((await signup.json()) as { user: { id: string } }).user.id;
+
+      const createBucket = await app.fetch(
+        new Request("https://storage.example.com/_planefs/api/v1/buckets", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            origin: "https://storage.example.com",
+            cookie,
+          },
+          body: JSON.stringify({ name: "pve-vzdump" }),
+        }),
+      );
+      expect(createBucket.status).toBe(201);
+
+      // 1. Mint a ransomware-resistant backup S3 key: ["read", "write", "list"] (NO "delete"!)
+      const backupKey = await createS3AccessKeyRecord({
+        db,
+        masterEncryptionKey: masterKey,
+        userId,
+        ownerType: "user",
+        label: "Proxmox Backup Write-Only Key",
+        scopes: [{ bucket: "pve-vzdump", actions: ["read", "write", "list"] }],
+      });
+
+      // Initiate multipart upload
+      const initReq = await signLiveS3Request({
+        accessKeyId: backupKey.accessKeyId,
+        secretAccessKey: backupKey.secretAccessKey,
+        method: "POST",
+        url: "https://storage.example.com/pve-vzdump/_smoke/vzdump%20test.bin?uploads=",
+      });
+      const initRes = await app.fetch(initReq);
+      expect(initRes.status).toBe(200);
+      const initXml = await initRes.text();
+      const uploadId = parseS3Xml(initXml).InitiateMultipartUploadResult.UploadId as string;
+      expect(uploadId.startsWith("mp_")).toBe(true);
+
+      // Upload Part 1 (5 MiB) & Part 2 (1 MiB)
+      const part1 = new Uint8Array(5 * 1024 * 1024);
+      part1.fill(0x41);
+      const part2 = new Uint8Array(1 * 1024 * 1024);
+      part2.fill(0x42);
+
+      const up1Res = await app.fetch(
+        await signLiveS3Request({
+          accessKeyId: backupKey.accessKeyId,
+          secretAccessKey: backupKey.secretAccessKey,
+          method: "PUT",
+          url: `https://storage.example.com/pve-vzdump/_smoke/vzdump%20test.bin?partNumber=1&uploadId=${uploadId}`,
+          body: part1,
+        }),
+      );
+      expect(up1Res.status).toBe(200);
+      const etag1 = (up1Res.headers.get("etag") ?? "").replace(/^"|"$/g, "");
+
+      const up2Res = await app.fetch(
+        await signLiveS3Request({
+          accessKeyId: backupKey.accessKeyId,
+          secretAccessKey: backupKey.secretAccessKey,
+          method: "PUT",
+          url: `https://storage.example.com/pve-vzdump/_smoke/vzdump%20test.bin?partNumber=2&uploadId=${uploadId}`,
+          body: part2,
+        }),
+      );
+      expect(up2Res.status).toBe(200);
+      const etag2 = (up2Res.headers.get("etag") ?? "").replace(/^"|"$/g, "");
+
+      // CompleteMultipartUpload using EXACT Go encoding/xml &#34; & &#x22; numeric entities!
+      const completeBody =
+        `<CompleteMultipartUpload xmlns="http://s3.amazonaws.com/doc/2006-03-01/">` +
+        `<Part><ETag>&#34;${etag1}&#34;</ETag><PartNumber>1</PartNumber></Part>` +
+        `<Part><ETag>&#x22;${etag2}&#x22;</ETag><PartNumber>2</PartNumber></Part>` +
+        `</CompleteMultipartUpload>`;
+      const compRes = await app.fetch(
+        await signLiveS3Request({
+          accessKeyId: backupKey.accessKeyId,
+          secretAccessKey: backupKey.secretAccessKey,
+          method: "POST",
+          url: `https://storage.example.com/pve-vzdump/_smoke/vzdump%20test.bin?uploadId=${uploadId}`,
+          body: completeBody,
+        }),
+      );
+      expect(compRes.status).toBe(200);
+      const compParsed = parseS3Xml(await compRes.text());
+      expect(compParsed.CompleteMultipartUploadResult.Location).toBe(
+        "https://storage.example.com/pve-vzdump/_smoke/vzdump%20test.bin",
+      );
+      expect(compParsed.CompleteMultipartUploadResult.ETag).toContain("-2");
+
+      // Backup key without "delete" STILL CANNOT delete committed objects (403 AccessDenied!)
+      const delCommittedRes = await app.fetch(
+        await signLiveS3Request({
+          accessKeyId: backupKey.accessKeyId,
+          secretAccessKey: backupKey.secretAccessKey,
+          method: "DELETE",
+          url: "https://storage.example.com/pve-vzdump/_smoke/vzdump%20test.bin",
+        }),
+      );
+      expect(delCommittedRes.status).toBe(403);
+
+      // 2. Write-only key (["write"] ONLY!) CAN initiate, ListParts, and AbortMultipartUpload (204)!
+      const writeOnlyKey = await createS3AccessKeyRecord({
+        db,
+        masterEncryptionKey: masterKey,
+        userId,
+        ownerType: "user",
+        label: "Write-Only Abort Key",
+        scopes: [{ bucket: "pve-vzdump", actions: ["write"] }],
+      });
+      const init2Res = await app.fetch(
+        await signLiveS3Request({
+          accessKeyId: writeOnlyKey.accessKeyId,
+          secretAccessKey: writeOnlyKey.secretAccessKey,
+          method: "POST",
+          url: "https://storage.example.com/pve-vzdump/_smoke/aborted.bin?uploads=",
+        }),
+      );
+      expect(init2Res.status).toBe(200);
+      const uploadId2 = parseS3Xml(await init2Res.text()).InitiateMultipartUploadResult.UploadId as string;
+
+      const listPartsRes = await app.fetch(
+        await signLiveS3Request({
+          accessKeyId: writeOnlyKey.accessKeyId,
+          secretAccessKey: writeOnlyKey.secretAccessKey,
+          method: "GET",
+          url: `https://storage.example.com/pve-vzdump/_smoke/aborted.bin?uploadId=${uploadId2}`,
+        }),
+      );
+      expect(listPartsRes.status).toBe(200);
+
+      const abortRes = await app.fetch(
+        await signLiveS3Request({
+          accessKeyId: writeOnlyKey.accessKeyId,
+          secretAccessKey: writeOnlyKey.secretAccessKey,
+          method: "DELETE",
+          url: `https://storage.example.com/pve-vzdump/_smoke/aborted.bin?uploadId=${uploadId2}`,
+        }),
+      );
+      expect(abortRes.status).toBe(204);
+
+      // 3. Batch DeleteObjects enforces per-key prefix sandbox AND decodes Go &#39; apostrophes in keys!
+      const putAllowed = await app.fetch(
+        await signLiveS3Request({
+          accessKeyId: backupKey.accessKeyId,
+          secretAccessKey: backupKey.secretAccessKey,
+          method: "PUT",
+          url: "https://storage.example.com/pve-vzdump/scratch/bob's.txt",
+          body: "deletable",
+        }),
+      );
+      expect(putAllowed.status).toBe(200);
+      const putProtected = await app.fetch(
+        await signLiveS3Request({
+          accessKeyId: backupKey.accessKeyId,
+          secretAccessKey: backupKey.secretAccessKey,
+          method: "PUT",
+          url: "https://storage.example.com/pve-vzdump/archive/locked.txt",
+          body: "do not delete",
+        }),
+      );
+      expect(putProtected.status).toBe(200);
+
+      const prefixDeleteKey = await createS3AccessKeyRecord({
+        db,
+        masterEncryptionKey: masterKey,
+        userId,
+        ownerType: "user",
+        label: "Scratch-Only Deleter",
+        scopes: [{ bucket: "pve-vzdump", prefix: "scratch/*", actions: ["read", "delete"] }],
+      });
+      const batchDelXml =
+        `<Delete xmlns="http://s3.amazonaws.com/doc/2006-03-01/">` +
+        `<Object><Key>scratch/bob&#39;s.txt</Key></Object>` +
+        `<Object><Key>archive/locked.txt</Key></Object>` +
+        `</Delete>`;
+      const batchDelRes = await app.fetch(
+        await signLiveS3Request({
+          accessKeyId: prefixDeleteKey.accessKeyId,
+          secretAccessKey: prefixDeleteKey.secretAccessKey,
+          method: "POST",
+          url: "https://storage.example.com/pve-vzdump?delete=",
+          body: batchDelXml,
+        }),
+      );
+      expect(batchDelRes.status).toBe(200);
+      const batchDelParsed = parseS3Xml(await batchDelRes.text());
+      expect(batchDelParsed.DeleteResult.Deleted.Key).toBe("scratch/bob's.txt");
+      expect(batchDelParsed.DeleteResult.Error.Key).toBe("archive/locked.txt");
+      expect(batchDelParsed.DeleteResult.Error.Code).toBe("AccessDenied");
+
+      // Confirm archive/locked.txt is still intact!
+      const stillThere = await app.fetch(
+        await signLiveS3Request({
+          accessKeyId: backupKey.accessKeyId,
+          secretAccessKey: backupKey.secretAccessKey,
+          method: "GET",
+          url: "https://storage.example.com/pve-vzdump/archive/locked.txt",
+        }),
+      );
+      expect(stillThere.status).toBe(200);
+      expect(await stillThere.text()).toBe("do not delete");
     } finally {
       sqlite.close();
     }

@@ -32,7 +32,7 @@ import { TelegramFloodWaitError } from "../telegram/types.js";
 import { isStreamableMediaKey, resolveStreamingContentType } from "../media/mime.js";
 import { decodeAwsChunkedPayload, stripAwsChunkedEncoding } from "./aws-chunked.js";
 import { evaluateBucketPolicy, evaluateIfRange, evaluateReadConditionals, parseHttpRangeHeader } from "./conditionals.js";
-import { deriveSigV4SigningKey, parseSigV4Request, verifySigV4Request } from "./sigv4.js";
+import { awsUriEncode, deriveSigV4SigningKey, parseSigV4Request, verifySigV4Request } from "./sigv4.js";
 import {
   buildAclShimXml,
   buildCompleteMultipartXml,
@@ -800,7 +800,21 @@ export function createS3Handler(opts: S3GatewayOptions) {
         // Batch DeleteObjects: POST /{bucket}?delete
         // CRITICAL 2025+ COMPAT: Accepts EITHER Content-MD5 OR x-amz-checksum-* (do NOT reject missing Content-MD5!)
         if (method === "POST" && sp.has("delete")) {
-          if (!authorizeBucket(bucket, "delete", "s3:DeleteObject")) {
+          const canWholeBucketDelete = authorizeBucket(bucket, "delete", "s3:DeleteObject");
+          const hasPrefixScopedDelete = Boolean(
+            cred &&
+              cred.scopes.some(
+                (rule) =>
+                  (rule.actions.includes("admin") || rule.actions.includes("delete")) &&
+                  Boolean(rule.prefix) &&
+                  isS3ActionAllowedByScopes([{ ...rule, prefix: "*" }], bucket.name, "", "delete"),
+              ) &&
+              ((cred.userRole === "admin" && cred.ownerType === "user") ||
+                (cred.ownerType === "organization"
+                  ? bucket.ownerType === "organization" && bucket.ownerOrgId === cred.organizationId
+                  : bucket.ownerType === "user" && bucket.ownerUserId === cred.userId)),
+          );
+          if (!canWholeBucketDelete && !hasPrefixScopedDelete) {
             return errorResp("AccessDenied", "Access Denied", 403, { bucket: bucketName });
           }
           const { body, trailers } = await readDecodedBody();
@@ -841,6 +855,10 @@ export function createS3Handler(opts: S3GatewayOptions) {
             const objKey = String(item?.Key ?? "");
             const verId = item?.VersionId ? String(item.VersionId) : null;
             if (!objKey) continue;
+            if (!authorizeBucket(bucket, "delete", "s3:DeleteObject", objKey)) {
+              errors.push({ key: objKey, code: "AccessDenied", message: "Access Denied" });
+              continue;
+            }
             try {
               const res = await opts.engine.deleteObject({
                 bucket,
@@ -1300,7 +1318,7 @@ export function createS3Handler(opts: S3GatewayOptions) {
         const publicOrigin = resolvePublicRequestOrigin(req);
         return xmlResp(
           buildCompleteMultipartXml({
-            location: `${publicOrigin}/${bucket.name}/${key}`,
+            location: `${publicOrigin}/${encodeURIComponent(bucket.name)}/${awsUriEncode(key, false)}`,
             bucket: bucket.name,
             key,
             etag: completed.etag,
@@ -1313,8 +1331,13 @@ export function createS3Handler(opts: S3GatewayOptions) {
       }
 
       // 3. AbortMultipartUpload: DELETE /{bucket}/{key}?uploadId=ID
+      // Allow BOTH "write" (so write-only backup keys like Proxmox/rclone can clean up failed uploads
+      // without being granted delete rights on committed objects!) and "delete".
       if (method === "DELETE" && uploadId) {
-        if (!authorizeBucket(bucket, "delete", "s3:AbortMultipartUpload", key)) {
+        if (
+          !authorizeBucket(bucket, "write", "s3:AbortMultipartUpload", key) &&
+          !authorizeBucket(bucket, "delete", "s3:AbortMultipartUpload", key)
+        ) {
           return errorResp("AccessDenied", "Access Denied", 403, { bucket: bucketName, key });
         }
         await opts.engine.abortMultipartUpload(bucket.id, uploadId);
@@ -1322,8 +1345,12 @@ export function createS3Handler(opts: S3GatewayOptions) {
       }
 
       // 4. ListParts: GET /{bucket}/{key}?uploadId=ID
+      // Allow BOTH "list" and "write" so write-only multipart uploaders can inspect/resume in-progress parts.
       if (method === "GET" && uploadId) {
-        if (!authorizeBucket(bucket, "list", "s3:ListMultipartUploadParts", key)) {
+        if (
+          !authorizeBucket(bucket, "list", "s3:ListMultipartUploadParts", key) &&
+          !authorizeBucket(bucket, "write", "s3:ListMultipartUploadParts", key)
+        ) {
           return errorResp("AccessDenied", "Access Denied", 403, { bucket: bucketName, key });
         }
         const [upload] = await db
