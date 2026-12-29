@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 export * from "./permissions.js";
+export * from "./cors.js";
 
 export const registrationModeSchema = z.enum(["invite_only", "closed", "open", "sso_only"]);
 export type RegistrationMode = z.infer<typeof registrationModeSchema>;

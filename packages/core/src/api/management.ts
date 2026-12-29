@@ -6,16 +6,19 @@ import {
   addProcessorNodeSchema,
   addTelegramBotSchema,
   addTelegramChannelSchema,
+  CorsConfigError,
   createBucketSchema,
   createS3KeySchema,
   createScopedTokenSchema,
   type DeploymentProfile,
   type GatewayCredentialKind,
+  normalizeCorsRules,
   type ObjectDetailDTO,
   type OverviewMetricsDTO,
   type SystemStatusDTO,
   updateQuotaSchema,
   updateStoragePoolSchema,
+  parseStoredCorsRules,
   updateSystemSettingsSchema,
 } from "@planefs/contracts";
 import { and, asc, desc, eq, gte, inArray, isNull, sql } from "drizzle-orm";
@@ -372,6 +375,11 @@ export function createManagementApi(deps: ManagementApiDeps) {
         "/workspaces/{orgId}/audit-logs": { get: { summary: "List workspace-scoped ML-DSA-65 signed audit logs" } },
         "/buckets": { get: { summary: "List accessible buckets" }, post: { summary: "Create bucket" } },
         "/buckets/{name}": { patch: { summary: "Update bucket settings/policy" }, delete: { summary: "Delete bucket" } },
+        "/buckets/{name}/cors": {
+          get: { summary: "Read bucket CORS rules" },
+          put: { summary: "Replace bucket CORS rules (validated, AWS S3 CORSRules shape)" },
+          delete: { summary: "Remove bucket CORS rules" },
+        },
         "/buckets/{name}/objects": { get: { summary: "List objects/folders" }, delete: { summary: "Delete objects" } },
         "/buckets/{name}/object-detail": { get: { summary: "Inspect object metadata & Telegram chunk map" } },
         "/buckets/{name}/object-content": { get: { summary: "Read inline object content" }, put: { summary: "Upload inline object content" } },
@@ -1192,13 +1200,66 @@ export function createManagementApi(deps: ManagementApiDeps) {
     if (typeof body.dedupEnabled === "boolean") updates.dedupEnabled = body.dedupEnabled;
     if (typeof body.inlineThresholdBytes === "number") updates.inlineThresholdBytes = body.inlineThresholdBytes;
     if (typeof body.replicationFactor === "number") updates.replicationFactor = body.replicationFactor;
-    if (body.corsJson !== undefined) updates.corsJson = body.corsJson;
+    if (body.corsJson !== undefined) {
+      // Same validation as PUT /buckets/:name/cors and S3 PutBucketCors: never store unchecked rules.
+      if (body.corsJson === null || body.corsJson === "") {
+        updates.corsJson = null;
+      } else {
+        try {
+          const raw = typeof body.corsJson === "string" ? JSON.parse(body.corsJson) : body.corsJson;
+          updates.corsJson = JSON.stringify(normalizeCorsRules(raw));
+        } catch (err) {
+          return c.json({ error: err instanceof CorsConfigError ? err.message : "corsJson must be valid CORS rules JSON" }, 400);
+        }
+      }
+    }
     if (body.policyJson !== undefined) updates.policyJson = body.policyJson;
     if (body.lifecycleJson !== undefined) updates.lifecycleJson = body.lifecycleJson;
 
     await db.update(schema.buckets).set(updates).where(eq(schema.buckets.id, bucket.id));
     await logAudit(principal, "bucket:update", bucket.name, "ok", updates);
     return c.json({ ok: true });
+  });
+
+  // Bucket CORS rules (same storage as S3 Get/Put/DeleteBucketCors). Reading needs buckets:read,
+  // changing them needs buckets:policy, like the other bucket policies.
+  api.get("/buckets/:name/cors", async (c) => {
+    const principal = await requireAuth(c.req.raw);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    const bucket = await assertBucketAccess(principal, c.req.param("name"), "buckets:read");
+    if (!bucket) return c.json({ error: "Bucket not found" }, 404);
+    const rules = parseStoredCorsRules(bucket.corsJson);
+    return c.json({ bucket: bucket.name, configured: Boolean(rules?.length), rules: rules ?? [] });
+  });
+
+  api.put("/buckets/:name/cors", async (c) => {
+    const principal = await requireAuth(c.req.raw, true);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    const bucket = await assertBucketAccess(principal, c.req.param("name"), "buckets:policy");
+    if (!bucket) return c.json({ error: "Bucket not found" }, 404);
+    const body = (await c.req.json().catch(() => null)) as unknown;
+    let rules;
+    try {
+      rules = normalizeCorsRules(body);
+    } catch (err) {
+      return c.json({ error: err instanceof CorsConfigError ? err.message : "Invalid CORS configuration" }, 400);
+    }
+    await db.update(schema.buckets).set({ corsJson: JSON.stringify(rules) }).where(eq(schema.buckets.id, bucket.id));
+    await logAudit(principal, "bucket:cors:put", bucket.name, "ok", {
+      rules: rules.length,
+      origins: Array.from(new Set(rules.flatMap((r) => r.AllowedOrigins))).slice(0, 20),
+    });
+    return c.json({ bucket: bucket.name, configured: true, rules });
+  });
+
+  api.delete("/buckets/:name/cors", async (c) => {
+    const principal = await requireAuth(c.req.raw, true);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    const bucket = await assertBucketAccess(principal, c.req.param("name"), "buckets:policy");
+    if (!bucket) return c.json({ error: "Bucket not found" }, 404);
+    await db.update(schema.buckets).set({ corsJson: null }).where(eq(schema.buckets.id, bucket.id));
+    await logAudit(principal, "bucket:cors:delete", bucket.name, "ok");
+    return c.json({ bucket: bucket.name, configured: false, rules: [] });
   });
 
   api.delete("/buckets/:name", async (c) => {

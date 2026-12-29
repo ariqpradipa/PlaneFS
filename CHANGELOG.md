@@ -4,6 +4,18 @@ All notable changes to **PlaneFS** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Bucket CORS rules in the console:** a CORS Rules sheet per bucket (from the bucket menu or Bucket Settings) to add, edit, reorder and delete rules (allowed origins, methods, allowed and expose headers, max age, rule ID), start from templates (web app uploads, public read, local development), edit the raw `CORSRules` JSON, and test whether an origin, method and headers would be allowed. The buckets list shows a `CORS` badge when rules are set.
+- **Management API:** `GET`/`PUT`/`DELETE /_planefs/api/v1/buckets/:name/cors`, audited as `bucket:cors:put` / `bucket:cors:delete`.
+- **Wildcard origins:** `https://*.example.com` (any subdomain) and `http://localhost:*` (any port) in `AllowedOrigins`.
+
+### Fixed
+- S3 `PutBucketCors`, `PATCH /buckets/:name` (`corsJson`) and the MCP `planefs_update_bucket` tool validate rules (origins, methods, headers, max age, at most 100 rules) instead of storing them unchecked.
+- CORS preflights now check `Access-Control-Request-Method` and every `Access-Control-Request-Headers` entry against the rule (AWS S3 behaviour), answer `403` when no rule allows the request, echo the requested headers (so `Authorization` works for header-signed browser uploads) and send `Vary`.
+- `GetBucketCors` returns rule `ID`s and a `MaxAgeSeconds` of `0`.
+
 ## [0.4.2] - 2026-12-29
 
 ### Fixed

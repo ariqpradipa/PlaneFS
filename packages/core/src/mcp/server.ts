@@ -9,10 +9,12 @@ import {
   addProcessorNodeSchema,
   addTelegramBotSchema,
   addTelegramChannelSchema,
+  CorsConfigError,
   createBucketSchema,
   createS3KeySchema,
   createScopedTokenSchema,
   type DeploymentProfile,
+  normalizeCorsRules,
   type SystemStatusDTO,
   type PlanefsScopePermission,
   updateQuotaSchema,
@@ -988,7 +990,21 @@ export function createPlanefsMcpRouter(deps: McpServerDeps) {
         if (typeof args.encryptionEnabled === "boolean") updates.encryptionEnabled = args.encryptionEnabled;
         if (typeof args.dedupEnabled === "boolean") updates.dedupEnabled = args.dedupEnabled;
         if (typeof args.replicationFactor === "number") updates.replicationFactor = args.replicationFactor;
-        if (args.corsJson !== undefined) updates.corsJson = args.corsJson;
+        if (args.corsJson !== undefined) {
+          if (args.corsJson === null || args.corsJson === "") {
+            updates.corsJson = null;
+          } else {
+            try {
+              updates.corsJson = JSON.stringify(normalizeCorsRules(JSON.parse(String(args.corsJson))));
+            } catch (err) {
+              throw new ControlPlaneError(
+                err instanceof CorsConfigError ? err.message : "corsJson must be valid CORS rules JSON",
+                400,
+                "INVALID_CORS",
+              );
+            }
+          }
+        }
         if (args.policyJson !== undefined) updates.policyJson = args.policyJson;
         await db.update(schema.buckets).set(updates).where(eq(schema.buckets.id, authz.bucket.id));
         return { ok: true, bucket: authz.bucket.name, updated: Object.keys(updates) };
