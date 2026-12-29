@@ -67,7 +67,7 @@ docker compose --profile iscsi up -d
 docker compose --profile gateway up -d
 ```
 
-See **[`docs/protocols.md`](../../docs/protocols.md)** for full mount commands (Linux, macOS, Windows, iOS 18+, Proxmox, Kubernetes), TLS/mTLS & Mutual CHAP setup, and the iSCSI Workload Safety Matrix.
+See **[`docs/protocols.md`](../../docs/protocols.md)** for full mount commands (Linux, macOS, Windows, iOS 18+, Proxmox, Kubernetes), TLS/mTLS & Mutual CHAP setup, and the iSCSI Workload Safety Matrix, and **[`docs/deployment-best-practices.md`](../../docs/deployment-best-practices.md)** for VPS sizing, Telegram bot/channel pool sizing, WireGuard CIDR rules, and media/backup tuning.
 
 ## Optional Production Profiles
 

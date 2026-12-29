@@ -84,7 +84,7 @@ PlaneFS includes a full native **RFC 4918 Class 2** and **RFC 4331** WebDAV serv
 - **RFC 4918 Class 2 Locking (`webdav_locks`):** Portable Drizzle SQL lock table across Cloudflare D1, SQLite, and PostgreSQL supporting `exclusive` and `shared` write locks, `Depth: 0` and `Depth: infinity` ancestor/descendant conflict checks, `If` header evaluation, automatic timeout clamping (`60s`–`24h`, default `3600s`), lazy expiry cleanup, and recursive subtree cleanup on `DELETE`/`MOVE`.
 - **RFC 4331 Quotas & Standards:** Reports `quota-available-bytes` and `quota-used-bytes`, `current-user-principal` (RFC 5397), `Prefer: return=minimal` (RFC 8144), Windows live properties (`Win32CreationTime`, `Win32LastAccessTime`, `Win32LastModifiedTime`, `Win32FileAttributes`), and up to 8 KiB per-object WebDAV dead properties.
 - **Windows Explorer (MiniRedir) Root Compatibility:** Safely answers MiniRedir root discovery probes (`OPTIONS /`, `PROPFIND /`, `OPTIONS /_planefs/`) without interfering with authenticated S3 requests or S3 CORS preflights.
-- **Zero-Copy `COPY` / `MOVE`:** Reuses PlaneFS's O(1) metadata copy/move without re-uploading chunk data to Telegram.
+- **Zero-Copy `COPY` / `MOVE` & Truncation Protection:** Reuses PlaneFS's O(1) metadata copy/move without re-uploading chunk data to Telegram, and strictly validates declared `Content-Length` on streaming `PUT` uploads (returning `400 IncompleteBody` and releasing quota/chunks if a client or proxy disconnects mid-stream so partial objects are never committed).
 - **Media Playback & Upload Limits:**
   - **Playback:** Supports `HTTP 206 Partial Content`, `Accept-Ranges: bytes`, `If-Range`, and `PFENC1` partial-frame seek. On Cloudflare Free without a VPS processor, open-ended `Range: bytes=0-` requests use a **16 MiB sliding window** so Infuse, VLC, and Kodi stream multi-GB 4K movies seamlessly.
   - **Uploads:** Cloudflare Free and Paid Pro enforce Cloudflare's **100 MiB** single-`PUT` HTTP body cap; Self-Hosted Docker supports **unlimited streaming `PUT`** uploads. For multi-GB uploads on Cloudflare Free/Pro, use `planefs mount`, S3 multipart (`aws-cli`, `rclone`), or the Console uploader.
@@ -202,16 +202,23 @@ planefs mount media-vault ~/mnt/media --dry-run
 | Flag | Values | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `--backend` | `auto`, `fuse`, `nfs-loopback` | `auto` | Transport backend. `auto` selects `nfs-loopback` on Apple Silicon macOS (zero-kext) and `fuse` on Linux when `/dev/fuse` is available. |
-| `--cache-mode` | `full`, `writes`, `off` | `full` | Local read/write staging behavior (`full` caches reads + sparse write-back WAL; `writes` stages dirty writes only; `off` streams directly). |
-| `--cache-dir` | `<path>` | `~/.cache/planefs/mount/<bucket>` | Local staging and crash-recoverable WAL directory. |
+| `--cache-mode` | `writes`, `full`, `off` | `writes` | Local staging mode (`writes` stages dirty writes only—recommended for SMB/edge VPS; `full` also caches reads; `off` streams directly). |
+| `--cache-dir` | `<path>` | `~/.cache/planefs/mount/<bucket>` | Local staging (`objs/<ino>.stage`) and crash-recoverable WAL (`wal.log`) directory. |
+| `--max-cache-bytes` | `<bytes>` | `0` *(unlimited)* | Cap total uncommitted staged bytes on disk (`PLANEFS_MAX_CACHE_BYTES`). Returns `ENOSPC` cleanly and aborts failed commits instead of filling the host root disk. |
+| `--max-readahead-mb` | `<MiB>` | `32` | Cap in-RAM sequential media read-ahead buffer (`PLANEFS_MAX_READAHEAD_MB`). |
+| `--writeback-delay-ms` | `<ms>` | `1500` | Post-close settle delay (`PLANEFS_WRITEBACK_DELAY_MS`) before background upload starts (keeps `.partial~ -> .mkv` renames & quick rollbacks 100% local). |
+| `--sync-flush` | flag | `false` | Opt out of non-blocking async writeback and block `flush()`/`release()`/`fsync()` until remote upload finishes (not recommended for Samba/SMB3). |
+| `--allow-other` | flag | `false` | Allow non-root users (e.g. Samba `smbd`) to access the FUSE3 mount (`PLANEFS_ALLOW_OTHER=1`). Defaults permissions to `0777`/`0666` (`0555`/`0444` when `--read-only`). |
+| `--uid` / `--gid` | `<u32>` | current `euid`/`egid` | Override synthetic inode owner UID/GID (`PLANEFS_UID`, `PLANEFS_GID`). |
+| `--dir-mode` / `--file-mode` | `<octal>` | `0755`/`0644` *(or `0777`/`0666` with `--allow-other`)* | Override exposed POSIX directory/file modes (`PLANEFS_DIR_MODE`, `PLANEFS_FILE_MODE`). |
 | `--prefix` | `<prefix>` | `/` | Scope mount to a bucket subdirectory prefix. |
-| `--read-only` | flag | `false` | Mount filesystem read-only (`EROFS` on writes). |
+| `--read-only` | flag | `false` | Mount filesystem read-only (`EROFS` on writes; masks write bits to `0555`/`0444`). |
 | `--bin` | `<path>` | auto-discovered | Explicit path to `planefs-mount` binary (also honors `PLANEFS_MOUNT_BIN`). |
 | `--dry-run` | flag | `false` | Print resolved backend, binary path, argv, and redacted env without executing. |
 
 ### Platform Backends
 
-- **Linux (Native FUSE3 + `FUSE_PASSTHROUGH`):** When compiled with `--features fuse` and `/dev/fuse` is present, `planefs-mount` uses native FUSE3 with kernel page-cache preservation (`FOPEN_KEEP_CACHE`) and Linux 6.9+ `FUSE_PASSTHROUGH` backing-file acceleration for locally cached files. If `/dev/fuse` is unavailable (e.g., restricted containers), `--backend auto` falls back seamlessly to `nfs-loopback`.
+- **Linux (Native FUSE3 + `abi-7-28` 1 MiB Big Writes & In-Memory Xattrs):** When compiled with `--features fuse` and `/dev/fuse` is present, `planefs-mount` uses pure-Rust FUSE3 (`abi-7-28` enabling `FUSE_BIG_WRITES`, `FUSE_MAX_PAGES`, and `FUSE_ASYNC_READ` with `1 MiB` max write/readahead), kernel page-cache preservation (`FOPEN_KEEP_CACHE`), and a bounded per-inode xattr store (`InodeXattrStore`) supporting Samba `user.DOSATTRIB` and `vfs_streams_xattr`/`vfs_fruit`. If `/dev/fuse` is unavailable (e.g., restricted containers), `--backend auto` falls back seamlessly to `nfs-loopback`.
 - **macOS (Apple Silicon & Intel — Zero-Kext Loopback):** On Apple Silicon (`darwin/arm64`), `--backend auto` spawns an ephemeral `127.0.0.1:<port>` NFSv3 loopback server and mounts it via macOS's built-in `mount_nfs -o vers=3,tcp,port=<port>,mountport=<port>,nolocks,noresvport` — requiring **zero kernel extensions**, **no macFUSE**, **no SIP relaxation**, and **no Recovery Mode reboot**. Intel macOS systems with macFUSE installed can also opt into `--backend fuse`.
 - **Windows:** Supported via the **WinFsp** FUSE compatibility layer (or connect natively with zero client installs via [WebDAV](#2-webdav-_planefsdav--rfc-4918-class-2--rfc-4331) or [SMB 3.1.1](#5-smb-311-enterprise-shares-planefs-smb---profile-smb)).
 
@@ -221,8 +228,9 @@ planefs mount media-vault ~/mnt/media --dry-run
 
 - **Instant O(1) File & Non-Empty Folder Rename / Move:** Moving individual files (`POST /buckets/:name/object-copy` + delete) OR entire non-empty folder trees (`POST /buckets/:name/prefix-rename`, also powering WebDAV `MOVE` and MCP `planefs_rename_folder`) updates only metadata rows in SQLite/PostgreSQL/D1 while keeping inodes/filehandles intact (zero `ESTALE`) and transferring **0 bytes on Telegram**—even for 10 TB folders.
 - **Zero-Download Chunk-Spliced Partial Updates & Truncates:** Modifying a slice inside an existing multi-chunk file, appending bytes, or truncating a file (`POST /buckets/:name/object-patch`) splices untouched `PFENC1` Telegram chunks by reference (`object_chunks` slices) and uploads **only the touched byte ranges**—with **0 bytes downloaded from Telegram** and **0 bytes uploaded on pure truncates**.
-- **Constant-RAM Streaming Multi-GB Commits:** Brand-new or full-overwrite files larger than `4 MiB` stream straight from the local staging file on disk in `16 MiB` S3 Multipart Upload parts (`/uploads/{initiate,presign-parts,complete}`), keeping VFS RAM usage constant even for 10 GB+ files.
-- **Sparse Write-Back WAL (`PFWAL001`):** Absorbs random-offset writes, sparse pre-allocations, and noisy OS/editor temp churn (`.DS_Store`, `Thumbs.db`, `desktop.ini`, `._*`, `~$*`, `~WRL*.tmp`, `*.swp`, `*.crdownload`, `*.part`) locally in a CRC32C-checksummed `wal.log` persisted with `fdatasync`, coalescing dirty ranges before debounced background upload to PlaneFS (active on both `planefs-mount` and `planefs-gateway`). Uncommitted writes replay deterministically after a crash or restart.
+- **Non-Blocking Async Writeback Pool & Instant Multipart Cancellation:** By default in `planefs-mount` and `planefs-gateway` (disable with `--sync-flush`), FUSE `flush()`/`release()`/`fsync()`, local `.partial~ -> .mkv` renames, and NFS `COMMIT3` `fdatasync` the local stage + WAL in **`< 1 ms`** and enqueue remote upload to a bounded background worker pool (2 concurrent uploads, exponential retry backoff on `FloodWait`/5xx). `statfs`, `getattr`, `readdir`, and `read()` (served straight from `objs/<ino>.stage`) remain 100% non-blocking, open `O_RDONLY` readers never stall uploads, and `unlink()`/`O_TRUNC`/`rename()` during an active upload cancel the HTTP PUT in `< 50 ms` and invoke `POST /_planefs/api/v1/uploads/abort`.
+- **Constant-RAM Streaming Multi-GB Commits:** Brand-new or full-overwrite files larger than `4 MiB` stream straight from `objs/<ino>.stage` in S3 Multipart Upload parts (`/uploads/{initiate,presign-parts,complete}`), keeping VFS RAM usage constant (`~50–70 MiB` peak) even for 10 GB+ files.
+- **Metadata-Only Coalesced WAL (`PFWAL001` `WriteMeta`):** Absorbs random-offset writes, sparse pre-allocations, and noisy OS/editor temp churn (`.DS_Store`, `Thumbs.db`, `desktop.ini`, `._*`, `~$*`, `~WRL*.tmp`, `*.swp`, `*.crdownload`, `*.part`, `*.partial~`) locally with cached stage FDs and `4 MiB` coalesced metadata-only WAL records (keeping `wal.log` at **~170 KiB** for a 4 GiB transfer instead of gigabytes) plus bounded-memory streaming WAL recovery on startup (zero startup OOM). Clean unmount / `SIGTERM` runs an RPO=0 `flush_all()`.
 - **Dual-Cursor Media-Adaptive Prefetcher:** Separates **head probes (`0..1 MiB`)** and **tail probes (`EOF - 2 MiB..EOF`)** from the active sequential playback cursor. When `ffprobe`, VLC, Plex, or Jellyfin jumps to EOF to parse MP4 `moov` atoms or MKV `Cues`, it fetches only the tiny tail range without downloading a full 16 MiB chunk or resetting mid-file sequential read-ahead (`1 -> 2 -> 4 -> 8 -> 16 MiB` adaptive window, up to `48 MiB` / 3 chunks buffered ahead, `2 MiB` out-of-order tolerance).
 
 ---
@@ -237,7 +245,7 @@ planefs mount media-vault ~/mnt/media --dry-run
 
 - **Single-Port TCP `2049`:** Multiplexes both `MOUNT v3 (program 100005)` and `NFS v3 (program 100003)` on TCP `2049` — only **one TCP port** is required through your LAN/VPN firewall.
 - **46-Byte HMAC-SHA256-128 Stateless Filehandles:** Every filehandle uses the exact 46-byte layout `[version(1) | kind(1) | tenant_hash(8) | bucket_id(8) | inode_id(8) | gen(4) | hmac_sha256_128(16)]` (well within RFC 1813's 64-byte `FHSIZE3`), verified in constant time on every RPC. Forged or cross-tenant handles are immediately rejected with `NFS3ERR_BADHANDLE (10001)`.
-- **`UNSTABLE -> COMMIT3` Staging:** Stages async `WRITE` RPCs locally in `PlaneFsVfs` and flushes durably on `COMMIT3` using a boot-unique 8-byte `writeverf3` for crash consistency (`FSINFO` advertises `1 MiB` `rtmax`/`wtmax` and `64 KiB` `dtpref`).
+- **Non-Blocking `UNSTABLE -> COMMIT3` Async Writeback:** Stages async `WRITE` RPCs locally in `PlaneFsVfs`, `fdatasync`s the local stage + WAL in `< 1 ms` on `COMMIT3` (returning a boot-unique 8-byte `writeverf3` so Linux NFSv3 clients never hit `timeo=600` RPC timeouts on multi-GB copies), and drains uploads via the bounded background writeback pool (`FSINFO` advertises `1 MiB` `rtmax`/`wtmax` and `64 KiB` `dtpref`; multi-user exports default to `0777`/`0666` RW or `0555`/`0444` RO, configurable via `--nfs-dir-mode`/`--nfs-file-mode`).
 - **Transparent Telegram Backpressure (`NFS3ERR_JUKEBOX`):** Maps Telegram `FloodWait` rate limits (`VfsError::RateLimited`) directly to RFC 1813 `NFS3ERR_JUKEBOX (10008)` so Linux, macOS, and BSD kernel NFS clients pause and retry cleanly instead of failing applications with `EIO`.
 - **RFC 9289 TLS 1.3 & Mutual TLS (`mTLS`):** Implements `AUTH_TLS (7)` -> `"STARTTLS"` with seamless in-place `tokio-rustls` TLS 1.3 upgrade (`PLANEFS_NFS_TLS_CERT`, `PLANEFS_NFS_TLS_KEY`, optional `PLANEFS_NFS_TLS_CA`). Manage client SHA-256 certificate fingerprints via `planefs gateway credentials create --kind nfs_mtls`.
 - **Opt-In RFC 1833 `PORTMAP` (`:111`):** Disabled by default (`PLANEFS_ENABLE_PORTMAP=false`). Enable it (and publish TCP/UDP `111` in Docker Compose, ensuring host `rpcbind` is stopped) when mounting from legacy clients such as **Windows Services for NFS** or **VMware ESXi**.
@@ -356,6 +364,8 @@ spec:
 - **Zero-Plaintext NT Hash Pipeline:** When you mint an SMB credential, the PlaneFS control plane generates a 32-character high-entropy secret, shows it **once**, derives the RFC 1320 MD4(UTF-16LE) NT hash, wraps **only** the 32-hex-char NT hash with `pfk2` (`ML-KEM-768` + `AES-256-GCM`), and permanently discards the plaintext password.
 - **Automated Sync (`sync-smb.py`):** Polls `GET /_planefs/api/v1/gateways/sync-bundle` every 15 seconds (configurable via `PLANEFS_SMB_SYNC_INTERVAL`, or use `PLANEFS_SMB_STATIC_BUNDLE` for airgapped setups), injects NT hashes directly into Samba `tdbsam` via `pdbedit --set-nt-hash=<ntHashHex>` (redacted from all logs and error strings), and atomically writes `/etc/samba/shares.conf` with per-share `valid users`, `write list`, and `hosts allow` CIDR allowlists.
 - **Instant Better Auth Ban & Revocation:** Banning a user or revoking an SMB credential immediately omits them from `sync-bundle`. On the next sync cycle, `sync-smb.py` deletes the user from `tdbsam` (`pdbedit -x`), removes them from `shares.conf`, reloads `smbd`, and **forcefully drops active sessions** with `smbcontrol smbd close-share <share>`.
+- **Non-Root Fail-Closed RootFS Guard & Multi-User Permissions:** `sync-smb.py` launches `planefs-mount` with `--allow-other --dir-mode 0777 --file-mode 0666 --cache-mode writes` and generates per-share `create mask = 0666`, `directory mask = 0777`, `dos filetimes = yes`, and `dos filemode = yes` (with `strict sync = no` in `[global]`). Authenticated Samba users (`valid users`, `read only`, `write list`, `hosts allow`) pass `check_parent_access_fsp` and `SetLastWriteTime` **without `force user = root`**, so if a FUSE mount ever dies, the underlying `chmod 0000` mountpoint stays 100% fail-closed (`EACCES`) while `sync-smb.py` withholds the share and calls `smbcontrol smbd close-share`.
+- **WireGuard / Tailscale `POINTOPOINT` Binding:** When binding Samba to a WireGuard or Tailscale VPN interface on bare-metal VMs, always pass explicit IP/CIDR (`interfaces = 10.99.0.1/24 127.0.0.1/8` + `bind interfaces only = yes`; `install.sh --bind-ip` does this automatically) rather than a bare interface name like `wg0` (which Samba skips as non-broadcast).
 
 ### OS Hardening & Compatibility Highlights
 
@@ -404,14 +414,15 @@ net use M: \\smb.yourdomain.com\media-vault /TRANSPORT:QUIC /user:pfs_smb_YOUR_U
 2. Enter `smb://10.0.0.10` (over your LAN or Tailscale VPN) -> **Registered User** -> enter your `pfs_smb_*` username and secret.
 3. Because `planefs-smb` sets `fruit:nfs_aces = no`, reading, creating folders, and saving files from iOS 18+ works cleanly without permission errors.
 
-#### Linux (`cifs-utils`)
+#### Linux (`cifs-utils` — Proxmox VE / Media Servers / Workstations)
 ```bash
 sudo apt install -y cifs-utils
 sudo mkdir -p /mnt/planefs-smb
 sudo mount -t cifs //10.0.0.10/media-vault /mnt/planefs-smb \
-  -o username=pfs_smb_YOUR_USER,vers=3.1.1,seal,uid=$(id -u),gid=$(id -g)
+  -o username=pfs_smb_YOUR_USER,vers=3.1.1,seal,uid=$(id -u),gid=$(id -g),rsize=1048576,wsize=1048576,echo_interval=30,_netdev
 # Add `,port=1445` when connecting over the alternate TCP port.
 ```
+*(See [`docs/deployment-best-practices.md`](deployment-best-practices.md#5-multi-gb-smb-311-fuse3--nfsv3-tuning-media--proxmox) for Proxmox LXC bind-mount and Sonarr/Radarr/Plex tuning.)*
 
 ---
 
@@ -428,7 +439,8 @@ sudo mount -t cifs //10.0.0.10/media-vault /mnt/planefs-smb \
   > [!CAUTION]
   > **Local NVMe/SSD WAL is strictly mandatory for every Read-Write iSCSI LUN.** `CowPfencBlockStore` refuses to open a Read-Write LUN without a persistent local WAL path (`WalRequiredForReadWrite`; Read-Only LUNs may omit WAL). Mount `/var/lib/planefs/wal` (`planefs_iscsi_wal`) on fast local NVMe/SSD — **never** on `tmpfs`, ephemeral container disks, or remote network storage!
   - Why: Linux (`30s`) and Windows (`60s`) SCSI initiators will offline or corrupt a block device if synchronous writes block on remote Telegram uploads. PlaneFS appends CRC32C-checksummed write records to the local NVMe WAL and calls `fdatasync` (`File::sync_data()`) in **`< 1 ms`** on `FUA` / `SYNCHRONIZE CACHE`, acknowledging the initiator immediately while flushing slabs to Telegram asynchronously.
-  - On restart or power loss, `planefs-gateway` verifies the `PFBLKMF1` manifest, replays all CRC32C-valid committed WAL records, and cleanly truncates any torn tail record. Clean shutdown performs an RPO=0 `flush_and_quiesce()`.
+  - On restart or power loss, `planefs-gateway` verifies the `PFBLKMF1` manifest, replays all CRC32C-valid committed WAL records using a **bounded 64 KiB streaming reader** (zero startup OOM even on large WALs), and cleanly truncates any torn tail record. During normal operation, a periodic 5-second background flusher flushes dirty slabs automatically once dirty RAM reaches `16 MiB` or WAL reaches `50%`, and clean shutdown performs an RPO=0 `flush_and_quiesce()`.
+  - **Mandatory Slab Key:** Set `PLANEFS_ISCSI_SLAB_KEY` (`openssl rand -hex 32`) in production; `planefs-gateway` fails closed if neither `PLANEFS_ISCSI_SLAB_KEY` nor `MASTER_ENCRYPTION_KEY` is provided.
 - **Thin Provisioning, `UNMAP` / TRIM & O(1) CoW Snapshots:**
   - Advertises `LBPU=1`, `LBPWS=1`, `LBPRZ=1`, and `LBPME=1` (SBC-4 VPD `0xB0`/`0xB2`), reclaiming freed blocks on `UNMAP` / `WRITE SAME (UNMAP)`, eliding all-zero blocks, and compacting fragmented slabs.
   - **O(1) CoW Snapshots:** Taking a snapshot atomically bumps the LUN generation (`gen N -> N+1`), freezing all `gen N` slabs as an immutable point-in-time snapshot with zero data copying.
@@ -545,6 +557,7 @@ Because authoritative cold slabs live on Telegram channels behind your local NVM
   - `planefs gateway exports [list|create|delete]` — Manage NFSv3+TLS exports.
   - `planefs gateway luns [list|create|delete|snapshot]` — Manage iSCSI LUNs and O(1) CoW snapshots.
 - **REST API & MCP Server:** Full endpoint and tool documentation (including `/_planefs/dav/*`, `/_planefs/api/v1/gateways/*`, and all 6 scoped MCP gateway tools) lives in [`docs/api-and-mcp.md`](api-and-mcp.md).
+- **Production Deployment Best Practices & Troubleshooting:** [`docs/deployment-best-practices.md`](deployment-best-practices.md)
 - **System Architecture:** See [`docs/architecture.md`](architecture.md).
 - **Deployment Guides:**
   - [`deploy/cloudflare-free/README.md`](../deploy/cloudflare-free/README.md) — $0/mo Cloudflare Free (S3 + WebDAV + FUSE)

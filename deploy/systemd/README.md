@@ -92,8 +92,9 @@ curl -fsSL https://raw.githubusercontent.com/ariqpradipa/PlaneFS/main/deploy/sys
 
 After bootstrapping your Super Admin in `https://storage.example.com/_planefs/`:
 1. Go to **Access & Keys -> MCP & Management API** and mint an `instance_admin` API token (`pfs_mgmt_...`).
-2. Add `PLANEFS_GATEWAY_TOKEN=pfs_mgmt_...` to `/etc/planefs/planefs.env` (and set `PLANEFS_ENABLE_ISCSI=true` if enabling iSCSI).
-3. Restart the gateway services:
+2. Add `PLANEFS_GATEWAY_TOKEN=pfs_mgmt_...` to `/etc/planefs/planefs.env` (verify `PLANEFS_SYNC_BUNDLE=true` and `PLANEFS_ISCSI_SLAB_KEY` are set — `install.sh` populates both automatically).
+3. Recommended for edge VPSs hosting multi-GB SMB/NFS writes: set `PLANEFS_MAX_CACHE_BYTES` (e.g., `10737418240` for `10 GiB`, roughly `<= 50%` of free VPS disk) so bursty staging never fills `/`.
+4. Restart the gateway services:
    ```bash
    # systemd (Debian / Ubuntu / Arch / Fedora / openSUSE):
    sudo systemctl restart planefs-gateway planefs-smb-sync
@@ -101,6 +102,9 @@ After bootstrapping your Super Admin in `https://storage.example.com/_planefs/`:
    # OpenRC (Alpine Linux):
    sudo rc-service planefs-gateway restart && sudo rc-service planefs-smb-sync restart
    ```
+
+> [!TIP]
+> **Production Tuning & Troubleshooting:** Read **[`docs/deployment-best-practices.md`](../../docs/deployment-best-practices.md)** for Telegram bot/channel pool sizing, WireGuard `POINTOPOINT` Samba CIDR rules, non-root fail-closed SMB security (do not add `force user = root`), Proxmox/Sonarr/Radarr CIFS mount options, and disaster recovery checklists.
 
 ---
 
@@ -132,7 +136,7 @@ Then run `sudo nixos-rebuild switch`.
 
 ## Zero-RAM Remote VPN Recommendation (Native Kernel WireGuard)
 
-For remote **NFSv3, SMB 3.1.1, and iSCSI** access to a bare-metal VPS, use **native Linux kernel WireGuard (`wg-quick`)** — it runs directly inside the kernel with **0 MB userspace RAM**, sub-millisecond overhead, and no TCP-over-TCP congestion stalls. Set `PLANEFS_GATEWAY_HOST=<your-wg0-ip>` in `/etc/planefs/planefs.env`.
+For remote **NFSv3, SMB 3.1.1, and iSCSI** access to a bare-metal VPS, use **native Linux kernel WireGuard (`wg-quick`)** — it runs directly inside the kernel with **0 MB userspace RAM**, sub-millisecond overhead, and no TCP-over-TCP congestion stalls. Pass `--bind-ip <your-wg0-ip>` to `install.sh` (or set `PLANEFS_GATEWAY_HOST=<your-wg0-ip>` in `/etc/planefs/planefs.env` and explicit IP/CIDR `interfaces = <your-wg0-ip>/24 127.0.0.1/8` in `/etc/samba/smb.conf` so Samba binds cleanly to `POINTOPOINT` WireGuard interfaces).
 
 ---
 

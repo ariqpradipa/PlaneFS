@@ -71,10 +71,10 @@ Read the complete protocol setup, client mount commands, security rules, and iSC
   - Bucket Versioning + DeleteMarkers, CORS, Tagging, Lifecycle rules, JSON Bucket Policies, Object Lock (WORM), Conditional Writes (`If-None-Match` / `If-Match`), `HEAD ?partNumber=N`, `416 Content-Range`, `304 Not Modified`, and Telegram `FloodWait` -> S3 `503 SlowDown`.
 - **Native Multi-Protocol Access (WebDAV, FUSE, NFSv3+TLS, SMB 3.1.1 & iSCSI):**
   - **WebDAV (`/_planefs/dav/*`):** RFC 4918 Class 2 locking (`webdav_locks`), RFC 4331 quotas, `pfs_dav_*` + `PFSA*` + Bearer auth, Windows Explorer MiniRedir support, macOS Finder, Linux `davfs2`, Infuse/VLC/Kodi, Obsidian/Joplin/Zotero — works natively even on **Cloudflare Free ($0/mo)** with a 16 MiB open-range streaming window!
-  - **FUSE (`planefs mount`):** Client-side Rust daemon over HTTPS (works on all 4 modes!) with Linux FUSE3 + `FUSE_PASSTHROUGH`, zero-kext Apple Silicon macOS NFSv3 loopback, Windows WinFsp, sparse crash-recoverable WAL, and dual-cursor MP4 `moov` media prefetching.
-  - **NFSv3 + RFC 9289 TLS (`planefs-gateway`):** Single-port TCP `2049`, 46-byte HMAC-SHA256-128 stateless filehandles, `UNSTABLE -> COMMIT3`, `NFS3ERR_JUKEBOX` on `FloodWait`, TLS 1.3 / mTLS (`xprtsec=mtls`), and opt-in `PORTMAP :111`.
-  - **SMB 3.1.1 (`planefs-smb`):** Hardened Samba 4.x over FUSE3 with zero-plaintext `pfk2`-wrapped NT hash sync, instant Better Auth ban disconnection, Windows 11 24H2 mandatory signing/encryption, macOS `vfs_fruit`, iOS 18+ `fruit:nfs_aces = no`, alt TCP `1445`, and optional SMB over QUIC (UDP `443`).
-  - **iSCSI Block Storage (`planefs-gateway`):** Pure-Rust RFC 7143 + SBC-4 target with `64 KiB` virtual blocks mapped 1:1 to `PFENC1` frames, mandatory persistent local NVMe/SSD WAL (`fdatasync < 1 ms`), `UNMAP`/TRIM reclamation, O(1) CoW snapshots, Mutual CHAP, and exclusive single-writer fencing (`0x0207`).
+  - **FUSE (`planefs mount`):** Client-side Rust daemon over HTTPS (works on all 4 modes!) with pure-Rust Linux FUSE3 (`abi-7-28` 1 MiB big writes + in-memory xattrs), zero-kext Apple Silicon macOS NFSv3 loopback, WinFsp, non-blocking async writeback with instant multipart cancellation (`uploads/abort`), 4 MiB coalesced metadata-only WAL, and dual-cursor MP4 `moov` media prefetching.
+  - **NFSv3 + RFC 9289 TLS (`planefs-gateway`):** Single-port TCP `2049`, 46-byte HMAC-SHA256-128 stateless filehandles, non-blocking async `UNSTABLE -> COMMIT3`, `NFS3ERR_JUKEBOX` on `FloodWait`, TLS 1.3 / mTLS (`xprtsec=mtls`), and opt-in `PORTMAP :111`.
+  - **SMB 3.1.1 (`planefs-smb`):** Hardened Samba 4.x over non-blocking FUSE3 with zero-plaintext `pfk2`-wrapped NT hash sync, non-root fail-closed `chmod 0000` mountpoint protection, instant Better Auth ban disconnection, Windows 11 24H2 mandatory signing/encryption, macOS `vfs_fruit`, iOS 18+ `fruit:nfs_aces = no`, alt TCP `1445`, and optional SMB over QUIC (UDP `443`).
+  - **iSCSI Block Storage (`planefs-gateway`):** Pure-Rust RFC 7143 + SBC-4 target with `64 KiB` virtual blocks mapped 1:1 to `PFENC1` frames, 512B/4Kn sector sizes, mandatory persistent local NVMe/SSD WAL (`fdatasync < 1 ms`, streaming bounded-RAM replay & 5s background slab flusher), `UNMAP`/TRIM reclamation, O(1) CoW snapshots, Mutual CHAP, and exclusive single-writer fencing (`0x0207`).
 - **High-Speed Universal Media Streaming (S3 + `/_planefs/stream/*`):**
   - Arbitrary timestamp scrubbing (`HTTP 206 Partial Content`, `Accept-Ranges: bytes`, `If-Range`) across multi-chunk encrypted objects with partial-frame decryption and 3-chunk concurrent lookahead prefetch.
   - Cloudflare Workers Free open-range windowing (prevents memory/subrequest exhaustion on `Range: bytes=0-`), HLS/DASH playlist token rewriting, universal MIME detection (video, audio, images/RAW/HEIC, PDF, 3D models, fonts), and interactive Console media & image viewers.
@@ -249,6 +249,7 @@ RUSTFLAGS="-D warnings" pnpm verify:all
 
 ## Documentation & Community
 
+- **Production Deployment Best Practices & Runbook (VPS Sizing, Telegram Pools, WireGuard, Proxmox/Media & Troubleshooting):** [`docs/deployment-best-practices.md`](docs/deployment-best-practices.md)
 - **Multi-Protocol Storage Guide (WebDAV, FUSE, NFSv3+TLS, SMB 3.1.1 & iSCSI):** [`docs/protocols.md`](docs/protocols.md)
 - **Local Telegram Bot API Server Guide (64–512 MiB Chunks & Zero-Migration Upgrade):** [`docs/local-bot-api.md`](docs/local-bot-api.md)
 - **Architecture & Storage Pipeline:** [`docs/architecture.md`](docs/architecture.md)
