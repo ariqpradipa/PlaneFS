@@ -10,6 +10,7 @@ import { Hono } from "hono";
 import type { PlanefsAuth } from "../auth/create-auth.js";
 import * as schema from "../db/schema.sqlite.js";
 import { resolveStreamingContentType } from "../media/mime.js";
+import { resolvePublicRequestOrigin } from "../security/hardening.js";
 import {
   evaluateIfRange,
   evaluateReadConditionals,
@@ -274,6 +275,7 @@ function normalizeHostPort(hostname: string, port: string, protocol: string): st
 
 function parseAndValidateDestination(
   req: Request,
+  fallbackBaseUrl?: string,
 ): { ok: true; dest: Extract<ParsedDavPath, { ok: true; kind: "object" }> } | { ok: false; status: 400 | 403 | 502; reason: string } {
   const rawDest = req.headers.get("destination")?.trim();
   if (!rawDest) {
@@ -281,17 +283,13 @@ function parseAndValidateDestination(
   }
 
   const reqUrl = new URL(req.url);
-  const reqProto =
-    req.headers.get("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase() === "https"
-      ? "https:"
-      : reqUrl.protocol;
-  const reqHostHeader = req.headers.get("x-forwarded-host")?.split(",")[0]?.trim() || req.headers.get("host") || reqUrl.host;
   let reqHostUrl: URL;
   try {
-    reqHostUrl = new URL(`${reqProto}//${reqHostHeader}`);
+    reqHostUrl = new URL(resolvePublicRequestOrigin(req, fallbackBaseUrl));
   } catch {
     reqHostUrl = reqUrl;
   }
+  const reqProto = reqHostUrl.protocol;
 
   let destPathname: string;
   if (rawDest.startsWith("/")) {
@@ -1839,7 +1837,7 @@ export function createWebDavRouter(deps: WebDavRouterDeps) {
             return textErrorResponse(403, `Cannot ${method} WebDAV root or bucket root`, req);
           }
 
-          const destParsed = parseAndValidateDestination(req);
+          const destParsed = parseAndValidateDestination(req, deps.baseURL);
           if (!destParsed.ok) {
             return textErrorResponse(destParsed.status, destParsed.reason, req);
           }

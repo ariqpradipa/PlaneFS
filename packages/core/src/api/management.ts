@@ -48,6 +48,7 @@ import * as schema from "../db/schema.sqlite.js";
 import { generatePresignedUrl } from "../s3/sigv4.js";
 import {
   appendSignedAuditLog,
+  resolvePublicRequestOrigin,
   validateOutboundUrlForSsrf,
   verifyAuditLogChain,
 } from "../security/hardening.js";
@@ -332,7 +333,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
   });
 
   api.get("/openapi.json", (c) => {
-    const origin = new URL(c.req.url).origin;
+    const origin = resolvePublicRequestOrigin(c.req.raw, deps.baseURL);
     return c.json({
       openapi: "3.1.0",
       info: {
@@ -448,7 +449,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
     if (!parsed.success) {
       return c.json({ error: parsed.error.issues[0]?.message ?? "Invalid token payload" }, 400);
     }
-    const origin = new URL(c.req.url).origin;
+    const origin = resolvePublicRequestOrigin(c.req.raw, deps.baseURL);
     const res = await createScopedToken(cpDeps, principal, parsed.data, origin);
     return c.json(res, 201);
   });
@@ -1574,7 +1575,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
       const disp = body.inline ? "inline" : "attachment";
       queryParams["response-content-disposition"] = `${disp}; filename="${body.downloadFilename.replace(/"/g, "")}"`;
     }
-    const reqOrigin = new URL(c.req.url).origin;
+    const reqOrigin = resolvePublicRequestOrigin(c.req.raw, deps.baseURL);
     const url = await generatePresignedUrl({
       method: body.method ?? "GET",
       baseUrl: reqOrigin,
@@ -1624,7 +1625,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
       expiresSeconds,
     });
 
-    const reqOrigin = new URL(c.req.url).origin;
+    const reqOrigin = resolvePublicRequestOrigin(c.req.raw, deps.baseURL);
     const encodedKey = body.key
       .split("/")
       .map((s) => encodeURIComponent(s))
@@ -1699,7 +1700,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
 
     if (size <= partSize) {
       const signer = await getOrCreateInternalSignerKey(principal, bucket);
-      const reqOrigin = new URL(c.req.url).origin;
+      const reqOrigin = resolvePublicRequestOrigin(c.req.raw, deps.baseURL);
       const putUrl = await generatePresignedUrl({
         method: "PUT",
         baseUrl: reqOrigin,
@@ -1734,7 +1735,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
     const bucket = await assertBucketAccess(principal, bucketName, "objects:write", key);
     if (!bucket) return c.json({ error: "Bucket not found" }, 404);
     const signer = await getOrCreateInternalSignerKey(principal, bucket);
-    const reqOrigin = new URL(c.req.url).origin;
+    const reqOrigin = resolvePublicRequestOrigin(c.req.raw, deps.baseURL);
 
     const urls: Record<number, string> = {};
     for (const pn of partNumbers) {

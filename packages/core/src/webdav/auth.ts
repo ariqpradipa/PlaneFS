@@ -28,6 +28,7 @@ import {
 import { base64ToBytes, sha256Hex, timingSafeEqualString } from "../crypto/hash.js";
 import { decryptSecretString, normalizeMasterKey } from "../crypto/pfenc.js";
 import * as schema from "../db/schema.sqlite.js";
+import { isRequestHttps } from "../security/hardening.js";
 
 export type WebDavAction = "read" | "write" | "delete" | "list";
 
@@ -76,9 +77,8 @@ function isLoopbackHost(hostname: string): boolean {
 
 export function isRequestSecureOrLoopback(req: Request): boolean {
   try {
+    if (isRequestHttps(req)) return true;
     const url = new URL(req.url);
-    const forwardedProto = req.headers.get("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase();
-    if (url.protocol === "https:" || forwardedProto === "https") return true;
     const hostHeader = req.headers.get("host");
     const hostName = hostHeader ? hostHeader.replace(/:\d+$/, "") : url.hostname;
     return isLoopbackHost(hostName) && isLoopbackHost(url.hostname);

@@ -26,6 +26,7 @@ import {
   timingSafeEqualString,
 } from "../crypto/hash.js";
 import * as schema from "../db/schema.sqlite.js";
+import { resolvePublicRequestOrigin } from "../security/hardening.js";
 import { S3DomainError, type PlanefsStorageEngine } from "../storage/engine.js";
 import { TelegramFloodWaitError } from "../telegram/types.js";
 import { isStreamableMediaKey, resolveStreamingContentType } from "../media/mime.js";
@@ -1296,9 +1297,10 @@ export function createS3Handler(opts: S3GatewayOptions) {
         applyBucketCorsHeaders(h, req, bucket.corsJson);
         h.set("etag", quoteEtag(completed.etag));
         if (completed.versionId) h.set("x-amz-version-id", completed.versionId);
+        const publicOrigin = resolvePublicRequestOrigin(req);
         return xmlResp(
           buildCompleteMultipartXml({
-            location: `${url.origin}/${bucket.name}/${key}`,
+            location: `${publicOrigin}/${bucket.name}/${key}`,
             bucket: bucket.name,
             key,
             etag: completed.etag,

@@ -334,6 +334,80 @@ export async function verifyAuditLogChain(params: {
   };
 }
 
+function parseForwardedHeaderField(req: Request, field: "proto" | "host"): string | null {
+  const raw = req.headers.get("forwarded");
+  if (!raw) return null;
+  const firstHop = raw.split(",")[0] ?? "";
+  const match = new RegExp(`(?:^|;)\\s*${field}=(?:"([^"]+)"|([^;\\s]+))`, "i").exec(firstHop);
+  return (match?.[1] ?? match?.[2] ?? null)?.trim() || null;
+}
+
+/**
+ * Returns true if the client-facing request arrived over HTTPS (direct TLS, X-Forwarded-Proto,
+ * RFC 7239 Forwarded, or Cloudflare CF-Visitor). Safe across multi-hop proxies ("https, http").
+ */
+export function isRequestHttps(req: Request): boolean {
+  try {
+    const url = new URL(req.url);
+    if (url.protocol === "https:") return true;
+    const xfp = req.headers.get("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase();
+    if (xfp === "https") return true;
+    const fwdProto = parseForwardedHeaderField(req, "proto")?.toLowerCase();
+    if (fwdProto === "https") return true;
+    const cfVisitor = req.headers.get("cf-visitor");
+    if (cfVisitor && /"scheme"\s*:\s*"https"/i.test(cfVisitor)) return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolves the real client-facing origin (`https://storage.example.com`) behind reverse proxies
+ * (Nginx, Caddy, Cloudflare, Traefik, Envoy) while preserving loopback (`http://127.0.0.1:9000`)
+ * for local same-host callers like `planefs-gateway` / `planefs-smb`.
+ */
+export function resolvePublicRequestOrigin(req: Request, fallbackBaseUrl?: string): string {
+  const reqUrl = new URL(req.url);
+  const xfp = req.headers.get("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase();
+  const fwdProto = parseForwardedHeaderField(req, "proto")?.toLowerCase();
+  let proto =
+    xfp === "https" || xfp === "http"
+      ? xfp
+      : fwdProto === "https" || fwdProto === "http"
+        ? fwdProto
+        : isRequestHttps(req)
+          ? "https"
+          : reqUrl.protocol.replace(":", "");
+
+  const rawHost =
+    req.headers.get("x-forwarded-host")?.split(",")[0]?.trim() ||
+    parseForwardedHeaderField(req, "host") ||
+    req.headers.get("host")?.trim() ||
+    reqUrl.host;
+
+  // Reject malformed / injected host values cleanly
+  const safeHost = rawHost && !/[\s/@\\]/.test(rawHost) ? rawHost : reqUrl.host;
+
+  // If proxy omitted X-Forwarded-Proto but Host matches an https:// BETTER_AUTH_URL, upgrade to https
+  if (proto === "http" && fallbackBaseUrl) {
+    try {
+      const fb = new URL(fallbackBaseUrl);
+      if (fb.protocol === "https:" && fb.host.toLowerCase() === safeHost.toLowerCase()) {
+        proto = "https";
+      }
+    } catch {
+      // ignore invalid fallbackBaseUrl
+    }
+  }
+
+  try {
+    return new URL(`${proto}://${safeHost}`).origin;
+  } catch {
+    return reqUrl.origin;
+  }
+}
+
 export function applyHttpSecurityHeaders(res: Response, req: Request): void {
   const url = new URL(req.url);
   const path = url.pathname;
@@ -344,8 +418,7 @@ export function applyHttpSecurityHeaders(res: Response, req: Request): void {
   if (!h.has("referrer-policy")) h.set("referrer-policy", "no-referrer");
 
   // Enforce HSTS whenever served over HTTPS
-  const isHttps = url.protocol === "https:" || req.headers.get("x-forwarded-proto") === "https";
-  if (isHttps && !h.has("strict-transport-security")) {
+  if (isRequestHttps(req) && !h.has("strict-transport-security")) {
     h.set("strict-transport-security", "max-age=63072000; includeSubDomains; preload");
   }
 
@@ -426,9 +499,11 @@ export function isTrustedCsrfOrigin(req: Request, baseURL: string): boolean {
   try {
     const reqUrl = new URL(req.url);
     const parsedBase = new URL(baseURL).origin;
+    const publicOrigin = resolvePublicRequestOrigin(req, baseURL);
     const allowed = new Set<string>([
       reqUrl.origin,
       parsedBase,
+      publicOrigin,
       "http://localhost:5173",
       "http://localhost:9000",
       "http://localhost:8787",
@@ -437,7 +512,7 @@ export function isTrustedCsrfOrigin(req: Request, baseURL: string): boolean {
     if (parsedBase.includes("localhost")) allowed.add(parsedBase.replace("localhost", "127.0.0.1"));
     const host = req.headers.get("host");
     if (host) {
-      const proto = req.headers.get("x-forwarded-proto") || reqUrl.protocol.replace(":", "");
+      const proto = isRequestHttps(req) ? "https" : reqUrl.protocol.replace(":", "");
       allowed.add(`${proto}://${host}`);
     }
     return allowed.has(origin);

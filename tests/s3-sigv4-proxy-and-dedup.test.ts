@@ -2,14 +2,18 @@ import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
 import {
   applySqliteSchemaSync,
+  createPlanefsApp,
   deriveSigV4SigningKey,
   EMPTY_SHA256_HEX,
   extractCanonicalQueryString,
   extractCanonicalUri,
   hmacSha256Hex,
+  isRequestHttps,
+  isRequestSecureOrLoopback,
   MemoryTelegramTransport,
   parseSigV4Request,
   PlanefsStorageEngine,
+  resolvePublicRequestOrigin,
   sha256Hex,
   sqliteSchema,
   type TelegramTransport,
@@ -314,6 +318,227 @@ describe("Atomic Chunk Uploads, Bot Failover & Convergent Encrypted Deduplicatio
       await engine.putObject({ bucket: bucket!, key: "file-resurrected.bin", body: payload });
       const vRes = (await engine.getObjectVersion(bucket!.id, "file-resurrected.bin"))!;
       expect(Buffer.compare(Buffer.from((await engine.readObjectData({ bucket: bucket!, version: vRes })).body), Buffer.from(payload))).toBe(0);
+    } finally {
+      sqlite.close();
+    }
+  });
+});
+
+describe("Cross-Protocol Reverse-Proxy Origin Resolution (WebDAV, Streaming, FUSE/NFS/SMB/iSCSI, Console & MCP)", () => {
+  it("resolves https:// public origins from X-Forwarded-Proto, Forwarded, CF-Visitor, and X-Forwarded-Host while preserving loopback", () => {
+    // Multi-hop Nginx/Cloudflare X-Forwarded-Proto
+    const reqXfp = new Request("http://127.0.0.1:9000/_planefs/api/v1/objects/presign", {
+      headers: {
+        host: "storage.example.com",
+        "x-forwarded-proto": "https, http",
+      },
+    });
+    expect(isRequestHttps(reqXfp)).toBe(true);
+    expect(isRequestSecureOrLoopback(reqXfp)).toBe(true);
+    expect(resolvePublicRequestOrigin(reqXfp, "https://storage.example.com")).toBe("https://storage.example.com");
+
+    // RFC 7239 Forwarded header (Caddy / Envoy)
+    const reqFwd = new Request("http://127.0.0.1:9000/_planefs/dav/media/", {
+      headers: {
+        host: "127.0.0.1:9000",
+        forwarded: 'for=203.0.113.10;proto=https;host="files.example.com"',
+      },
+    });
+    expect(isRequestHttps(reqFwd)).toBe(true);
+    expect(isRequestSecureOrLoopback(reqFwd)).toBe(true);
+    expect(resolvePublicRequestOrigin(reqFwd)).toBe("https://files.example.com");
+
+    // Cloudflare CF-Visitor JSON header
+    const reqCf = new Request("http://storage.example.com/_planefs/dav/media/", {
+      headers: {
+        host: "storage.example.com",
+        "cf-visitor": '{"scheme":"https"}',
+      },
+    });
+    expect(isRequestHttps(reqCf)).toBe(true);
+    expect(resolvePublicRequestOrigin(reqCf)).toBe("https://storage.example.com");
+
+    // Same-host loopback caller (planefs-gateway / planefs-smb on 127.0.0.1:9000) stays http://127.0.0.1:9000!
+    const reqLoop = new Request("http://127.0.0.1:9000/_planefs/api/v1/uploads/initiate", {
+      headers: { host: "127.0.0.1:9000" },
+    });
+    expect(resolvePublicRequestOrigin(reqLoop, "https://storage.example.com")).toBe("http://127.0.0.1:9000");
+
+    // Custom proxy that forgot X-Forwarded-Proto but matched https:// BETTER_AUTH_URL host upgrades safely to https://
+    const reqForgotProto = new Request("http://storage.example.com/_planefs/api/v1/objects/presign", {
+      headers: { host: "storage.example.com" },
+    });
+    expect(resolvePublicRequestOrigin(reqForgotProto, "https://storage.example.com")).toBe("https://storage.example.com");
+  });
+
+  it("mints https:// URLs on /uploads/initiate, /objects/presign, /objects/stream-url, and /openapi.json behind HTTPS Nginx", async () => {
+    const sqlite = new Database(":memory:");
+    applySqliteSchemaSync((s) => sqlite.exec(s));
+    const db = drizzle(sqlite, { schema: sqliteSchema.fullSchemaSqlite });
+    const { app } = createPlanefsApp({
+      db,
+      dialect: "sqlite",
+      authSchema: sqliteSchema.authSchemaSqlite,
+      baseURL: "https://storage.example.com",
+      authSecret: "a9f8e7d6c5b4a39281706f5e4d3c2b1a9f8e7d6c5b4a39281706f5e4d3c2b1a0",
+      masterEncryptionKey: "1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c",
+      deploymentProfile: "systemd",
+      capabilities: {
+        hasD1: false,
+        hasDurableObjects: false,
+        hasKv: false,
+        hasR2: true,
+        hasQueues: true,
+        hasWorkflows: true,
+        hasContainers: false,
+        hasExternalProcessor: false,
+        hasTurnstile: false,
+        hasTelegramOidc: false,
+        hasCfAccess: false,
+        maxSingleRequestBytes: 512 * 1024 * 1024,
+        recommendedPartSizeBytes: 16 * 1024 * 1024,
+        databaseDialect: "sqlite",
+        transportMode: "memory",
+      },
+      transport: new MemoryTelegramTransport(),
+    });
+
+    try {
+      const proxyHeaders = {
+        host: "storage.example.com",
+        "x-forwarded-proto": "https",
+        "x-forwarded-for": "10.200.9.1",
+        origin: "https://storage.example.com",
+        "content-type": "application/json",
+      };
+
+      // OpenAPI & MCP discovery advertise https://
+      const openApiRes = await app.fetch(
+        new Request("http://127.0.0.1:9000/_planefs/api/v1/openapi.json", {
+          headers: { host: "storage.example.com", "x-forwarded-proto": "https" },
+        }),
+      );
+      expect(openApiRes.status).toBe(200);
+      const openApi = (await openApiRes.json()) as {
+        servers: Array<{ url: string }>;
+        "x-planefs-mcp": { endpoint: string };
+      };
+      expect(openApi.servers[0]!.url).toBe("https://storage.example.com/_planefs/api/v1");
+      expect(openApi["x-planefs-mcp"].endpoint).toBe("https://storage.example.com/_planefs/mcp");
+
+      // Sign up admin over proxied HTTPS request (also tests CSRF check behind proxy!)
+      const signUpRes = await app.fetch(
+        new Request("http://127.0.0.1:9000/_planefs/api/auth/sign-up/email", {
+          method: "POST",
+          headers: proxyHeaders,
+          body: JSON.stringify({
+            name: "Proxy Admin",
+            email: "proxy-admin@example.com",
+            password: "SuperStrongPassword123!",
+          }),
+        }),
+      );
+      expect(signUpRes.status).toBe(200);
+      const cookie = (signUpRes.headers.get("set-cookie") ?? "").split(";")[0]!;
+      const authedHeaders = { ...proxyHeaders, cookie };
+
+      // Create bucket + upload test object
+      const bktRes = await app.fetch(
+        new Request("http://127.0.0.1:9000/_planefs/api/v1/buckets", {
+          method: "POST",
+          headers: authedHeaders,
+          body: JSON.stringify({ name: "proxy-media" }),
+        }),
+      );
+      expect(bktRes.status).toBe(201);
+
+      const putRes = await app.fetch(
+        new Request("http://127.0.0.1:9000/_planefs/api/v1/buckets/proxy-media/object-content", {
+          method: "PUT",
+          headers: authedHeaders,
+          body: JSON.stringify({ key: "demo.mp4", content: "hello-media", contentType: "video/mp4" }),
+        }),
+      );
+      expect(putRes.status).toBe(201);
+
+      // /uploads/initiate (used by Console, FUSE, NFS, SMB) MUST mint https:// putUrl!
+      const initRes = await app.fetch(
+        new Request("http://127.0.0.1:9000/_planefs/api/v1/uploads/initiate", {
+          method: "POST",
+          headers: authedHeaders,
+          body: JSON.stringify({ bucket: "proxy-media", key: "small.bin", size: 1024 }),
+        }),
+      );
+      expect(initRes.status).toBe(200);
+      const initJson = (await initRes.json()) as { mode: string; putUrl: string };
+      expect(initJson.mode).toBe("single");
+      expect(initJson.putUrl.startsWith("https://storage.example.com/proxy-media/small.bin?")).toBe(true);
+
+      // /uploads/presign-parts (multipart uploads for Console, FUSE, NFS, SMB) MUST mint https:// URLs!
+      const mpInitRes = await app.fetch(
+        new Request("http://127.0.0.1:9000/_planefs/api/v1/uploads/initiate", {
+          method: "POST",
+          headers: authedHeaders,
+          body: JSON.stringify({ bucket: "proxy-media", key: "big.bin", size: 64 * 1024 * 1024 }),
+        }),
+      );
+      expect(mpInitRes.status).toBe(200);
+      const mpInitJson = (await mpInitRes.json()) as { mode: string; uploadId: string };
+      expect(mpInitJson.mode).toBe("multipart");
+      const presignPartsRes = await app.fetch(
+        new Request("http://127.0.0.1:9000/_planefs/api/v1/uploads/presign-parts", {
+          method: "POST",
+          headers: authedHeaders,
+          body: JSON.stringify({
+            bucket: "proxy-media",
+            key: "big.bin",
+            uploadId: mpInitJson.uploadId,
+            partNumbers: [1, 2],
+          }),
+        }),
+      );
+      expect(presignPartsRes.status).toBe(200);
+      const presignPartsJson = (await presignPartsRes.json()) as { urls: Record<string, string> };
+      expect(presignPartsJson.urls["1"]!.startsWith("https://storage.example.com/proxy-media/big.bin?")).toBe(true);
+
+      // /objects/presign MUST mint https:// URL!
+      const presignRes = await app.fetch(
+        new Request("http://127.0.0.1:9000/_planefs/api/v1/objects/presign", {
+          method: "POST",
+          headers: authedHeaders,
+          body: JSON.stringify({ bucket: "proxy-media", key: "demo.mp4", method: "GET" }),
+        }),
+      );
+      expect(presignRes.status).toBe(200);
+      const presignJson = (await presignRes.json()) as { url: string };
+      expect(presignJson.url.startsWith("https://storage.example.com/proxy-media/demo.mp4?")).toBe(true);
+
+      // /objects/stream-url (used by Media Player, VLC, HLS) MUST mint https:// URL!
+      const streamRes = await app.fetch(
+        new Request("http://127.0.0.1:9000/_planefs/api/v1/objects/stream-url", {
+          method: "POST",
+          headers: authedHeaders,
+          body: JSON.stringify({ bucket: "proxy-media", key: "demo.mp4" }),
+        }),
+      );
+      expect(streamRes.status).toBe(200);
+      const streamJson = (await streamRes.json()) as { streamUrl: string };
+      expect(streamJson.streamUrl.startsWith("https://storage.example.com/_planefs/stream/proxy-media/demo.mp4?")).toBe(
+        true,
+      );
+
+      // WebDAV MOVE behind proxy (even if X-Forwarded-Proto omitted on matching https:// baseURL) MUST succeed (201), NOT 502!
+      const davMoveRes = await app.fetch(
+        new Request("http://127.0.0.1:9000/_planefs/dav/proxy-media/demo.mp4", {
+          method: "MOVE",
+          headers: {
+            host: "storage.example.com",
+            cookie,
+            destination: "https://storage.example.com/_planefs/dav/proxy-media/renamed.mp4",
+          },
+        }),
+      );
+      expect(davMoveRes.status).toBe(201);
     } finally {
       sqlite.close();
     }

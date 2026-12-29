@@ -11,7 +11,12 @@ import * as sqliteSchema from "./db/schema.sqlite.js";
 import { createPlanefsMcpRouter } from "./mcp/server.js";
 import { createMediaStreamRouter } from "./media/stream-router.js";
 import { createS3Handler } from "./s3/router.js";
-import { appendSignedAuditLog, applyHttpSecurityHeaders, isTrustedCsrfOrigin } from "./security/hardening.js";
+import {
+  appendSignedAuditLog,
+  applyHttpSecurityHeaders,
+  isTrustedCsrfOrigin,
+  resolvePublicRequestOrigin,
+} from "./security/hardening.js";
 import { type EdgeCacheAdapter, type MicroR2Adapter, PlanefsStorageEngine } from "./storage/engine.js";
 import { type LocalTelegramFileReader } from "./telegram/bot-api.js";
 import { RustEngineTransport } from "./telegram/engine-client.js";
@@ -264,7 +269,7 @@ export function createPlanefsApp(opts: PlanefsAppOptions) {
       origin: (origin, c) => {
         if (!origin) return "";
         try {
-          const reqOrigin = new URL(c.req.url).origin;
+          const reqOrigin = resolvePublicRequestOrigin(c.req.raw, opts.baseURL);
           const allowed = new Set([
             new URL(opts.baseURL).origin,
             reqOrigin,

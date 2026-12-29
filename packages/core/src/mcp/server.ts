@@ -44,6 +44,7 @@ import {
   wrapKeyBytes,
 } from "../crypto/pfenc.js";
 import * as schema from "../db/schema.sqlite.js";
+import { resolvePublicRequestOrigin } from "../security/hardening.js";
 import {
   addOrInviteWorkspaceMember,
   buildWhoAmIDto,
@@ -2194,7 +2195,7 @@ export function createPlanefsMcpRouter(deps: McpServerDeps) {
       );
     }
 
-    const origin = new URL(req.url).origin;
+    const origin = resolvePublicRequestOrigin(req, deps.baseURL);
 
     if (Array.isArray(payload)) {
       if (payload.length === 0 || payload.length > 25) {
