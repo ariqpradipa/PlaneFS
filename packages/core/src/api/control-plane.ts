@@ -279,6 +279,9 @@ export async function createScopedToken(
   }
 
   const prefix = clamped.policy.kind === "mcp" ? "pfs_mcp_" : "pfs_mgmt_";
+  // Internal gateway/daemon & instance_admin Management API tokens (e.g. PLANEFS_GATEWAY_TOKEN for
+  // FUSE3/SMB/NFS/iSCSI sync & metadata bursts) must not be throttled by the per-minute API key bucket.
+  const isGatewayAdminApiToken = clamped.policy.kind === "api" && clamped.policy.tier === "instance_admin";
   const created = await (deps.auth.api as any).createApiKey({
     body: {
       userId: principal.userId,
@@ -286,6 +289,7 @@ export async function createScopedToken(
       prefix,
       expiresIn: input.expiresInSeconds ?? null,
       metadata: { planefsScope: clamped.policy },
+      ...(isGatewayAdminApiToken ? { rateLimitEnabled: false } : {}),
     },
   });
 

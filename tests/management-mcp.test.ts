@@ -836,4 +836,40 @@ describe("Management REST API, Scoped Streamable HTTP MCP Server, & Three-Tier Z
     expect(verifyAudit.body.result.structuredContent.signedEntries).toBeGreaterThan(5);
     expect(carolId).toBeTruthy();
   });
+
+  it("provisions instance_admin API gateway tokens with rate limiting disabled so FUSE/SMB bursts never hit 429 or 401", async () => {
+    const gwRes = await fetch(`${baseURL}/_planefs/api/v1/tokens`, {
+      method: "POST",
+      headers: { "content-type": "application/json", cookie: adminCookie },
+      body: JSON.stringify({
+        name: "Fullstack Gateway Daemon Token",
+        kind: "api",
+        tier: "instance_admin",
+      }),
+    });
+    expect(gwRes.status).toBe(201);
+    const gwBody = (await gwRes.json()) as { token: { id: string }; secret: string };
+    expect(gwBody.secret.startsWith("pfs_mgmt_")).toBe(true);
+
+    // Verify SQLite apikey row has rate_limit_enabled = 0 for instance_admin API tokens,
+    // while standard MCP tokens still carry the raised 6000/60s ceiling.
+    const gwRow = sqlite
+      .query("SELECT rate_limit_enabled, rate_limit_max FROM apikey WHERE id = ?")
+      .get(gwBody.token.id) as { rate_limit_enabled: number; rate_limit_max: number | null };
+    expect(gwRow.rate_limit_enabled).toBe(0);
+
+    const mcpRow = sqlite
+      .query("SELECT rate_limit_enabled, rate_limit_max FROM apikey WHERE prefix = 'pfs_mcp_' LIMIT 1")
+      .get() as { rate_limit_enabled: number; rate_limit_max: number | null };
+    expect(mcpRow.rate_limit_enabled).toBe(1);
+    expect(mcpRow.rate_limit_max).toBe(6000);
+
+    // Fire 260 consecutive requests (well past the old 240/60s cap) — every single one must return 200 OK!
+    for (let i = 0; i < 260; i++) {
+      const r = await fetch(`${baseURL}/_planefs/api/v1/whoami`, {
+        headers: { authorization: `Bearer ${gwBody.secret}` },
+      });
+      expect(r.status).toBe(200);
+    }
+  });
 });

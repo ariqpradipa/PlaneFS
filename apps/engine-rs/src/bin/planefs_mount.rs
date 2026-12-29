@@ -50,13 +50,15 @@ impl From<CacheModeArg> for CacheMode {
     about = "Mount a PlaneFS bucket locally via FUSE3 or zero-kext NFSv3 loopback"
 )]
 struct Args {
-    /// PlaneFS server base URL (e.g. https://planefs.example.com)
-    #[arg(long, env = "PLANEFS_URL", default_value = "http://127.0.0.1:9000")]
-    url: String,
+    /// PlaneFS server base URL (e.g. https://planefs.example.com).
+    /// Reads PLANEFS_URL or falls back to PLANEFS_API_URL.
+    #[arg(long, visible_alias = "api-url", env = "PLANEFS_URL")]
+    url: Option<String>,
 
-    /// Scoped PlaneFS API Bearer token (never requires MASTER_ENCRYPTION_KEY or bot tokens)
-    #[arg(long, env = "PLANEFS_TOKEN", default_value = "")]
-    token: String,
+    /// Scoped PlaneFS API Bearer token (never requires MASTER_ENCRYPTION_KEY or bot tokens).
+    /// Reads PLANEFS_TOKEN or falls back to PLANEFS_GATEWAY_TOKEN.
+    #[arg(long, env = "PLANEFS_TOKEN")]
+    token: Option<String>,
 
     /// PlaneFS bucket name to mount
     #[arg(long, env = "PLANEFS_BUCKET")]
@@ -81,6 +83,10 @@ struct Args {
     /// Mount read-only
     #[arg(long, default_value_t = false)]
     read_only: bool,
+
+    /// Allow non-root users (e.g. Samba smbd authenticated users) to access the FUSE3 mount
+    #[arg(long, env = "PLANEFS_ALLOW_OTHER", default_value_t = false)]
+    allow_other: bool,
 
     /// Do not invoke OS mount_nfs/mount automatically (only bind loopback server & print command)
     #[arg(long, default_value_t = false)]
@@ -130,6 +136,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let args = Args::parse();
+    let resolved_url = args
+        .url
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("PLANEFS_API_URL").ok().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| "http://127.0.0.1:9000".to_string());
+    let resolved_token = args
+        .token
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("PLANEFS_GATEWAY_TOKEN")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_default();
+
     let cache_dir = args.cache_dir.unwrap_or_else(|| {
         std::env::temp_dir().join(format!("planefs-mount-{}", args.bucket))
     });
@@ -139,8 +160,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::new(MemoryVfsBackend::new())
     } else {
         Arc::new(PlaneFsHttpBackend::new(PlaneFsHttpBackendConfig {
-            base_url: args.url.clone(),
-            bearer_token: args.token.clone(),
+            base_url: resolved_url,
+            bearer_token: resolved_token,
             bucket: args.bucket.clone(),
             timeout: Duration::from_secs(60),
         })?)
@@ -158,6 +179,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         backend = ?effective,
         cache_mode = ?args.cache_mode,
         read_only = args.read_only,
+        allow_other = args.allow_other,
         "starting planefs-mount"
     );
 
@@ -171,12 +193,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     format!("planefs:{}", args.bucket),
                 );
                 opts.read_only = args.read_only;
+                opts.allow_other = args.allow_other;
+                let flush_vfs = Arc::clone(&vfs);
+                let flusher = tokio::spawn(async move {
+                    let mut interval = tokio::time::interval(Duration::from_secs(2));
+                    loop {
+                        interval.tick().await;
+                        let _ = flush_vfs.flush_debounced().await;
+                    }
+                });
                 let handle = tokio::runtime::Handle::current();
                 let vfs_clone = Arc::clone(&vfs);
-                tokio::task::spawn_blocking(move || {
+                let mount_res = tokio::task::spawn_blocking(move || {
                     planefs_engine::fuse_adapter::native::mount_fuse(vfs_clone, handle, opts)
                 })
-                .await??;
+                .await?;
+                flusher.abort();
+                mount_res?;
             }
             #[cfg(not(feature = "fuse"))]
             {

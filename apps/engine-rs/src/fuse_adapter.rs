@@ -3,8 +3,98 @@
 //! Always exports OS-independent `FuseMountOptions` and availability helpers so default builds
 //! compile cleanly on macOS arm64 and Linux x86_64/arm64 with ZERO C `libfuse` headers.
 
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::sync::RwLock;
 use std::time::Duration;
+
+const MAX_XATTRS_PER_INODE: usize = 64;
+const MAX_XATTR_VALUE_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XattrError {
+    NotFound,
+    AlreadyExists,
+    TooLarge,
+}
+
+/// Thread-safe bounded in-memory extended-attribute store keyed by inode.
+/// Enables Samba `vfs_streams_xattr`, `vfs_fruit` (macOS/iOS 18+ Finder), `store dos attributes`,
+/// and Linux `mv`/`cp -a` on FUSE3 mounts without returning `ENOTSUP` (`Operation not supported`)
+/// or leaving behind `.::TMPNAME:...` artifacts.
+#[derive(Debug, Default)]
+pub struct InodeXattrStore {
+    inner: RwLock<HashMap<u64, BTreeMap<String, Vec<u8>>>>,
+}
+
+impl InodeXattrStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set(
+        &self,
+        ino: u64,
+        name: &str,
+        value: &[u8],
+        create_only: bool,
+        replace_only: bool,
+    ) -> Result<(), XattrError> {
+        if value.len() > MAX_XATTR_VALUE_BYTES {
+            return Err(XattrError::TooLarge);
+        }
+        let mut guard = self.inner.write().unwrap();
+        let map = guard.entry(ino).or_default();
+        let exists = map.contains_key(name);
+        if create_only && exists {
+            return Err(XattrError::AlreadyExists);
+        }
+        if replace_only && !exists {
+            return Err(XattrError::NotFound);
+        }
+        if !exists && map.len() >= MAX_XATTRS_PER_INODE {
+            return Err(XattrError::TooLarge);
+        }
+        map.insert(name.to_string(), value.to_vec());
+        Ok(())
+    }
+
+    pub fn get(&self, ino: u64, name: &str) -> Option<Vec<u8>> {
+        let guard = self.inner.read().unwrap();
+        guard.get(&ino).and_then(|m| m.get(name).cloned())
+    }
+
+    pub fn list_nul_delimited(&self, ino: u64) -> Vec<u8> {
+        let guard = self.inner.read().unwrap();
+        let Some(map) = guard.get(&ino) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for name in map.keys() {
+            out.extend_from_slice(name.as_bytes());
+            out.push(0);
+        }
+        out
+    }
+
+    pub fn remove(&self, ino: u64, name: &str) -> Result<(), XattrError> {
+        let mut guard = self.inner.write().unwrap();
+        let Some(map) = guard.get_mut(&ino) else {
+            return Err(XattrError::NotFound);
+        };
+        if map.remove(name).is_none() {
+            return Err(XattrError::NotFound);
+        }
+        if map.is_empty() {
+            guard.remove(&ino);
+        }
+        Ok(())
+    }
+
+    pub fn clear_inode(&self, ino: u64) {
+        self.inner.write().unwrap().remove(&ino);
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct FuseMountOptions {
@@ -53,15 +143,15 @@ pub mod native {
 
     use fuser::{
         FileAttr, FileType, Filesystem, MountOption, ReplyAttr, ReplyCreate, ReplyData,
-        ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request,
-        TimeOrNow,
+        ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, ReplyXattr,
+        Request, TimeOrNow,
     };
     use tokio::runtime::Handle;
 
     /// Linux FUSE ABI `FOPEN_KEEP_CACHE` flag (`1 << 1`): keep kernel page cache across open().
     pub const FOPEN_KEEP_CACHE: u32 = 1 << 1;
 
-    use crate::fuse_adapter::FuseMountOptions;
+    use crate::fuse_adapter::{FuseMountOptions, InodeXattrStore, XattrError};
     use crate::vfs::inode::{InodeAttr, SetAttrReq, Timestamp};
     use crate::vfs::{EntryKind, PlaneFsVfs, SyncMode, VfsError};
 
@@ -113,11 +203,17 @@ pub mod native {
         vfs: Arc<PlaneFsVfs>,
         rt: Handle,
         opts: FuseMountOptions,
+        xattrs: InodeXattrStore,
     }
 
     impl PlaneFsFuse {
         pub fn new(vfs: Arc<PlaneFsVfs>, rt: Handle, opts: FuseMountOptions) -> Self {
-            Self { vfs, rt, opts }
+            Self {
+                vfs,
+                rt,
+                opts,
+                xattrs: InodeXattrStore::new(),
+            }
         }
 
         fn ttl(&self) -> Duration {
@@ -128,6 +224,112 @@ pub mod native {
     impl Filesystem for PlaneFsFuse {
         fn destroy(&mut self) {
             let _ = self.rt.block_on(self.vfs.flush_all());
+        }
+
+        fn forget(&mut self, _req: &Request<'_>, ino: u64, _nlookup: u64) {
+            if self.rt.block_on(self.vfs.getattr(ino)).is_err() {
+                self.xattrs.clear_inode(ino);
+            }
+        }
+
+        fn access(&mut self, _req: &Request<'_>, ino: u64, mask: i32, reply: ReplyEmpty) {
+            if self.opts.read_only && (mask & libc::W_OK) != 0 {
+                reply.error(libc::EROFS);
+                return;
+            }
+            match self.rt.block_on(self.vfs.getattr(ino)) {
+                Ok(_) => reply.ok(),
+                Err(e) => reply.error(map_err(e)),
+            }
+        }
+
+        fn setxattr(
+            &mut self,
+            _req: &Request<'_>,
+            ino: u64,
+            name: &OsStr,
+            value: &[u8],
+            flags: i32,
+            _position: u32,
+            reply: ReplyEmpty,
+        ) {
+            if self.opts.read_only {
+                reply.error(libc::EROFS);
+                return;
+            }
+            let Some(name_str) = name.to_str() else {
+                reply.error(libc::EINVAL);
+                return;
+            };
+            let create_only = (flags & libc::XATTR_CREATE) != 0;
+            let replace_only = (flags & libc::XATTR_REPLACE) != 0;
+            match self
+                .xattrs
+                .set(ino, name_str, value, create_only, replace_only)
+            {
+                Ok(()) => reply.ok(),
+                Err(XattrError::AlreadyExists) => reply.error(libc::EEXIST),
+                Err(XattrError::NotFound) => reply.error(libc::ENODATA),
+                Err(XattrError::TooLarge) => reply.error(libc::ENOSPC),
+            }
+        }
+
+        fn getxattr(
+            &mut self,
+            _req: &Request<'_>,
+            ino: u64,
+            name: &OsStr,
+            size: u32,
+            reply: ReplyXattr,
+        ) {
+            let Some(name_str) = name.to_str() else {
+                reply.error(libc::EINVAL);
+                return;
+            };
+            let Some(val) = self.xattrs.get(ino, name_str) else {
+                reply.error(libc::ENODATA);
+                return;
+            };
+            if size == 0 {
+                reply.size(val.len() as u32);
+            } else if (size as usize) < val.len() {
+                reply.error(libc::ERANGE);
+            } else {
+                reply.data(&val);
+            }
+        }
+
+        fn listxattr(&mut self, _req: &Request<'_>, ino: u64, size: u32, reply: ReplyXattr) {
+            let names = self.xattrs.list_nul_delimited(ino);
+            if size == 0 {
+                reply.size(names.len() as u32);
+            } else if (size as usize) < names.len() {
+                reply.error(libc::ERANGE);
+            } else {
+                reply.data(&names);
+            }
+        }
+
+        fn removexattr(
+            &mut self,
+            _req: &Request<'_>,
+            ino: u64,
+            name: &OsStr,
+            reply: ReplyEmpty,
+        ) {
+            if self.opts.read_only {
+                reply.error(libc::EROFS);
+                return;
+            }
+            let Some(name_str) = name.to_str() else {
+                reply.error(libc::EINVAL);
+                return;
+            };
+            match self.xattrs.remove(ino, name_str) {
+                Ok(()) => reply.ok(),
+                Err(XattrError::NotFound) => reply.error(libc::ENODATA),
+                Err(_) => reply.error(libc::EIO),
+            }
         }
 
         fn lookup(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
@@ -473,18 +675,67 @@ pub mod native {
         rt: Handle,
         opts: FuseMountOptions,
     ) -> std::io::Result<()> {
-        let mut mount_opts = vec![
-            MountOption::FSName(opts.fs_name.clone()),
-            MountOption::DefaultPermissions,
-        ];
+        let mut mount_opts = vec![MountOption::FSName(opts.fs_name.clone())];
         if opts.read_only {
             mount_opts.push(MountOption::RO);
         }
         if opts.allow_other {
+            // Gateway/multi-user mount (e.g. Samba smbd serving authenticated non-root SMB users):
+            // grant kernel allow_other and delegate access control to PlaneFS/Samba instead of
+            // DefaultPermissions against uid=0 synthetic S3 inodes.
             mount_opts.push(MountOption::AllowOther);
+        } else {
+            mount_opts.push(MountOption::DefaultPermissions);
         }
         let mountpoint = opts.mountpoint.clone();
         let fs = PlaneFsFuse::new(vfs, rt, opts);
         fuser::mount2(fs, &mountpoint, &mount_opts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xattr_store_supports_samba_dos_attributes_streams_and_flags() {
+        let store = InodeXattrStore::new();
+        assert_eq!(store.get(42, "user.DOSATTRIB"), None);
+        assert!(store.list_nul_delimited(42).is_empty());
+
+        // XATTR_REPLACE fails when absent
+        assert_eq!(
+            store.set(42, "user.DOSATTRIB", b"0x20", false, true),
+            Err(XattrError::NotFound)
+        );
+        // XATTR_CREATE succeeds once, then rejects duplicates
+        store
+            .set(42, "user.DOSATTRIB", b"0x20", true, false)
+            .unwrap();
+        assert_eq!(
+            store.set(42, "user.DOSATTRIB", b"0x21", true, false),
+            Err(XattrError::AlreadyExists)
+        );
+        // Replace updates cleanly
+        store
+            .set(42, "user.DOSATTRIB", b"0x21", false, true)
+            .unwrap();
+        assert_eq!(store.get(42, "user.DOSATTRIB"), Some(b"0x21".to_vec()));
+
+        // AppleDouble / streams_xattr listing returns NUL-delimited sorted names
+        store
+            .set(42, "user.DosStream.AFP_AfpInfo:$DATA", b"afp", false, false)
+            .unwrap();
+        let listed = store.list_nul_delimited(42);
+        assert_eq!(
+            listed,
+            b"user.DOSATTRIB\0user.DosStream.AFP_AfpInfo:$DATA\0".to_vec()
+        );
+
+        // Remove & clear work cleanly
+        store.remove(42, "user.DOSATTRIB").unwrap();
+        assert_eq!(store.remove(42, "user.DOSATTRIB"), Err(XattrError::NotFound));
+        store.clear_inode(42);
+        assert!(store.list_nul_delimited(42).is_empty());
     }
 }

@@ -404,7 +404,10 @@ in
           "restrict anonymous" = "2";
           "map to guest" = "never";
           "disable netbios" = "yes";
-          "interfaces" = "${cfg.gatewayBindIp} lo";
+          # Explicit IP/CIDR binding works cleanly on WireGuard/Tailscale POINTOPOINT interfaces
+          "interfaces" =
+            if cfg.gatewayBindIp == "127.0.0.1" then "127.0.0.1/8"
+            else "${if lib.hasInfix "/" cfg.gatewayBindIp then cfg.gatewayBindIp else "${cfg.gatewayBindIp}/32"} 127.0.0.1/8";
           "bind interfaces only" = "yes";
           "ea support" = "yes";
           "store dos attributes" = "yes";

@@ -17,10 +17,9 @@ TimeoutStopSec=30s
 
 LimitNOFILE=65536
 CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER CAP_SETUID CAP_SETGID CAP_KILL
-PrivateTmp=yes
-ProtectHome=yes
-ProtectKernelModules=yes
-ProtectControlGroups=yes
+# NOTE: Do NOT enable PrivateTmp/ProtectHome/ProtectKernelModules/ProtectControlGroups here:
+# systemd implements those via a private mount namespace (CLONE_NEWNS), which hides FUSE3 mounts
+# created under /srv/planefs/<bucket> from host smbd.service!
 
 StandardOutput=journal
 StandardError=journal

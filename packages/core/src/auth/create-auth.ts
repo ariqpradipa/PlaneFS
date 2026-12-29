@@ -161,7 +161,7 @@ export function createPlanefsAuth(deps: PlanefsAuthDeps) {
       rateLimit: {
         enabled: true,
         timeWindow: 60_000,
-        maxRequests: 240,
+        maxRequests: 6000,
       },
     }),
     deviceAuthorization({
@@ -278,7 +278,7 @@ export function createPlanefsAuth(deps: PlanefsAuthDeps) {
     },
     advanced: {
       ipAddress: {
-        ipAddressHeaders: ["cf-connecting-ip", "x-forwarded-for"],
+        ipAddressHeaders: ["cf-connecting-ip", "x-forwarded-for", "x-real-ip"],
       },
       useSecureCookies: parsedOrigin.startsWith("https://"),
       ...(deps.waitUntil

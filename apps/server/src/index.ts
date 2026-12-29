@@ -196,6 +196,20 @@ sqlite.exec("PRAGMA synchronous = NORMAL;");
 sqlite.exec("PRAGMA busy_timeout = 5000;");
 applySqliteSchemaSync((stmt) => sqlite.exec(stmt));
 
+// Upgrade legacy instance_admin Management/Gateway API tokens (pfs_mgmt_) that inherited the old 240/60s cap
+// so existing FUSE3/SMB/NFS/iSCSI deployments recover immediately on upgrade without manual SQL edits.
+try {
+  sqlite.exec(
+    `UPDATE apikey SET rate_limit_enabled = 0
+     WHERE prefix = 'pfs_mgmt_'
+       AND rate_limit_enabled = 1
+       AND rate_limit_max = 240
+       AND metadata LIKE '%"tier":"instance_admin"%'`,
+  );
+} catch {
+  // Ignore if apikey table schema differs
+}
+
 const db = drizzleBunSqlite(sqlite, { schema: sqliteSchema.fullSchemaSqlite });
 
 // Bounded local-disk micro-cache (exact drop-in for MicroR2Adapter on Self-Hosted Docker!)
@@ -353,7 +367,26 @@ const server = Bun.serve({
   hostname: HOST,
   port: PORT,
   maxRequestBodySize: MAX_BODY_BYTES,
-  fetch: (req) => app.fetch(req),
+  fetch: (req, srv) => {
+    // Provide peer client IP when accessed directly over loopback/LAN (no reverse proxy headers)
+    // so Better Auth never warns or collapses rate-limit buckets into a single shared anonymous bucket.
+    if (
+      !req.headers.has("cf-connecting-ip") &&
+      !req.headers.has("x-forwarded-for") &&
+      !req.headers.has("x-real-ip")
+    ) {
+      const clientIp = srv.requestIP(req)?.address || "127.0.0.1";
+      try {
+        req.headers.set("x-real-ip", clientIp);
+      } catch {
+        // Fallback if headers are immutable
+        const headers = new Headers(req.headers);
+        headers.set("x-real-ip", clientIp);
+        return app.fetch(new Request(req, { headers }));
+      }
+    }
+    return app.fetch(req);
+  },
 });
 
 console.log(`[PlaneFS] Self-hosted (${DEPLOYMENT_PROFILE}) server listening on http://${HOST}:${server.port}`);

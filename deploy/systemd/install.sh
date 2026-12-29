@@ -68,6 +68,8 @@ LOCAL_BOT_API_MODE="none" # resolved: native | container | pending
 BUNDLE_SYSTEMD_DIR=""
 BUNDLE_SMB_TEMPLATE=""
 RESOLVED_VERSION=""
+GATEWAY_BIND_IP=""
+SMB_INTERFACES=""
 
 usage() {
   cat <<'EOF'
@@ -498,8 +500,15 @@ create_user_and_dirs() {
   run "chmod 0750 '${DATA_DIR}' '${DATA_DIR}/telegram-bot-api' /etc/planefs"
   if [[ "$PROFILE" == "fullstack" ]]; then
     run "mkdir -p /srv/planefs /var/cache/planefs-smb"
-    if [[ -f /etc/fuse.conf ]] && ! grep -q '^user_allow_other' /etc/fuse.conf; then
-      run "echo 'user_allow_other' >> /etc/fuse.conf"
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      echo "[dry-run] ensure 'user_allow_other' is enabled in /etc/fuse.conf"
+    else
+      if [[ ! -f /etc/fuse.conf ]]; then
+        printf 'user_allow_other\n' > /etc/fuse.conf
+        chmod 0644 /etc/fuse.conf
+      elif ! grep -qE '^[[:space:]]*user_allow_other([[:space:]]|$)' /etc/fuse.conf; then
+        printf '\nuser_allow_other\n' >> /etc/fuse.conf
+      fi
     fi
   fi
 }
@@ -826,7 +835,49 @@ prepare_local_bot_api_runtime() {
   log "         (c) Install podman/docker and re-run with --local-bot-api."
 }
 
+resolve_bind_addresses() {
+  # Samba skips POINTOPOINT interface names (e.g. `wg0`, `tailscale0`) because they lack IFF_BROADCAST
+  # (`not adding non-broadcast interface wg0`). Always resolve into explicit IP/CIDR + 127.0.0.1/8 for Samba,
+  # and a bare IP for Rust `PLANEFS_GATEWAY_HOST`.
+  local spec="$BIND_IP"
+  local bare_ip=""
+  local smb_cidr=""
+
+  if [[ "$spec" == */* ]]; then
+    bare_ip="${spec%%/*}"
+    smb_cidr="$spec"
+  elif [[ "$spec" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    bare_ip="$spec"
+    if command -v ip >/dev/null 2>&1; then
+      smb_cidr="$(ip -o -4 addr show 2>/dev/null | awk -v ip="$bare_ip" '$4 ~ ("^" ip "/") {print $4; exit}' || true)"
+    fi
+    smb_cidr="${smb_cidr:-${bare_ip}/32}"
+  elif [[ "$spec" == *:* ]]; then
+    bare_ip="$spec"
+    smb_cidr="${bare_ip}/128"
+  else
+    # Network interface name (e.g. wg0, tailscale0, eth1)
+    if command -v ip >/dev/null 2>&1; then
+      smb_cidr="$(ip -o -4 addr show dev "$spec" 2>/dev/null | awk '{print $4; exit}' || true)"
+    fi
+    if [[ -n "$smb_cidr" ]]; then
+      bare_ip="${smb_cidr%%/*}"
+    else
+      bare_ip="$spec"
+      smb_cidr="$spec"
+    fi
+  fi
+
+  GATEWAY_BIND_IP="${bare_ip:-127.0.0.1}"
+  if [[ "$bare_ip" == "127.0.0.1" || "$smb_cidr" == "127.0.0.1/8" || "$smb_cidr" == "127.0.0.1/32" ]]; then
+    SMB_INTERFACES="127.0.0.1/8"
+  else
+    SMB_INTERFACES="${smb_cidr} 127.0.0.1/8"
+  fi
+}
+
 provision_env_file() {
+  resolve_bind_addresses
   local chunk_bytes=$(( CHUNK_SIZE_MB * 1024 * 1024 ))
   if [[ -f "$ENV_FILE" ]]; then
     log "Preserving existing ${ENV_FILE}"
@@ -881,7 +932,7 @@ provision_env_file() {
 
   log "Provisioning fresh 256-bit secrets in ${ENV_FILE} (mode 0600)..."
   if [[ "$DRY_RUN" -eq 1 ]]; then
-    echo "[dry-run] write ${ENV_FILE} (BETTER_AUTH_URL=${auth_url}, TELEGRAM_API_BASE=${tg_base}, PLANEFS_GATEWAY_HOST=${BIND_IP})"
+    echo "[dry-run] write ${ENV_FILE} (BETTER_AUTH_URL=${auth_url}, TELEGRAM_API_BASE=${tg_base}, PLANEFS_GATEWAY_HOST=${GATEWAY_BIND_IP})"
     return 0
   fi
 
@@ -924,7 +975,7 @@ RUST_LOG=planefs_engine=info,planefs_gateway=info
 
 PLANEFS_API_URL=http://127.0.0.1:9000
 PLANEFS_GATEWAY_TOKEN=
-PLANEFS_GATEWAY_HOST=${BIND_IP}
+PLANEFS_GATEWAY_HOST=${GATEWAY_BIND_IP}
 PLANEFS_GATEWAY_HEALTH_PORT=8090
 PLANEFS_GATEWAY_CACHE_DIR=${DATA_DIR}/cache/gateway
 PLANEFS_ENABLE_NFS=$([[ "$PROFILE" == "fullstack" ]] && echo "true" || echo "false")
@@ -953,20 +1004,23 @@ configure_native_samba() {
     log "Preserving existing /etc/samba/smb.conf during upgrade (pass --bind-ip to regenerate)"
     return 0
   fi
-  log "Configuring hardened native Samba SMB 3.1.1 (/etc/samba/smb.conf)..."
+  resolve_bind_addresses
+  log "Configuring hardened native Samba SMB 3.1.1 (/etc/samba/smb.conf, interfaces=${SMB_INTERFACES})..."
   run "mkdir -p /etc/samba && touch /etc/samba/shares.conf"
   if [[ "$DRY_RUN" -eq 0 ]]; then
     sed \
       -e "s|\${PLANEFS_SMB_WORKGROUP}|PLANEFS|g" \
+      -e "s|\${PLANEFS_SMB_SERVER_STRING}|PlaneFS SMB 3.1.1 Gateway|g" \
       -e "s|\${PLANEFS_SMB_MIN_PROTOCOL}|SMB3_00|g" \
       -e "s|\${PLANEFS_SMB_ENCRYPT}|required|g" \
       -e "s|\${PLANEFS_SMB_PORTS}|445 1445|g" \
       -e "s|\${PLANEFS_SMB_VETO_FILES}|/._*/.DS_Store/Thumbs.db/desktop.ini/|g" \
+      -e "s|\${PLANEFS_SMB_LOG_LEVEL}|1|g" \
       -e "s|\${PLANEFS_SMB_SHARES_CONF}|/etc/samba/shares.conf|g" \
-      -e "s|\${PLANEFS_SMB_QUIC_BLOCK}|interfaces = ${BIND_IP} lo\n   bind interfaces only = yes|g" \
+      -e "s|\${PLANEFS_SMB_QUIC_BLOCK}|    interfaces = ${SMB_INTERFACES}\n    bind interfaces only = yes|g" \
       "${BUNDLE_SMB_TEMPLATE}" > /etc/samba/smb.conf
   else
-    echo "[dry-run] render /etc/samba/smb.conf bound strictly to ${BIND_IP} + lo"
+    echo "[dry-run] render /etc/samba/smb.conf with interfaces = ${SMB_INTERFACES} (CIDR-safe for WireGuard/Tailscale POINTOPOINT)"
   fi
 }
 

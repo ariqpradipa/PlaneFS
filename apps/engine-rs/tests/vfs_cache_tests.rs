@@ -355,3 +355,78 @@ async fn instant_non_empty_folder_rename_zero_download_partial_patch_and_streami
     assert_eq!(stored_large.len(), large_size);
     assert!(stored_large.iter().all(|&b| b == 0x5A));
 }
+
+#[tokio::test]
+async fn rmdir_preserves_trailing_slash_folder_marker_over_http_and_memory_backends() {
+    use axum::{routing::delete, Json, Router};
+    use planefs_engine::vfs::backend::{
+        PlaneFsHttpBackend, PlaneFsHttpBackendConfig, VfsBackend,
+    };
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    // 1. MemoryVfsBackend: mkdir + rmdir leaves zero trailing-slash placeholder objects
+    let tmp = TempDir::new().unwrap();
+    let mem = Arc::new(MemoryVfsBackend::new());
+    let vfs = PlaneFsVfs::open(
+        mem.clone(),
+        VfsConfig::with_staging_dir("arr-media", tmp.path().to_path_buf()),
+    )
+    .unwrap();
+    let dir = vfs.mkdir(ROOT_INO, "_smoke_a", 0o755).await.unwrap();
+    assert_eq!(dir.kind, EntryKind::Directory);
+    vfs.rmdir(ROOT_INO, "_smoke_a").await.unwrap();
+    assert!(mem.get_sync("_smoke_a/").is_none());
+    assert!(mem.get_sync("_smoke_a").is_none());
+    assert!(mem.list_dir("").await.unwrap().is_empty());
+
+    // 2. PlaneFsHttpBackend: delete_object("_smoke_a/") MUST preserve trailing '/' in JSON payload
+    let captured_keys: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_clone = Arc::clone(&captured_keys);
+    let app = Router::new().route(
+        "/_planefs/api/v1/buckets/arr-media/objects",
+        delete(move |Json(body): Json<serde_json::Value>| {
+            let cap = Arc::clone(&captured_clone);
+            async move {
+                if let Some(arr) = body.get("keys").and_then(|v| v.as_array()) {
+                    let mut guard = cap.lock().unwrap();
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            guard.push(s.to_string());
+                        }
+                    }
+                }
+                Json(serde_json::json!({ "ok": true, "deleted": 1 }))
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let http_backend = PlaneFsHttpBackend::new(PlaneFsHttpBackendConfig {
+        base_url: format!("http://{addr}"),
+        bearer_token: "pfs_mgmt_test".to_string(),
+        bucket: "arr-media".to_string(),
+        timeout: Duration::from_secs(5),
+    })
+    .unwrap();
+
+    http_backend.delete_object("_smoke_a/").await.unwrap();
+    http_backend.delete_object("/nested/folder/").await.unwrap();
+    http_backend.delete_object("/file.bin").await.unwrap();
+
+    srv.abort();
+    let recorded = captured_keys.lock().unwrap().clone();
+    assert_eq!(
+        recorded,
+        vec![
+            "_smoke_a/".to_string(),
+            "nested/folder/".to_string(),
+            "file.bin".to_string()
+        ]
+    );
+}

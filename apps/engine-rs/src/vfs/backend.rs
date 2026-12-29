@@ -772,7 +772,11 @@ impl VfsBackend for PlaneFsHttpBackend {
     }
 
     async fn delete_object(&self, path: &str) -> VfsResult<()> {
-        let clean = path.trim_matches('/');
+        // Preserve trailing '/' when deleting 0-byte `application/x-directory` folder markers (e.g. "dir/")!
+        let clean = path.trim_start_matches('/');
+        if clean.is_empty() {
+            return Ok(());
+        }
         let resp = self
             .client
             .delete(self.api_url(&format!("/buckets/{}/objects", self.bucket)))
@@ -1245,10 +1249,12 @@ impl VfsBackend for MemoryVfsBackend {
 
     async fn delete_object(&self, path: &str) -> VfsResult<()> {
         self.check_rate_limit()?;
-        let clean = path.trim_matches('/');
+        let clean_keep_slash = path.trim_start_matches('/');
+        let clean_no_slash = path.trim_matches('/');
         let mut guard = self.inner.write().unwrap();
-        guard.objects.remove(clean);
-        guard.dirs.remove(clean);
+        guard.objects.remove(clean_keep_slash);
+        guard.objects.remove(clean_no_slash);
+        guard.dirs.remove(clean_no_slash);
         Ok(())
     }
 
