@@ -508,7 +508,7 @@ export function AppShell({ children, user, session, status }: AppShellProps) {
             </BreadcrumbList>
           </Breadcrumb>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex shrink-0 items-center gap-1.5">
             <Button
               variant="outline"
               size="sm"
@@ -617,8 +617,8 @@ export function AppShell({ children, user, session, status }: AppShellProps) {
           </div>
         </header>
 
-        <div className="mx-auto w-full max-w-[1440px] flex-1 px-5 py-6 md:px-8 md:py-7">
-          <div key={path} className="planefs-page-enter">
+        <div className="mx-auto w-full max-w-[1440px] flex-1 px-4 py-6 sm:px-6 md:px-8 md:py-7">
+          <div key={path} className="planefs-page-enter min-w-0">
             {children}
           </div>
         </div>

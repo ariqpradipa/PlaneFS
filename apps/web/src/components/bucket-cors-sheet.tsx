@@ -341,7 +341,7 @@ function RuleCard({
               </Badge>
             ))}
           </div>
-          <div className="grid gap-x-4 gap-y-0.5 text-xs text-muted-foreground sm:grid-cols-3">
+          <div className="grid gap-x-4 gap-y-0.5 text-xs text-muted-foreground sm:grid-cols-3 [&>*]:min-w-0 [&>*]:break-words">
             <span>
               Headers: <span className="font-mono">{rule.AllowedHeaders?.join(", ") || "none"}</span>
             </span>
@@ -392,7 +392,7 @@ function OriginTester({ rules }: { rules: BucketCorsRule[] }) {
   return (
     <div className="space-y-2 rounded-lg border border-dashed p-3">
       <div className="text-sm font-medium">Test a request</div>
-      <div className="grid gap-2 sm:grid-cols-[1fr_7rem_1fr]">
+      <div className="grid gap-2 sm:grid-cols-[minmax(0,1fr)_7rem_minmax(0,1fr)]">
         <Input
           aria-label="Origin to test"
           className="font-mono text-xs"
@@ -580,7 +580,7 @@ function CorsRulesEditor({
 
   return (
     <>
-      <div className="flex-1 overflow-y-auto p-4">
+      <div className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto p-5">
         <Tabs value={tab} onValueChange={handleTabChange}>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <TabsList>
@@ -596,10 +596,10 @@ function CorsRulesEditor({
                   </DropdownMenuTrigger>
                   <DropdownMenuContent align="end" className="w-72">
                     {CORS_RULE_PRESETS.map((p) => (
-                      <DropdownMenuItem key={p.id} onClick={() => openEditor(-1, p.rule)}>
-                        <div className="flex flex-col">
+                      <DropdownMenuItem key={p.id} className="items-start" onClick={() => openEditor(-1, p.rule)}>
+                        <div className="flex min-w-0 flex-col gap-0.5">
                           <span className="font-medium">{p.label}</span>
-                          <span className="text-xs text-muted-foreground">{p.description}</span>
+                          <span className="text-xs leading-snug text-muted-foreground">{p.description}</span>
                         </div>
                       </DropdownMenuItem>
                     ))}

@@ -107,6 +107,7 @@ import {
 } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   api,
   type ObjectListEntryDTO,
@@ -752,25 +753,39 @@ export function ObjectBrowserView({ bucket, status }: ObjectBrowserViewProps) {
                     </TableCell>
                     <TableCell className="text-right">
                       <div className="flex items-center justify-end gap-1">
-                        <Button
-                          variant="ghost"
-                          size="icon-xs"
-                          title="Preview"
-                          onClick={() => void handleOpenPreview(obj)}
-                        >
-                          <EyeIcon className="size-3.5" />
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="icon-xs"
-                          title="Telegram Chunk Map & Details"
-                          onClick={() => {
-                            setVerifyResult(null);
-                            setInspectTarget({ key: obj.key });
-                          }}
-                        >
-                          <InfoIcon className="size-3.5" />
-                        </Button>
+                        <Tooltip>
+                          <TooltipTrigger
+                            render={
+                              <Button
+                                variant="ghost"
+                                size="icon-xs"
+                                aria-label="Preview"
+                                onClick={() => void handleOpenPreview(obj)}
+                              />
+                            }
+                          >
+                            <EyeIcon className="size-3.5" />
+                          </TooltipTrigger>
+                          <TooltipContent>Preview</TooltipContent>
+                        </Tooltip>
+                        <Tooltip>
+                          <TooltipTrigger
+                            render={
+                              <Button
+                                variant="ghost"
+                                size="icon-xs"
+                                aria-label="Telegram Chunk Map & Details"
+                                onClick={() => {
+                                  setVerifyResult(null);
+                                  setInspectTarget({ key: obj.key });
+                                }}
+                              />
+                            }
+                          >
+                            <InfoIcon className="size-3.5" />
+                          </TooltipTrigger>
+                          <TooltipContent>Chunk Map &amp; Details</TooltipContent>
+                        </Tooltip>
                         <DropdownMenu>
                           <DropdownMenuTrigger
                             render={<Button variant="ghost" size="icon-xs" aria-label="Object actions" />}
@@ -971,17 +986,17 @@ export function ObjectBrowserView({ bucket, status }: ObjectBrowserViewProps) {
       <Sheet open={Boolean(inspectTarget)} onOpenChange={(o) => !o && setInspectTarget(null)}>
         <SheetContent
           side="right"
-          className="w-full bg-background p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-2xl"
+          className="w-full gap-0 bg-background p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-2xl"
         >
-          <SheetHeader className="border-b px-5 py-4">
-            <SheetTitle className="truncate pr-8 font-mono text-sm">{inspectTarget?.key}</SheetTitle>
+          <SheetHeader className="border-b px-5 py-4 pr-12">
+            <SheetTitle className="truncate font-mono text-sm">{inspectTarget?.key}</SheetTitle>
             <SheetDescription className="text-xs">
               Telegram chunk topology, PFENC1 envelope specs, metadata, and versions.
             </SheetDescription>
           </SheetHeader>
 
-          <ScrollArea className="h-[calc(100vh-5.5rem)]">
-            <div className="space-y-4 p-5">
+          <ScrollArea className="min-h-0 flex-1">
+            <div className="min-w-0 space-y-4 p-5">
               {detailQuery.isLoading || !detail ? (
                 <div className="space-y-3">
                   <Skeleton className="h-24 w-full rounded-xl" />
@@ -997,16 +1012,25 @@ export function ObjectBrowserView({ bucket, status }: ObjectBrowserViewProps) {
 
                   <TabsContent value="chunks" className="mt-4 space-y-4">
                     {/* Properties Summary Grid */}
-                    <div className="grid grid-cols-2 gap-2.5 rounded-xl border bg-muted/30 p-3.5 text-xs sm:grid-cols-3">
+                    <div className="grid grid-cols-2 gap-3 rounded-xl border bg-muted/30 p-3.5 text-xs sm:grid-cols-3 [&>*]:min-w-0">
                       <div>
                         <div className="text-muted-foreground">Logical Size</div>
                         <div className="font-mono font-medium tabular-nums">{formatBytes(detail.size)}</div>
                       </div>
                       <div>
                         <div className="text-muted-foreground">ETag</div>
-                        <div className="truncate font-mono font-medium tabular-nums" title={detail.etag}>
-                          {detail.etag}
-                        </div>
+                        <Tooltip>
+                          <TooltipTrigger
+                            render={
+                              <div className="truncate font-mono font-medium tabular-nums">
+                                {detail.etag}
+                              </div>
+                            }
+                          />
+                          <TooltipContent className="max-w-xs break-all font-mono text-[11px]">
+                            {detail.etag}
+                          </TooltipContent>
+                        </Tooltip>
                       </div>
                       <div>
                         <div className="text-muted-foreground">Encryption</div>
@@ -1344,14 +1368,14 @@ export function ObjectBrowserView({ bucket, status }: ObjectBrowserViewProps) {
 
       {/* Rich Media Preview Dialog */}
       <Dialog open={Boolean(previewTarget)} onOpenChange={(o) => !o && setPreviewTarget(null)}>
-        <DialogContent className="sm:max-w-3xl">
-          <DialogHeader>
-            <DialogTitle className="truncate pr-8 font-mono text-sm">{previewTarget?.key}</DialogTitle>
-            <DialogDescription className="text-xs tabular-nums">
+        <DialogContent className="flex max-h-[calc(100dvh-2rem)] flex-col gap-0 overflow-hidden p-0 sm:max-w-4xl">
+          <DialogHeader className="shrink-0 border-b px-6 py-4 pr-12">
+            <DialogTitle className="truncate font-mono text-sm">{previewTarget?.key}</DialogTitle>
+            <DialogDescription className="truncate text-xs tabular-nums">
               {previewTarget ? `${formatBytes(previewTarget.size)} · ${previewTarget.contentType}` : ""}
             </DialogDescription>
           </DialogHeader>
-          <div className="min-h-48">
+          <div className="min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-6 py-4">
             {previewLoading || !previewTarget ? (
               <div className="flex h-56 items-center justify-center">
                 <Spinner className="size-6" />
@@ -1406,7 +1430,7 @@ export function ObjectBrowserView({ bucket, status }: ObjectBrowserViewProps) {
                     <iframe
                       src={previewUrl}
                       title={previewTarget.name}
-                      className="h-[65vh] w-full rounded-lg border"
+                      className="h-[min(58dvh,560px)] w-full rounded-lg border"
                     />
                   );
                 }
@@ -1416,7 +1440,7 @@ export function ObjectBrowserView({ bucket, status }: ObjectBrowserViewProps) {
                       title={previewTarget.name}
                       language={previewTarget.name.split(".").pop()}
                       code={previewText}
-                      maxHeightClassName="max-h-[60vh]"
+                      maxHeightClassName="max-h-[min(52dvh,500px)]"
                     />
                   );
                 }
@@ -1432,7 +1456,7 @@ export function ObjectBrowserView({ bucket, status }: ObjectBrowserViewProps) {
                 );
               })()}
           </div>
-          <DialogFooter className="flex-wrap items-center justify-between gap-2 sm:justify-between">
+          <DialogFooter className="m-0 shrink-0 flex-row flex-wrap items-center justify-between gap-2 rounded-b-xl border-t bg-muted/40 px-6 py-3.5 sm:justify-between">
             {previewTarget && (() => {
               const curIdx = objects.findIndex((o) => o.key === previewTarget.key);
               const prevObj = curIdx > 0 ? objects[curIdx - 1] : null;

@@ -533,7 +533,7 @@ export function AdminView({ isAdmin, currentUserId, status }: AdminViewProps) {
         <TabsContent value="users" className="mt-4 space-y-5">
           <Card className="overflow-hidden py-0">
             <CardHeader className="border-b py-4">
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <CardTitle className="text-base">Registered Users</CardTitle>
                   <CardDescription>
@@ -683,7 +683,7 @@ export function AdminView({ isAdmin, currentUserId, status }: AdminViewProps) {
             {/* System Invitations */}
             <Card className="overflow-hidden py-0">
               <CardHeader className="border-b py-4">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <CardTitle className="text-base">System Invitations</CardTitle>
                     <CardDescription>Allow specific emails to register in invite_only mode</CardDescription>
@@ -1046,10 +1046,12 @@ export function AdminView({ isAdmin, currentUserId, status }: AdminViewProps) {
                     <TableRow key={node.id}>
                       <TableCell>
                         <div className="flex items-center gap-2 font-medium">
-                          <ServerIcon className="size-4 text-sky-500" />
-                          <span>{node.name}</span>
+                          <ServerIcon className="size-4 shrink-0 text-sky-500" />
+                          <span className="truncate">{node.name}</span>
                         </div>
-                        <div className="font-mono text-[11px] text-muted-foreground">{node.baseUrl}</div>
+                        <div className="max-w-xs truncate font-mono text-[11px] text-muted-foreground">
+                          {node.baseUrl}
+                        </div>
                       </TableCell>
                       <TableCell>
                         <Badge variant="outline" className="font-mono text-[10px]">

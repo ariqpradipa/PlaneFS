@@ -722,35 +722,37 @@ export function SettingsView({ user, currentSessionId, onSessionRefresh }: Setti
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
-              <div className="grid gap-2 rounded-lg border bg-muted/30 p-3 text-xs">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-muted-foreground">Key Wrapping (HNDL-Safe)</span>
-                  <span className="font-mono font-medium">
+              <div className="grid gap-2.5 rounded-lg border bg-muted/30 p-3.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5">
+                  <span className="shrink-0 text-muted-foreground">Key Wrapping (HNDL-Safe)</span>
+                  <span className="min-w-0 text-right font-mono font-medium break-words">
                     {posture?.kemAlgorithm ?? "ML-KEM-768 (FIPS 203) + AES-256-GCM"}
                   </span>
                 </div>
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-muted-foreground">Audit &amp; DR Signatures</span>
-                  <span className="font-mono font-medium">
+                <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5">
+                  <span className="shrink-0 text-muted-foreground">Audit &amp; DR Signatures</span>
+                  <span className="min-w-0 text-right font-mono font-medium break-words">
                     {posture?.signatureAlgorithm ?? "ML-DSA-65 (NIST FIPS 204)"}
                   </span>
                 </div>
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-muted-foreground">Bulk Chunk Cipher</span>
-                  <span className="font-mono font-medium">
+                <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5">
+                  <span className="shrink-0 text-muted-foreground">Bulk Chunk Cipher</span>
+                  <span className="min-w-0 text-right font-mono font-medium break-words">
                     {posture?.bulkCipher ?? "PFENC1 AES-256-GCM (128-bit PQ)"}
                   </span>
                 </div>
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-muted-foreground">Transport TLS</span>
-                  <span className="font-mono font-medium">
+                <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5">
+                  <span className="shrink-0 text-muted-foreground">Transport TLS</span>
+                  <span className="min-w-0 text-right font-mono font-medium break-words">
                     {posture?.transportPqc ?? "TLS 1.3 (X25519MLKEM768)"}
                   </span>
                 </div>
                 {posture?.kemPublicKeyFingerprint && (
-                  <div className="flex items-center justify-between gap-2 border-t pt-2 text-[11px]">
-                    <span className="text-muted-foreground">ML-KEM-768 PK Fingerprint</span>
-                    <span className="font-mono text-muted-foreground">{posture.kemPublicKeyFingerprint}…</span>
+                  <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 border-t pt-2 text-[11px]">
+                    <span className="shrink-0 text-muted-foreground">ML-KEM-768 PK Fingerprint</span>
+                    <span className="min-w-0 truncate font-mono text-muted-foreground">
+                      {posture.kemPublicKeyFingerprint}…
+                    </span>
                   </div>
                 )}
               </div>

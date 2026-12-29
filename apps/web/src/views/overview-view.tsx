@@ -208,7 +208,7 @@ export function OverviewView({ status }: OverviewViewProps) {
               {formatBytes(data.totalTelegramBytes)}
             </CardTitle>
           </CardHeader>
-          <CardContent className="flex items-center justify-between text-xs text-muted-foreground tabular-nums">
+          <CardContent className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground tabular-nums">
             <span>Logical: {formatBytes(data.totalLogicalBytes)}</span>
             <Badge variant="secondary" className="font-mono text-[11px]">
               {data.totalChunks.toLocaleString()} chunks
@@ -250,7 +250,7 @@ export function OverviewView({ status }: OverviewViewProps) {
               {data.totalObjects.toLocaleString()}
             </CardTitle>
           </CardHeader>
-          <CardContent className="flex items-center justify-between text-xs text-muted-foreground tabular-nums">
+          <CardContent className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground tabular-nums">
             <span>Across {data.totalBuckets} bucket{data.totalBuckets === 1 ? "" : "s"}</span>
             <Button variant="link" size="xs" className="h-auto p-0 text-xs" onClick={() => navigate("/buckets")}>
               Open explorer
@@ -272,7 +272,7 @@ export function OverviewView({ status }: OverviewViewProps) {
               <span className="text-sm font-normal text-muted-foreground">bots online</span>
             </CardTitle>
           </CardHeader>
-          <CardContent className="flex items-center justify-between text-xs text-muted-foreground tabular-nums">
+          <CardContent className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground tabular-nums">
             <span className="flex items-center gap-1">
               <ServerIcon className="size-3.5" />
               Nodes: {data.processorNodesHealthy}/{data.processorNodesTotal}
@@ -480,7 +480,7 @@ export function OverviewView({ status }: OverviewViewProps) {
             <CardDescription>Latest audit &amp; storage mutations</CardDescription>
           </CardHeader>
           <CardContent className="p-0">
-            <ScrollArea className="h-60 px-4">
+            <ScrollArea className="h-60 px-5">
               {data.recentEvents.length === 0 ? (
                 <div className="py-10 text-center text-xs text-muted-foreground">
                   No recent events recorded yet.
@@ -585,10 +585,10 @@ export function OverviewView({ status }: OverviewViewProps) {
             )}
 
             <div className="space-y-2 rounded-lg border bg-muted/30 p-3.5 text-xs">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-muted-foreground">S3 Endpoint</span>
-                <div className="flex items-center gap-1">
-                  <span className="max-w-40 truncate font-mono text-foreground">{status.s3Endpoint}</span>
+              <div className="flex min-w-0 items-center justify-between gap-2">
+                <span className="shrink-0 text-muted-foreground">S3 Endpoint</span>
+                <div className="flex min-w-0 items-center gap-1">
+                  <span className="truncate font-mono text-foreground">{status.s3Endpoint}</span>
                   <Button
                     variant="ghost"
                     size="icon-xs"

@@ -15,6 +15,7 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Slider } from "@/components/ui/slider";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { copyToClipboard, formatBytes } from "@/lib/format";
 
 export interface PlanefsImageViewerProps {
@@ -42,19 +43,25 @@ export function PlanefsImageViewer({ src, filename, contentType, sizeBytes }: Pl
   };
 
   return (
-    <div className="space-y-3">
+    <div className="w-full min-w-0 space-y-3">
       {/* Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border bg-muted/20 px-3 py-2">
         <div className="flex flex-wrap items-center gap-1.5">
-          <Button
-            variant="outline"
-            size="icon-xs"
-            title="Zoom out"
-            onClick={() => setZoom((z) => Math.max(25, z - 25))}
-            aria-label="Zoom out"
-          >
-            <ZoomOutIcon className="size-3.5" />
-          </Button>
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  variant="outline"
+                  size="icon-xs"
+                  onClick={() => setZoom((z) => Math.max(25, z - 25))}
+                  aria-label="Zoom out"
+                />
+              }
+            >
+              <ZoomOutIcon className="size-3.5" />
+            </TooltipTrigger>
+            <TooltipContent>Zoom out</TooltipContent>
+          </Tooltip>
           <div className="w-24">
             <Slider
               min={25}
@@ -67,15 +74,21 @@ export function PlanefsImageViewer({ src, filename, contentType, sizeBytes }: Pl
               }}
             />
           </div>
-          <Button
-            variant="outline"
-            size="icon-xs"
-            title="Zoom in"
-            onClick={() => setZoom((z) => Math.min(400, z + 25))}
-            aria-label="Zoom in"
-          >
-            <ZoomInIcon className="size-3.5" />
-          </Button>
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  variant="outline"
+                  size="icon-xs"
+                  onClick={() => setZoom((z) => Math.min(400, z + 25))}
+                  aria-label="Zoom in"
+                />
+              }
+            >
+              <ZoomInIcon className="size-3.5" />
+            </TooltipTrigger>
+            <TooltipContent>Zoom in</TooltipContent>
+          </Tooltip>
           <Badge variant="secondary" className="font-mono text-[10px] tabular-nums">
             {zoom}%
           </Badge>
@@ -90,33 +103,51 @@ export function PlanefsImageViewer({ src, filename, contentType, sizeBytes }: Pl
             <Maximize2Icon className="size-3" />
             Fit
           </Button>
-          <Button
-            variant="outline"
-            size="icon-xs"
-            title="Rotate 90° CCW"
-            onClick={() => setRotation((r) => (r - 90 + 360) % 360)}
-            aria-label="Rotate counterclockwise"
-          >
-            <RotateCcwIcon className="size-3.5" />
-          </Button>
-          <Button
-            variant="outline"
-            size="icon-xs"
-            title="Rotate 90° CW"
-            onClick={() => setRotation((r) => (r + 90) % 360)}
-            aria-label="Rotate clockwise"
-          >
-            <RotateCwIcon className="size-3.5" />
-          </Button>
-          <Button
-            variant={checkerboard ? "secondary" : "ghost"}
-            size="icon-xs"
-            title="Toggle transparency grid"
-            onClick={() => setCheckerboard((v) => !v)}
-            aria-label="Toggle transparency grid"
-          >
-            <GridIcon className="size-3.5" />
-          </Button>
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  variant="outline"
+                  size="icon-xs"
+                  onClick={() => setRotation((r) => (r - 90 + 360) % 360)}
+                  aria-label="Rotate counterclockwise"
+                />
+              }
+            >
+              <RotateCcwIcon className="size-3.5" />
+            </TooltipTrigger>
+            <TooltipContent>Rotate 90° CCW</TooltipContent>
+          </Tooltip>
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  variant="outline"
+                  size="icon-xs"
+                  onClick={() => setRotation((r) => (r + 90) % 360)}
+                  aria-label="Rotate clockwise"
+                />
+              }
+            >
+              <RotateCwIcon className="size-3.5" />
+            </TooltipTrigger>
+            <TooltipContent>Rotate 90° CW</TooltipContent>
+          </Tooltip>
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  variant={checkerboard ? "secondary" : "ghost"}
+                  size="icon-xs"
+                  onClick={() => setCheckerboard((v) => !v)}
+                  aria-label="Toggle transparency grid"
+                />
+              }
+            >
+              <GridIcon className="size-3.5" />
+            </TooltipTrigger>
+            <TooltipContent>Toggle transparency grid</TooltipContent>
+          </Tooltip>
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
@@ -142,7 +173,7 @@ export function PlanefsImageViewer({ src, filename, contentType, sizeBytes }: Pl
         </Alert>
       ) : (
         <div
-          className="flex max-h-[58vh] min-h-56 items-center justify-center overflow-auto rounded-xl border p-3"
+          className="flex max-h-[min(50dvh,500px)] min-h-56 w-full overflow-auto rounded-xl border bg-muted/20 p-3"
           style={
             checkerboard
               ? {
@@ -164,9 +195,9 @@ export function PlanefsImageViewer({ src, filename, contentType, sizeBytes }: Pl
               setLoadFailed(false);
             }}
             onError={() => setLoadFailed(true)}
-            className="rounded transition-transform duration-150 select-none"
+            className="m-auto block rounded object-contain transition-transform duration-150 select-none"
             style={{
-              maxHeight: zoom === 100 ? "54vh" : "none",
+              maxHeight: zoom === 100 ? "min(46dvh, 468px)" : "none",
               maxWidth: zoom === 100 ? "100%" : "none",
               width: zoom === 100 ? "auto" : `${zoom}%`,
               transform: rotation !== 0 ? `rotate(${rotation}deg)` : undefined,
@@ -177,7 +208,7 @@ export function PlanefsImageViewer({ src, filename, contentType, sizeBytes }: Pl
 
       {/* Direct Link & CDN Actions */}
       <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
-        <span>Encrypted Telegram media · HTTP 304 ETag caching &amp; Range enabled</span>
+        <span>Encrypted media · HTTP 304 ETag caching &amp; Range enabled</span>
         <div className="flex items-center gap-1.5">
           <Button variant="outline" size="xs" onClick={() => void handleCopyUrl()}>
             {copied ? <CheckIcon className="size-3 text-emerald-500" /> : <CopyIcon className="size-3" />}

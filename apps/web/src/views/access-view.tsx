@@ -575,7 +575,7 @@ export function AccessView({ status, activeOrganizationId }: AccessViewProps) {
             </Table>
           </Card>
 
-          <div className="grid gap-4 lg:grid-cols-2">
+          <div className="grid gap-4 lg:grid-cols-2 [&>*]:min-w-0">
             <CodeBlock
               title="MCP Client Config (Claude / Cursor / VS Code / T3 Code)"
               language="json"
@@ -700,11 +700,12 @@ export function AccessView({ status, activeOrganizationId }: AccessViewProps) {
                 <AlertTriangleIcon className="size-4 text-amber-500" />
                 <AlertTitle>One-Time Secret Reveal</AlertTitle>
                 <AlertDescription className="mt-2 space-y-2">
-                  <div className="flex items-center justify-between gap-2 rounded border bg-background/80 px-2.5 py-1.5 font-mono text-xs">
-                    <span className="truncate">{revealedS3.accessKeyId}</span>
+                  <div className="flex min-w-0 items-center justify-between gap-2 rounded border bg-background/80 px-2.5 py-1.5 font-mono text-xs">
+                    <span className="min-w-0 truncate">{revealedS3.accessKeyId}</span>
                     <Button
                       size="xs"
                       variant="ghost"
+                      className="shrink-0"
                       onClick={() => {
                         void copyToClipboard(revealedS3.accessKeyId);
                         toast.success("Copied Access Key ID");
@@ -713,11 +714,12 @@ export function AccessView({ status, activeOrganizationId }: AccessViewProps) {
                       Copy ID
                     </Button>
                   </div>
-                  <div className="flex items-center justify-between gap-2 rounded border bg-background/80 px-2.5 py-1.5 font-mono text-xs">
-                    <span className="truncate">{revealedS3.secretAccessKey}</span>
+                  <div className="flex min-w-0 items-center justify-between gap-2 rounded border bg-background/80 px-2.5 py-1.5 font-mono text-xs">
+                    <span className="min-w-0 truncate">{revealedS3.secretAccessKey}</span>
                     <Button
                       size="xs"
                       variant="ghost"
+                      className="shrink-0"
                       onClick={() => {
                         void copyToClipboard(revealedS3.secretAccessKey);
                         toast.success("Copied Secret Key");

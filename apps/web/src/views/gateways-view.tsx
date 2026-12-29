@@ -1002,11 +1002,11 @@ export function GatewaysView({ status }: GatewaysViewProps) {
 
       {/* Deployment Compatibility Overview Strip */}
       {summaryQuery.isLoading ? (
-        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5">
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-5">
           {Array.from({ length: 5 }).map((_, i) => (
             <Card key={i}>
               <CardHeader className="pb-2">
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <Skeleton className="h-4 w-28" />
                   <Skeleton className="h-5 w-24 rounded-full" />
                 </div>
@@ -1030,7 +1030,7 @@ export function GatewaysView({ status }: GatewaysViewProps) {
           </AlertDescription>
         </Alert>
       ) : (
-        <div className="planefs-stagger grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5">
+        <div className="planefs-stagger grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-5">
           {protocols.map((proto) => {
             const meta = PROTOCOL_META[proto.protocol];
             const Icon = meta.icon;
@@ -1062,24 +1062,27 @@ export function GatewaysView({ status }: GatewaysViewProps) {
                 key={proto.protocol}
                 className={
                   isSelected
-                    ? "flex flex-col justify-between ring-1 ring-ring/50 transition-shadow hover:ring-ring/70"
-                    : "flex flex-col justify-between transition-shadow hover:ring-foreground/20"
+                    ? "flex min-w-0 flex-col justify-between ring-1 ring-ring/50 transition-shadow hover:ring-ring/70"
+                    : "flex min-w-0 flex-col justify-between transition-shadow hover:ring-foreground/20"
                 }
               >
                 <CardHeader className="pb-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <CardTitle className="flex items-center gap-2 text-sm font-semibold">
+                  <div className="flex min-w-0 flex-wrap items-start justify-between gap-2">
+                    <CardTitle className="flex min-w-0 items-center gap-2 text-sm font-semibold">
                       <Icon className={`size-4 shrink-0 ${meta.iconColor}`} />
-                      <span>{meta.label}</span>
+                      <span className="truncate">{meta.label}</span>
                     </CardTitle>
                     <SupportStatusBadge level={proto.supported} protocol={proto.protocol} />
                   </div>
                   <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                    <Badge variant="secondary" className="h-4.5 px-1.5 font-mono text-[10px]">
+                    <Badge variant="secondary" className="h-4.5 max-w-full truncate px-1.5 font-mono text-[10px]">
                       {portLabel}
                     </Badge>
                     {metricPill && (
-                      <Badge variant="outline" className="h-4.5 px-1.5 font-mono text-[10px] text-muted-foreground">
+                      <Badge
+                        variant="outline"
+                        className="h-4.5 max-w-full truncate px-1.5 font-mono text-[10px] text-muted-foreground"
+                      >
                         {metricPill}
                       </Badge>
                     )}
@@ -1098,20 +1101,20 @@ export function GatewaysView({ status }: GatewaysViewProps) {
                     )}
                   </div>
                 </CardHeader>
-                <CardContent className="flex flex-1 flex-col justify-between gap-3 text-xs">
-                  <div className="space-y-1">
-                    <p className="font-medium text-foreground/85">{proto.transportHint}</p>
-                    <p className="leading-relaxed text-muted-foreground">{proto.notes}</p>
+                <CardContent className="flex min-w-0 flex-1 flex-col justify-between gap-3 text-xs">
+                  <div className="min-w-0 space-y-1">
+                    <p className="font-medium text-foreground/85 break-words">{proto.transportHint}</p>
+                    <p className="leading-relaxed text-muted-foreground break-words">{proto.notes}</p>
                   </div>
                   <div className="flex items-center justify-end">
                     <Button
                       variant={isSelected ? "secondary" : "ghost"}
                       size="xs"
                       onClick={() => setActiveTab(meta.tab)}
-                      className="gap-1 text-xs"
+                      className="max-w-full gap-1 text-xs"
                     >
-                      <span>{isSelected ? "Active Tab" : `Open ${meta.label}`}</span>
-                      <ArrowRightIcon className="size-3" />
+                      <span className="truncate">{isSelected ? "Active Tab" : `Open ${meta.label}`}</span>
+                      <ArrowRightIcon className="size-3 shrink-0" />
                     </Button>
                   </div>
                 </CardContent>
@@ -3005,7 +3008,7 @@ export function GatewaysView({ status }: GatewaysViewProps) {
                     <span className="font-mono">pfk2</span>-wrapped salted SHA-256 verifier (ML-KEM-768 + AES-256-GCM)
                     and discards this 32-character password immediately.
                   </p>
-                  <div className="flex items-center justify-between gap-2 rounded-md border bg-background/85 px-2.5 py-1.5 font-mono text-xs">
+                  <div className="flex min-w-0 items-center justify-between gap-2 rounded-md border bg-background/85 px-2.5 py-1.5 font-mono text-xs">
                     <div className="min-w-0 truncate">
                       <span className="mr-2 text-[10px] uppercase text-muted-foreground">URL</span>
                       <span>{revealedWebdav.mountUrl}</span>
@@ -3013,6 +3016,7 @@ export function GatewaysView({ status }: GatewaysViewProps) {
                     <Button
                       size="xs"
                       variant="ghost"
+                      className="shrink-0"
                       onClick={() => {
                         void copyToClipboard(revealedWebdav.mountUrl);
                         toast.success("Copied WebDAV mount URL");
@@ -3022,7 +3026,7 @@ export function GatewaysView({ status }: GatewaysViewProps) {
                       Copy
                     </Button>
                   </div>
-                  <div className="flex items-center justify-between gap-2 rounded-md border bg-background/85 px-2.5 py-1.5 font-mono text-xs">
+                  <div className="flex min-w-0 items-center justify-between gap-2 rounded-md border bg-background/85 px-2.5 py-1.5 font-mono text-xs">
                     <div className="min-w-0 truncate">
                       <span className="mr-2 text-[10px] uppercase text-muted-foreground">User</span>
                       <span>{revealedWebdav.credential.username}</span>
@@ -3030,6 +3034,7 @@ export function GatewaysView({ status }: GatewaysViewProps) {
                     <Button
                       size="xs"
                       variant="ghost"
+                      className="shrink-0"
                       onClick={() => {
                         void copyToClipboard(revealedWebdav.credential.username);
                         toast.success("Copied WebDAV username");
@@ -3039,7 +3044,7 @@ export function GatewaysView({ status }: GatewaysViewProps) {
                       Copy
                     </Button>
                   </div>
-                  <div className="flex items-center justify-between gap-2 rounded-md border bg-background/85 px-2.5 py-1.5 font-mono text-xs">
+                  <div className="flex min-w-0 items-center justify-between gap-2 rounded-md border bg-background/85 px-2.5 py-1.5 font-mono text-xs">
                     <div className="min-w-0 truncate">
                       <span className="mr-2 text-[10px] uppercase text-muted-foreground">Pass</span>
                       <span>{revealedWebdav.secret}</span>
@@ -3047,6 +3052,7 @@ export function GatewaysView({ status }: GatewaysViewProps) {
                     <Button
                       size="xs"
                       variant="ghost"
+                      className="shrink-0"
                       onClick={() => {
                         void copyToClipboard(revealedWebdav.secret);
                         toast.success("Copied WebDAV password");
@@ -3192,7 +3198,7 @@ export function GatewaysView({ status }: GatewaysViewProps) {
                     hash under <span className="font-mono">pfk2</span> (ML-KEM-768 + AES-256-GCM), and discarded this
                     plaintext password permanently.
                   </p>
-                  <div className="flex items-center justify-between gap-2 rounded-md border bg-background/85 px-2.5 py-1.5 font-mono text-xs">
+                  <div className="flex min-w-0 items-center justify-between gap-2 rounded-md border bg-background/85 px-2.5 py-1.5 font-mono text-xs">
                     <div className="min-w-0 truncate">
                       <span className="mr-2 text-[10px] uppercase text-muted-foreground">User</span>
                       <span>{revealedSmb.credential.username}</span>
@@ -3200,6 +3206,7 @@ export function GatewaysView({ status }: GatewaysViewProps) {
                     <Button
                       size="xs"
                       variant="ghost"
+                      className="shrink-0"
                       onClick={() => {
                         void copyToClipboard(revealedSmb.credential.username);
                         toast.success("Copied SMB username");
@@ -3209,7 +3216,7 @@ export function GatewaysView({ status }: GatewaysViewProps) {
                       Copy
                     </Button>
                   </div>
-                  <div className="flex items-center justify-between gap-2 rounded-md border bg-background/85 px-2.5 py-1.5 font-mono text-xs">
+                  <div className="flex min-w-0 items-center justify-between gap-2 rounded-md border bg-background/85 px-2.5 py-1.5 font-mono text-xs">
                     <div className="min-w-0 truncate">
                       <span className="mr-2 text-[10px] uppercase text-muted-foreground">Pass</span>
                       <span>{revealedSmb.secret}</span>
@@ -3217,6 +3224,7 @@ export function GatewaysView({ status }: GatewaysViewProps) {
                     <Button
                       size="xs"
                       variant="ghost"
+                      className="shrink-0"
                       onClick={() => {
                         void copyToClipboard(revealedSmb.secret);
                         toast.success("Copied SMB password");
@@ -3486,7 +3494,7 @@ export function GatewaysView({ status }: GatewaysViewProps) {
                 <AlertTriangleIcon className="size-4 text-amber-500" />
                 <AlertTitle>One-Time Mutual CHAP Reveal</AlertTitle>
                 <AlertDescription className="mt-2 space-y-2">
-                  <div className="flex items-center justify-between gap-2 rounded-md border bg-background/85 px-2.5 py-1.5 font-mono text-xs">
+                  <div className="flex min-w-0 items-center justify-between gap-2 rounded-md border bg-background/85 px-2.5 py-1.5 font-mono text-xs">
                     <div className="min-w-0 truncate">
                       <span className="mr-2 text-[10px] uppercase text-muted-foreground">User</span>
                       <span>{revealedChap.credential.username}</span>
@@ -3494,6 +3502,7 @@ export function GatewaysView({ status }: GatewaysViewProps) {
                     <Button
                       size="xs"
                       variant="ghost"
+                      className="shrink-0"
                       onClick={() => {
                         void copyToClipboard(revealedChap.credential.username);
                         toast.success("Copied CHAP username");
@@ -3503,7 +3512,7 @@ export function GatewaysView({ status }: GatewaysViewProps) {
                       Copy
                     </Button>
                   </div>
-                  <div className="flex items-center justify-between gap-2 rounded-md border bg-background/85 px-2.5 py-1.5 font-mono text-xs">
+                  <div className="flex min-w-0 items-center justify-between gap-2 rounded-md border bg-background/85 px-2.5 py-1.5 font-mono text-xs">
                     <div className="min-w-0 truncate">
                       <span className="mr-2 text-[10px] uppercase text-muted-foreground">Target</span>
                       <span>{revealedChap.targetSecret}</span>
@@ -3511,6 +3520,7 @@ export function GatewaysView({ status }: GatewaysViewProps) {
                     <Button
                       size="xs"
                       variant="ghost"
+                      className="shrink-0"
                       onClick={() => {
                         void copyToClipboard(revealedChap.targetSecret);
                         toast.success("Copied Target Secret");
@@ -3520,7 +3530,7 @@ export function GatewaysView({ status }: GatewaysViewProps) {
                       Copy
                     </Button>
                   </div>
-                  <div className="flex items-center justify-between gap-2 rounded-md border bg-background/85 px-2.5 py-1.5 font-mono text-xs">
+                  <div className="flex min-w-0 items-center justify-between gap-2 rounded-md border bg-background/85 px-2.5 py-1.5 font-mono text-xs">
                     <div className="min-w-0 truncate">
                       <span className="mr-2 text-[10px] uppercase text-muted-foreground">Initiator</span>
                       <span>{revealedChap.initiatorSecret}</span>
@@ -3528,6 +3538,7 @@ export function GatewaysView({ status }: GatewaysViewProps) {
                     <Button
                       size="xs"
                       variant="ghost"
+                      className="shrink-0"
                       onClick={() => {
                         void copyToClipboard(revealedChap.initiatorSecret);
                         toast.success("Copied Initiator Secret");

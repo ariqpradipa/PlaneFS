@@ -21,6 +21,7 @@ import { Progress } from "@/components/ui/progress";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
 import { Spinner } from "@/components/ui/spinner";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { formatBytes } from "@/lib/format";
 import { useUploadStore } from "@/store/upload-store";
 
@@ -69,7 +70,7 @@ export function UploadQueuePopover() {
           </Badge>
         )}
       </PopoverTrigger>
-      <PopoverContent align="end" sideOffset={8} className="w-96 p-0">
+      <PopoverContent align="end" sideOffset={8} className="w-96 max-w-[calc(100vw-2rem)] p-0">
         <div className="flex items-center justify-between px-3.5 py-2.5">
           <PopoverHeader>
             <PopoverTitle className="text-sm">Upload Queue</PopoverTitle>
@@ -114,24 +115,38 @@ export function UploadQueuePopover() {
                           <CheckCircle2Icon className="size-4 text-emerald-500" />
                         )}
                         {task.status === "error" && (
-                          <Button
-                            variant="ghost"
-                            size="icon-xs"
-                            title="Retry upload"
-                            onClick={() => retryTask(task.id, () => invalidateAfterUpload(task.bucket))}
-                          >
-                            <RotateCcwIcon className="size-3.5" />
-                          </Button>
+                          <Tooltip>
+                            <TooltipTrigger
+                              render={
+                                <Button
+                                  variant="ghost"
+                                  size="icon-xs"
+                                  aria-label="Retry upload"
+                                  onClick={() => retryTask(task.id, () => invalidateAfterUpload(task.bucket))}
+                                />
+                              }
+                            >
+                              <RotateCcwIcon className="size-3.5" />
+                            </TooltipTrigger>
+                            <TooltipContent>Retry upload</TooltipContent>
+                          </Tooltip>
                         )}
                         {isActive && (
-                          <Button
-                            variant="ghost"
-                            size="icon-xs"
-                            title="Cancel upload"
-                            onClick={() => void cancelTask(task.id)}
-                          >
-                            <XIcon className="size-3.5" />
-                          </Button>
+                          <Tooltip>
+                            <TooltipTrigger
+                              render={
+                                <Button
+                                  variant="ghost"
+                                  size="icon-xs"
+                                  aria-label="Cancel upload"
+                                  onClick={() => void cancelTask(task.id)}
+                                />
+                              }
+                            >
+                              <XIcon className="size-3.5" />
+                            </TooltipTrigger>
+                            <TooltipContent>Cancel upload</TooltipContent>
+                          </Tooltip>
                         )}
                         {task.status === "aborted" && (
                           <XCircleIcon className="size-4 text-muted-foreground" />
@@ -185,7 +200,7 @@ export function FloatingUploadDock() {
   const totalSpeed = activeTasks.reduce((sum, t) => sum + t.speedBps, 0);
 
   return (
-    <div className="fixed right-5 bottom-5 z-40 w-80 rounded-xl border bg-popover/95 p-3.5 text-popover-foreground shadow-2xl backdrop-blur-md animate-in slide-in-from-bottom-4 fade-in-0 duration-200">
+    <div className="fixed right-5 bottom-5 z-40 w-80 max-w-[calc(100vw-2.5rem)] rounded-xl border bg-popover/95 p-3.5 text-popover-foreground shadow-2xl backdrop-blur-md animate-in slide-in-from-bottom-4 fade-in-0 duration-200">
       <div className="flex items-center justify-between gap-2 pb-2">
         <div className="flex items-center gap-2 text-xs font-medium">
           <Spinner className="size-3.5 text-sky-500" />

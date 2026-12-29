@@ -231,14 +231,15 @@ export function SetupWizardView({ status, onCompleted }: SetupWizardViewProps) {
                   <KeyRoundIcon className="size-4 text-amber-500" />
                   <AlertTitle>Initial Admin S3 Credentials (One-Time Reveal)</AlertTitle>
                   <AlertDescription className="mt-2 space-y-2">
-                    <div className="flex items-center justify-between gap-2 rounded-md border bg-background/80 px-2.5 py-1.5 font-mono text-xs">
-                      <span className="truncate">
+                    <div className="flex min-w-0 items-center justify-between gap-2 rounded-md border bg-background/80 px-2.5 py-1.5 font-mono text-xs">
+                      <span className="min-w-0 truncate">
                         <span className="text-muted-foreground">Access Key: </span>
                         {result.initialS3Key.accessKeyId}
                       </span>
                       <Button
                         size="xs"
                         variant="ghost"
+                        className="shrink-0"
                         onClick={() => {
                           void copyToClipboard(result.initialS3Key.accessKeyId);
                           toast.success("Copied Access Key ID");
@@ -247,14 +248,15 @@ export function SetupWizardView({ status, onCompleted }: SetupWizardViewProps) {
                         Copy
                       </Button>
                     </div>
-                    <div className="flex items-center justify-between gap-2 rounded-md border bg-background/80 px-2.5 py-1.5 font-mono text-xs">
-                      <span className="truncate">
+                    <div className="flex min-w-0 items-center justify-between gap-2 rounded-md border bg-background/80 px-2.5 py-1.5 font-mono text-xs">
+                      <span className="min-w-0 truncate">
                         <span className="text-muted-foreground">Secret Key: </span>
                         {result.initialS3Key.secretAccessKey}
                       </span>
                       <Button
                         size="xs"
                         variant="ghost"
+                        className="shrink-0"
                         onClick={() => {
                           void copyToClipboard(result.initialS3Key.secretAccessKey);
                           toast.success("Copied Secret Access Key");
@@ -578,25 +580,25 @@ export function SetupWizardView({ status, onCompleted }: SetupWizardViewProps) {
                   )}
                 </Field>
 
-                <div className="grid grid-cols-2 gap-2 rounded-lg border bg-muted/40 p-3 text-xs">
-                  <div>
-                    <span className="text-muted-foreground">Registration Policy:</span>{" "}
-                    <span className="font-mono font-medium">{registrationMode}</span>
+                <div className="grid gap-2.5 rounded-lg border bg-muted/40 p-3.5 text-xs sm:grid-cols-2 [&>*]:min-w-0">
+                  <div className="flex min-w-0 flex-col gap-0.5">
+                    <span className="text-muted-foreground">Registration Policy</span>
+                    <span className="truncate font-mono font-medium">{registrationMode}</span>
                   </div>
-                  <div>
-                    <span className="text-muted-foreground">Transport:</span>{" "}
-                    <span className="font-mono font-medium">
+                  <div className="flex min-w-0 flex-col gap-0.5">
+                    <span className="text-muted-foreground">Transport</span>
+                    <span className="truncate font-mono font-medium">
                       {useDemoMemoryPool ? "Demo / Memory" : `${botTokens.filter((t) => t.trim()).length} Bot(s)`}
                     </span>
                   </div>
-                  <div>
-                    <span className="text-muted-foreground">{cacheLabels.wizardSummaryLabel}:</span>{" "}
-                    <span className="font-mono font-medium">
+                  <div className="flex min-w-0 flex-col gap-0.5">
+                    <span className="text-muted-foreground">{cacheLabels.wizardSummaryLabel}</span>
+                    <span className="truncate font-mono font-medium">
                       {status.capabilities.hasR2 && r2CacheEnabled ? `${r2CapGb.toFixed(2)} GB Cap` : "Disabled"}
                     </span>
                   </div>
-                  <div>
-                    <span className="text-muted-foreground">S3 Endpoint:</span>{" "}
+                  <div className="flex min-w-0 flex-col gap-0.5">
+                    <span className="text-muted-foreground">S3 Endpoint</span>
                     <span className="truncate font-mono font-medium">{status.s3Endpoint}</span>
                   </div>
                 </div>

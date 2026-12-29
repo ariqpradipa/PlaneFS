@@ -47,11 +47,11 @@ function CodeBlock({
     <div
       data-slot="code-block"
       className={cn(
-        "overflow-hidden rounded-xl border bg-muted/40 text-card-foreground",
+        "w-full min-w-0 max-w-full overflow-hidden rounded-xl border bg-muted/40 text-card-foreground",
         className
       )}
     >
-      <div className="flex items-center justify-between gap-2 border-b bg-muted/60 px-3 py-1.5">
+      <div className="flex min-w-0 items-center justify-between gap-2 border-b bg-muted/60 px-3.5 py-2">
         <div className="flex min-w-0 items-center gap-2">
           <TerminalIcon className="size-3.5 shrink-0 text-muted-foreground" />
           {title && (
@@ -60,7 +60,7 @@ function CodeBlock({
             </span>
           )}
           {language && (
-            <Badge variant="secondary" className="h-4 px-1.5 font-mono text-[10px] uppercase">
+            <Badge variant="secondary" className="h-4 shrink-0 px-1.5 font-mono text-[10px] uppercase">
               {language}
             </Badge>
           )}
@@ -70,7 +70,7 @@ function CodeBlock({
           variant="ghost"
           size="xs"
           onClick={handleCopy}
-          className="h-6 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+          className="h-6 shrink-0 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
         >
           {copied ? (
             <>
@@ -85,11 +85,11 @@ function CodeBlock({
           )}
         </Button>
       </div>
-      <div className={cn("overflow-auto p-3", maxHeightClassName)}>
+      <div className={cn("w-full max-w-full overflow-auto p-3.5", maxHeightClassName)}>
         <pre
           className={cn(
             "font-mono text-xs leading-relaxed text-foreground/90 tabular-nums",
-            wrap ? "break-all whitespace-pre-wrap" : "whitespace-pre"
+            wrap ? "w-full break-all whitespace-pre-wrap" : "w-max min-w-full whitespace-pre"
           )}
         >
           <code>{code}</code>

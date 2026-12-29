@@ -28,6 +28,7 @@ import { Progress } from "@/components/ui/progress";
 import { Separator } from "@/components/ui/separator";
 import { Slider } from "@/components/ui/slider";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { copyToClipboard, formatBytes } from "@/lib/format";
 
 const PLAYBACK_RATES = ["0.5", "0.75", "1", "1.25", "1.5", "2", "2.5", "3"] as const;
@@ -253,23 +254,23 @@ export function PlanefsMediaPlayer({
   };
 
   return (
-    <div className="space-y-3">
+    <div className="w-full min-w-0 space-y-3">
       {/* Media Surface */}
       {kind === "video" ? (
-        <div className="relative overflow-hidden rounded-xl border bg-black">
+        <div className="relative flex w-full min-w-0 items-center justify-center overflow-hidden rounded-xl border bg-black">
           <video
             ref={mediaRef as React.RefObject<HTMLVideoElement>}
             src={src}
             preload="metadata"
             playsInline
             crossOrigin="anonymous"
-            className="max-h-[54vh] w-full bg-black object-contain"
+            className="block max-h-[min(46dvh,460px)] w-full max-w-full bg-black object-contain"
             onClick={togglePlay}
             {...mediaEvents}
           />
         </div>
       ) : (
-        <div className="flex flex-col items-center gap-3 rounded-xl border bg-muted/30 px-6 py-6 text-center">
+        <div className="flex w-full min-w-0 flex-col items-center gap-3 rounded-xl border bg-muted/30 px-6 py-6 text-center">
           <div className="flex size-12 items-center justify-center rounded-full bg-pink-500/15 text-pink-500">
             <FileAudioIcon className="size-6" />
           </div>
@@ -298,8 +299,8 @@ export function PlanefsMediaPlayer({
       )}
 
       {/* Timeline Scrubber & Buffered Progress */}
-      <div className="space-y-2 rounded-xl border bg-muted/20 p-3">
-        <div className="flex items-center justify-between gap-2 text-xs tabular-nums">
+      <div className="w-full min-w-0 space-y-2.5 rounded-xl border bg-muted/20 p-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs tabular-nums">
           <div className="flex items-center gap-2 font-mono">
             <span className="font-medium text-foreground">{formatMediaTime(currentTime)}</span>
             <span className="text-muted-foreground">/</span>
@@ -339,32 +340,51 @@ export function PlanefsMediaPlayer({
         {/* Transport Controls Row */}
         <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
           <div className="flex flex-wrap items-center gap-1">
-            <Button variant="outline" size="xs" title="Back 1 minute" onClick={() => seekBy(-60)}>
-              <SkipBackIcon className="size-3.5" />
-              -1m
-            </Button>
-            <Button variant="outline" size="xs" title="Back 15 seconds" onClick={() => seekBy(-15)}>
-              <RewindIcon className="size-3.5" />
-              -15s
-            </Button>
+            <Tooltip>
+              <TooltipTrigger render={<Button variant="outline" size="xs" onClick={() => seekBy(-60)} />}>
+                <SkipBackIcon className="size-3.5" />
+                -1m
+              </TooltipTrigger>
+              <TooltipContent>Back 1 minute</TooltipContent>
+            </Tooltip>
+            <Tooltip>
+              <TooltipTrigger render={<Button variant="outline" size="xs" onClick={() => seekBy(-15)} />}>
+                <RewindIcon className="size-3.5" />
+                -15s
+              </TooltipTrigger>
+              <TooltipContent>Back 15 seconds</TooltipContent>
+            </Tooltip>
             <Button size="sm" onClick={togglePlay}>
               {playing ? <PauseIcon className="size-3.5" /> : <PlayIcon className="size-3.5" />}
               {playing ? "Pause" : "Play"}
             </Button>
-            <Button variant="outline" size="xs" title="Forward 15 seconds" onClick={() => seekBy(15)}>
-              +15s
-              <FastForwardIcon className="size-3.5" />
-            </Button>
-            <Button variant="outline" size="xs" title="Forward 1 minute" onClick={() => seekBy(60)}>
-              +1m
-              <SkipForwardIcon className="size-3.5" />
-            </Button>
+            <Tooltip>
+              <TooltipTrigger render={<Button variant="outline" size="xs" onClick={() => seekBy(15)} />}>
+                +15s
+                <FastForwardIcon className="size-3.5" />
+              </TooltipTrigger>
+              <TooltipContent>Forward 15 seconds</TooltipContent>
+            </Tooltip>
+            <Tooltip>
+              <TooltipTrigger render={<Button variant="outline" size="xs" onClick={() => seekBy(60)} />}>
+                +1m
+                <SkipForwardIcon className="size-3.5" />
+              </TooltipTrigger>
+              <TooltipContent>Forward 1 minute</TooltipContent>
+            </Tooltip>
           </div>
 
           <div className="flex items-center gap-2">
-            <Button variant="ghost" size="icon-xs" onClick={toggleMute} aria-label={muted ? "Unmute" : "Mute"}>
-              {muted || volume === 0 ? <VolumeXIcon className="size-3.5" /> : <Volume2Icon className="size-3.5" />}
-            </Button>
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Button variant="ghost" size="icon-xs" onClick={toggleMute} aria-label={muted ? "Unmute" : "Mute"} />
+                }
+              >
+                {muted || volume === 0 ? <VolumeXIcon className="size-3.5" /> : <Volume2Icon className="size-3.5" />}
+              </TooltipTrigger>
+              <TooltipContent>{muted || volume === 0 ? "Unmute" : "Mute"}</TooltipContent>
+            </Tooltip>
             <div className="w-20">
               <Slider
                 min={0}
@@ -377,23 +397,53 @@ export function PlanefsMediaPlayer({
                 }}
               />
             </div>
-            <Button
-              variant={loop ? "secondary" : "ghost"}
-              size="icon-xs"
-              title="Loop playback"
-              onClick={toggleLoop}
-              aria-label="Toggle loop"
-            >
-              <RepeatIcon className="size-3.5" />
-            </Button>
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Button
+                    variant={loop ? "secondary" : "ghost"}
+                    size="icon-xs"
+                    onClick={toggleLoop}
+                    aria-label="Toggle loop"
+                  />
+                }
+              >
+                <RepeatIcon className="size-3.5" />
+              </TooltipTrigger>
+              <TooltipContent>{loop ? "Disable loop" : "Loop playback"}</TooltipContent>
+            </Tooltip>
             {kind === "video" && (
               <>
-                <Button variant="ghost" size="icon-xs" title="Picture-in-Picture" onClick={() => void handlePiP()}>
-                  <PictureInPicture2Icon className="size-3.5" />
-                </Button>
-                <Button variant="ghost" size="icon-xs" title="Fullscreen" onClick={handleFullscreen}>
-                  <Maximize2Icon className="size-3.5" />
-                </Button>
+                <Tooltip>
+                  <TooltipTrigger
+                    render={
+                      <Button
+                        variant="ghost"
+                        size="icon-xs"
+                        aria-label="Picture-in-Picture"
+                        onClick={() => void handlePiP()}
+                      />
+                    }
+                  >
+                    <PictureInPicture2Icon className="size-3.5" />
+                  </TooltipTrigger>
+                  <TooltipContent>Picture-in-Picture</TooltipContent>
+                </Tooltip>
+                <Tooltip>
+                  <TooltipTrigger
+                    render={
+                      <Button
+                        variant="ghost"
+                        size="icon-xs"
+                        aria-label="Fullscreen"
+                        onClick={handleFullscreen}
+                      />
+                    }
+                  >
+                    <Maximize2Icon className="size-3.5" />
+                  </TooltipTrigger>
+                  <TooltipContent>Fullscreen</TooltipContent>
+                </Tooltip>
               </>
             )}
           </div>
@@ -403,7 +453,7 @@ export function PlanefsMediaPlayer({
 
         {/* Playback Speed + Exact Timestamp Jump Row */}
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-1.5">
+          <div className="flex max-w-full flex-wrap items-center gap-1.5">
             <span className="flex items-center gap-1 text-[11px] font-medium text-muted-foreground">
               <GaugeIcon className="size-3" />
               Speed
@@ -412,6 +462,7 @@ export function PlanefsMediaPlayer({
               variant="outline"
               size="sm"
               spacing={0}
+              className="max-w-full flex-wrap"
               value={[rate]}
               onValueChange={(vals) => {
                 if (vals[0]) handleRateChange(vals[0]);
@@ -425,14 +476,14 @@ export function PlanefsMediaPlayer({
             </ToggleGroup>
           </div>
 
-          <form onSubmit={handleJumpSubmit} className="flex items-center gap-1.5">
+          <form onSubmit={handleJumpSubmit} className="flex min-w-0 items-center gap-1.5">
             <TimerIcon className="size-3.5 shrink-0 text-muted-foreground" />
             <Input
               value={jumpInput}
               onChange={(e) => setJumpInput(e.target.value)}
-              placeholder="42:15 or 1:05:30"
-              className="h-7 w-32 font-mono text-xs"
-              aria-label="Jump to timestamp"
+              placeholder="00:42:15"
+              className="h-7 w-28 font-mono text-xs sm:w-32"
+              aria-label="Jump to timestamp (mm:ss or hh:mm:ss)"
             />
             <Button type="submit" variant="secondary" size="xs">
               Jump
@@ -441,9 +492,9 @@ export function PlanefsMediaPlayer({
         </div>
 
         {/* External Native Players (VLC / MPV / Infuse / Kodi) */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-2">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-2.5">
           <span className="text-[11px] text-muted-foreground">
-            Direct encrypted Telegram stream · works in VLC, MPV, IINA, Infuse &amp; Kodi
+            Direct encrypted stream · works in VLC, MPV, IINA, Infuse &amp; Kodi
           </span>
           <div className="flex flex-wrap items-center gap-1.5">
             <Button variant="outline" size="xs" onClick={() => void handleCopyStreamUrl()}>

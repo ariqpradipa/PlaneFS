@@ -225,7 +225,7 @@ export function BucketsView({ status }: { status: SystemStatusDTO }) {
         </div>
       </div>
 
-      <div className="flex items-center justify-between gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <InputGroup className="max-w-sm">
           <InputGroupAddon>
             <SearchIcon className="size-4" />
@@ -503,16 +503,16 @@ export function BucketsView({ status }: { status: SystemStatusDTO }) {
                 </FieldDescription>
               </Field>
 
-              <div className="flex items-center justify-between rounded-lg border p-3">
-                <div>
+              <div className="flex items-center justify-between gap-3 rounded-lg border p-3">
+                <div className="min-w-0">
                   <div className="text-sm font-medium">PFENC1 AES-256-GCM Encryption</div>
                   <div className="text-xs text-muted-foreground">Encrypt every chunk before uploading to Telegram</div>
                 </div>
                 <Switch checked={newEncryption} onCheckedChange={setNewEncryption} />
               </div>
 
-              <div className="flex items-center justify-between rounded-lg border p-3">
-                <div>
+              <div className="flex items-center justify-between gap-3 rounded-lg border p-3">
+                <div className="min-w-0">
                   <div className="text-sm font-medium">Content-Addressed Deduplication</div>
                   <div className="text-xs text-muted-foreground">Share identical chunk hashes across objects</div>
                 </div>
@@ -570,16 +570,16 @@ export function BucketsView({ status }: { status: SystemStatusDTO }) {
                   </SelectContent>
                 </Select>
               </Field>
-              <div className="flex items-center justify-between rounded-lg border p-3">
+              <div className="flex items-center justify-between gap-3 rounded-lg border p-3">
                 <span className="text-sm font-medium">PFENC1 Encryption</span>
                 <Switch checked={editEncryption} onCheckedChange={setEditEncryption} />
               </div>
-              <div className="flex items-center justify-between rounded-lg border p-3">
+              <div className="flex items-center justify-between gap-3 rounded-lg border p-3">
                 <span className="text-sm font-medium">Chunk Deduplication</span>
                 <Switch checked={editDedup} onCheckedChange={setEditDedup} />
               </div>
-              <div className="flex items-center justify-between rounded-lg border p-3">
-                <div>
+              <div className="flex items-center justify-between gap-3 rounded-lg border p-3">
+                <div className="min-w-0">
                   <div className="text-sm font-medium">CORS Rules</div>
                   <div className="text-xs text-muted-foreground">
                     {parseStoredCorsRules(editBucket?.corsJson)?.length ? "Configured for browser apps" : "Not configured"}
@@ -589,6 +589,7 @@ export function BucketsView({ status }: { status: SystemStatusDTO }) {
                   type="button"
                   variant="outline"
                   size="sm"
+                  className="shrink-0"
                   onClick={() => {
                     const name = editBucket?.name ?? null;
                     setEditBucket(null);

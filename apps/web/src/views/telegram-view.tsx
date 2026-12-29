@@ -413,8 +413,8 @@ export function TelegramView({ isAdmin }: TelegramViewProps) {
                 </CardHeader>
                 {isAdmin && (
                   <CardContent className="pt-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] text-muted-foreground">Chunk size</span>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="shrink-0 text-[11px] text-muted-foreground">Chunk size</span>
                       <Select
                         items={chunkOptions}
                         value={currentSelectVal}
@@ -423,7 +423,7 @@ export function TelegramView({ isAdmin }: TelegramViewProps) {
                         }}
                         disabled={updatingPoolId === p.id}
                       >
-                        <SelectTrigger size="sm" className="h-7 w-[195px] text-xs">
+                        <SelectTrigger size="sm" className="h-7 w-full max-w-[205px] min-w-0 text-xs">
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
@@ -1011,15 +1011,15 @@ export function TelegramView({ isAdmin }: TelegramViewProps) {
                       key={idx}
                       className="flex items-start justify-between gap-2 rounded-lg border bg-muted/30 p-2.5 text-xs"
                     >
-                      <div className="flex items-start gap-2">
+                      <div className="flex min-w-0 items-start gap-2">
                         {st.ok ? (
                           <CheckCircle2Icon className="mt-0.5 size-4 shrink-0 text-emerald-500" />
                         ) : (
                           <XCircleIcon className="mt-0.5 size-4 shrink-0 text-destructive" />
                         )}
-                        <div>
-                          <div className="font-medium">{st.name}</div>
-                          <div className="text-[11px] text-muted-foreground">{st.detail}</div>
+                        <div className="min-w-0">
+                          <div className="font-medium break-words">{st.name}</div>
+                          <div className="text-[11px] text-muted-foreground break-words">{st.detail}</div>
                         </div>
                       </div>
                       <Badge variant="outline" className="shrink-0 font-mono text-[10px] tabular-nums">
