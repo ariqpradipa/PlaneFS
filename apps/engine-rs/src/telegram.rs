@@ -49,6 +49,7 @@ pub fn parse_local_files_dirs_from_env() -> Vec<PathBuf> {
         }
     }
     vec![
+        PathBuf::from("/var/lib/planefs/telegram-bot-api"),
         PathBuf::from("/var/lib/telegram-bot-api"),
         PathBuf::from("/tmp/telegram-bot-api"),
     ]

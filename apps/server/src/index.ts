@@ -50,7 +50,8 @@ const SAFE_MAX_CHUNK_BYTES = resolveTelegramMaxChunkBytes({
   maxBodyBytes: MAX_BODY_BYTES,
 });
 const TELEGRAM_LOCAL_FILES_DIRS = (
-  process.env.TELEGRAM_LOCAL_FILES_DIR || "/var/lib/telegram-bot-api:/tmp/telegram-bot-api"
+  process.env.TELEGRAM_LOCAL_FILES_DIR ||
+  "/var/lib/planefs/telegram-bot-api:/var/lib/telegram-bot-api:/tmp/telegram-bot-api"
 )
   .split(":")
   .map((s) => s.trim())

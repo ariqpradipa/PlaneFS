@@ -520,6 +520,15 @@ export const api = {
     request<{ ok: boolean }>(`/telegram/bots/${encodeURIComponent(id)}`, {
       method: "DELETE",
     }),
+  logOutBotsFromCloud: (botIds?: string[]) =>
+    request<{
+      ok: boolean;
+      migratedCount: number;
+      results: Array<{ botId: string; username: string; ok: boolean; detail: string }>;
+    }>("/telegram/bots/logout-cloud", {
+      method: "POST",
+      body: JSON.stringify(botIds && botIds.length > 0 ? { botIds } : {}),
+    }),
   updateTelegramPool: (id: string, payload: { name?: string; chunkSizeBytes?: number }) =>
     request<{
       ok: boolean;

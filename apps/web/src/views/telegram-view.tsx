@@ -6,6 +6,7 @@ import {
   CheckCircle2Icon,
   DownloadIcon,
   HashIcon,
+  LogOutIcon,
   PinIcon,
   PlusIcon,
   RefreshCwIcon,
@@ -279,6 +280,29 @@ export function TelegramView({ isAdmin }: TelegramViewProps) {
   };
 
   const [updatingPoolId, setUpdatingPoolId] = React.useState<string | null>(null);
+  const [logoutCloudOpen, setLogoutCloudOpen] = React.useState(false);
+  const [loggingOutCloud, setLoggingOutCloud] = React.useState(false);
+  const [logoutCloudResults, setLogoutCloudResults] = React.useState<
+    Array<{ botId: string; username: string; ok: boolean; detail: string }> | null
+  >(null);
+
+  const handleLogOutBotsFromCloud = async () => {
+    setLoggingOutCloud(true);
+    try {
+      const res = await api.logOutBotsFromCloud();
+      setLogoutCloudResults(res.results);
+      if (res.ok) {
+        toast.success(`Logged out ${res.migratedCount} bot(s) from Telegram Cloud — ready for Local Bot API Server!`);
+      } else {
+        toast.warning(`Logged out ${res.migratedCount}/${res.results.length} bot(s); check details below.`);
+      }
+      setLogoutCloudOpen(false);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Cloud logOut failed");
+    } finally {
+      setLoggingOutCloud(false);
+    }
+  };
 
   const handleUpdatePoolChunkSize = async (poolId: string, rawVal: string) => {
     const chunkSizeBytes = Number(rawVal);
@@ -461,24 +485,53 @@ export function TelegramView({ isAdmin }: TelegramViewProps) {
 
           {/* BOT POOL TAB */}
           <TabsContent value="bots" className="mt-4 space-y-4">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="text-xs text-muted-foreground">
                 Bot tokens are envelope-encrypted at rest with your Master KEK.
               </div>
               {isAdmin && (
-                <Button
-                  size="sm"
-                  onClick={() => {
-                    setBotPoolId(defaultPoolId);
-                    setBotProbe(null);
-                    setAddBotOpen(true);
-                  }}
-                >
-                  <PlusIcon className="size-4" />
-                  Add Telegram Bot
-                </Button>
+                <div className="flex flex-wrap items-center gap-2">
+                  {allBots.length > 0 && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => setLogoutCloudOpen(true)}
+                    >
+                      <LogOutIcon className="size-3.5" />
+                      Migrate to Local Bot API (Cloud logOut)
+                    </Button>
+                  )}
+                  <Button
+                    size="sm"
+                    onClick={() => {
+                      setBotPoolId(defaultPoolId);
+                      setBotProbe(null);
+                      setAddBotOpen(true);
+                    }}
+                  >
+                    <PlusIcon className="size-4" />
+                    Add Telegram Bot
+                  </Button>
+                </div>
               )}
             </div>
+
+            {logoutCloudResults && logoutCloudResults.length > 0 && (
+              <Alert>
+                <CheckCircle2Icon className="size-4" />
+                <AlertTitle className="text-xs font-medium">Telegram Cloud logOut Summary</AlertTitle>
+                <AlertDescription className="mt-1 space-y-1 text-xs">
+                  {logoutCloudResults.map((r) => (
+                    <div key={r.botId} className="flex items-center justify-between gap-2">
+                      <span className="font-mono">@{r.username}</span>
+                      <span className={r.ok ? "text-emerald-600 dark:text-emerald-400" : "text-destructive"}>
+                        {r.detail}
+                      </span>
+                    </div>
+                  ))}
+                </AlertDescription>
+              </Alert>
+            )}
 
             {allBots.length === 0 ? (
               <Card>
@@ -994,6 +1047,29 @@ export function TelegramView({ isAdmin }: TelegramViewProps) {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {/* Cloud logOut Migration AlertDialog */}
+      <AlertDialog open={logoutCloudOpen} onOpenChange={setLogoutCloudOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Migrate bots to Local Telegram Bot API Server?</AlertDialogTitle>
+            <AlertDialogDescription>
+              Calls Telegram&apos;s official <span className="font-mono text-foreground">logOut</span> on{" "}
+              <span className="font-mono text-foreground">api.telegram.org</span> for all enabled bots and clears stale
+              cached <span className="font-mono text-foreground">file_path</span> pointers. Existing 16 MiB chunks
+              remain readable with zero data migration — Telegram enforces a 10-minute cooldown before logging these
+              tokens back into the public cloud API.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={loggingOutCloud}>Cancel</AlertDialogCancel>
+            <AlertDialogAction disabled={loggingOutCloud} onClick={() => void handleLogOutBotsFromCloud()}>
+              {loggingOutCloud && <Spinner className="size-3.5" />}
+              Run Cloud logOut
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       {/* Delete Bot AlertDialog */}
       <AlertDialog open={Boolean(deleteBot)} onOpenChange={(o) => !o && setDeleteBot(null)}>

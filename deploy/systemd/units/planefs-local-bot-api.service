@@ -1,0 +1,38 @@
+[Unit]
+Description=PlaneFS Local Telegram Bot API Server (--local, up to 2,000 MiB chunks)
+Documentation=https://github.com/ariqpradipa/PlaneFS/blob/main/docs/local-bot-api.md
+After=network-online.target
+Wants=network-online.target
+Before=planefs.service planefs-engine.service
+
+[Service]
+Type=simple
+User=planefs
+Group=planefs
+WorkingDirectory=/var/lib/planefs/telegram-bot-api
+EnvironmentFile=/etc/planefs/planefs.env
+# Native telegram-bot-api reads TELEGRAM_API_ID and TELEGRAM_API_HASH directly from env (never exposed in ps cmdline!)
+ExecStart=/bin/sh -c 'BIN="$(command -v telegram-bot-api || echo /usr/local/bin/telegram-bot-api)"; exec "$BIN" --local --http-ip-address=127.0.0.1 --http-port="${TELEGRAM_LOCAL_PORT:-8081}" --http-stat-ip-address=127.0.0.1 --http-stat-port="${TELEGRAM_LOCAL_STAT_PORT:-8082}" --dir=/var/lib/planefs/telegram-bot-api --temp-dir=/var/lib/planefs/telegram-bot-api/tmp --verbosity="${TELEGRAM_VERBOSITY:-1}"'
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=30s
+
+LimitNOFILE=65536
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ReadWritePaths=/var/lib/planefs/telegram-bot-api
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=planefs-local-bot-api
+
+[Install]
+WantedBy=multi-user.target planefs-fullstack.target

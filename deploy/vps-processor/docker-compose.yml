@@ -23,8 +23,14 @@ services:
       PLANEFS_JWKS_URL: "${PLANEFS_JWKS_URL:?Set PLANEFS_JWKS_URL to https://<your-planefs>/_planefs/api/auth/jwks}"
       PLANEFS_JWT_ISSUER: "${PLANEFS_JWT_ISSUER:-}"
       TELEGRAM_API_BASE: "${TELEGRAM_API_BASE:-https://api.telegram.org}"
+      PLANEFS_MAX_CHUNK_BYTES: "${PLANEFS_MAX_CHUNK_BYTES:-}"
       PLANEFS_MAX_BODY_BYTES: "${PLANEFS_MAX_BODY_BYTES:-536870912}"
+      TELEGRAM_LOCAL_FILES_DIR: "${TELEGRAM_LOCAL_FILES_DIR:-/var/lib/telegram-bot-api}"
       RUST_LOG: "${RUST_LOG:-planefs_engine=info,tower_http=info}"
+    group_add:
+      - "101" # Read-only access to shared local-bot-api (--local) volume files
+    volumes:
+      - bot_api_data:/var/lib/telegram-bot-api:ro
     # Intentionally NO host `ports:` published — traffic enters exclusively via cloudflared Tunnel!
     expose:
       - "8080"
@@ -53,21 +59,32 @@ services:
     networks:
       - planefs_edge
 
-  # Optional: Local Telegram Bot API server unlocks up to 2,000 MB chunks!
-  # Start with: docker compose --profile local-bot-api up -d
-  # And set TELEGRAM_API_BASE=http://local-bot-api:8081 in .env
+  # Optional: Local Telegram Bot API server (--local) unlocks up to 2,000 MiB chunks!
+  # Set TELEGRAM_API_ID, TELEGRAM_API_HASH, and TELEGRAM_API_BASE=http://local-bot-api:8081 in .env,
+  # then start with: docker compose --profile local-bot-api up -d
   local-bot-api:
-    image: aiogram/telegram-bot-api:latest
+    image: ${TELEGRAM_BOT_API_IMAGE:-aiogram/telegram-bot-api:latest}
     profiles: ["local-bot-api"]
     restart: unless-stopped
     environment:
       TELEGRAM_API_ID: "${TELEGRAM_API_ID:-}"
       TELEGRAM_API_HASH: "${TELEGRAM_API_HASH:-}"
       TELEGRAM_LOCAL: "1"
+      TELEGRAM_STAT: "1"
+      TELEGRAM_VERBOSITY: "${TELEGRAM_VERBOSITY:-1}"
     volumes:
       - bot_api_data:/var/lib/telegram-bot-api
     expose:
       - "8081"
+      - "8082"
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8082/ >/dev/null 2>&1 || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
     networks:
       - planefs_edge
 

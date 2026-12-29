@@ -246,6 +246,7 @@ RUSTFLAGS="-D warnings" pnpm verify:all
 ## Documentation & Community
 
 - **Multi-Protocol Storage Guide (WebDAV, FUSE, NFSv3+TLS, SMB 3.1.1 & iSCSI):** [`docs/protocols.md`](docs/protocols.md)
+- **Local Telegram Bot API Server Guide (64–512 MiB Chunks & Zero-Migration Upgrade):** [`docs/local-bot-api.md`](docs/local-bot-api.md)
 - **Architecture & Storage Pipeline:** [`docs/architecture.md`](docs/architecture.md)
 - **S3 API, WebDAV, Streaming Gateway, Management REST API & MCP:** [`docs/api-and-mcp.md`](docs/api-and-mcp.md)
 - **Contributing Guide:** [`CONTRIBUTING.md`](CONTRIBUTING.md)

@@ -138,6 +138,40 @@ in
       description = "Automatically configure Caddy reverse proxy with Let's Encrypt HTTPS for `services.planefs.domain`.";
     };
 
+    enableLocalBotApi = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Enable a local Telegram Bot API Server (--local) bound strictly to 127.0.0.1 using pkgs.telegram-bot-api.
+        Unlocks 64–512 MiB chunks (up to 2,000 MiB) and reads downloaded files directly from disk with zero HTTP overhead.
+        Requires TELEGRAM_API_ID and TELEGRAM_API_HASH in `services.planefs.environmentFile` (from https://my.telegram.org).
+      '';
+    };
+
+    localBotApiPort = lib.mkOption {
+      type = lib.types.port;
+      default = 8081;
+      description = "Loopback HTTP port for the local Telegram Bot API Server.";
+    };
+
+    localBotApiStatPort = lib.mkOption {
+      type = lib.types.port;
+      default = 8082;
+      description = "Loopback statistics HTTP port for the local Telegram Bot API Server.";
+    };
+
+    localBotApiChunkBytes = lib.mkOption {
+      type = lib.types.int;
+      default = 67108864; # 64 MiB balanced recommendation
+      description = "Default chunk size in bytes when enableLocalBotApi is true (default 64 MiB; up to 512 MiB).";
+    };
+
+    localBotApiPackage = lib.mkOption {
+      type = lib.types.package;
+      default = pkgs.telegram-bot-api;
+      description = "Package providing the native telegram-bot-api binary.";
+    };
+
     bunPackage = lib.mkOption {
       type = lib.types.package;
       default = pkgs.bun;
@@ -172,6 +206,9 @@ in
       "d ${cfg.dataDir}/cache 0750 planefs planefs -"
       "d ${cfg.dataDir}/wal 0750 planefs planefs -"
       "d ${cfg.dataDir}/tls 0750 planefs planefs -"
+    ] ++ lib.optionals cfg.enableLocalBotApi [
+      "d ${cfg.dataDir}/telegram-bot-api 0750 planefs planefs -"
+      "d ${cfg.dataDir}/telegram-bot-api/tmp 0750 planefs planefs -"
     ] ++ lib.optionals enableSmb [
       "d /srv/planefs 0755 root root -"
       "d /var/cache/planefs-smb 0750 root root -"
@@ -179,11 +216,63 @@ in
 
     programs.fuse.userAllowOther = lib.mkIf enableSmb true;
 
+    # 0. Optional Native Local Telegram Bot API Server (--local, 127.0.0.1 only)
+    systemd.services.planefs-local-bot-api = lib.mkIf cfg.enableLocalBotApi {
+      description = "PlaneFS Local Telegram Bot API Server (--local)";
+      wantedBy = [ "multi-user.target" ];
+      after = [ "network-online.target" ];
+      before = [ "planefs.service" ] ++ lib.optionals enableEngine [ "planefs-engine.service" ];
+      wants = [ "network-online.target" ];
+
+      serviceConfig = {
+        Type = "simple";
+        User = "planefs";
+        Group = "planefs";
+        WorkingDirectory = "${cfg.dataDir}/telegram-bot-api";
+        EnvironmentFile = cfg.environmentFile;
+        ExecStart = "${cfg.localBotApiPackage}/bin/telegram-bot-api --local --http-ip-address=127.0.0.1 --http-port=${toString cfg.localBotApiPort} --http-stat-ip-address=127.0.0.1 --http-stat-port=${toString cfg.localBotApiStatPort} --dir=${cfg.dataDir}/telegram-bot-api --temp-dir=${cfg.dataDir}/telegram-bot-api/tmp --verbosity=1";
+        Restart = "on-failure";
+        RestartSec = "3s";
+        LimitNOFILE = 65536;
+        NoNewPrivileges = true;
+        PrivateTmp = true;
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        ReadWritePaths = [ "${cfg.dataDir}/telegram-bot-api" ];
+      };
+    };
+
+    systemd.services.planefs-local-bot-api-gc = lib.mkIf cfg.enableLocalBotApi {
+      description = "PlaneFS Local Telegram Bot API Cache Pruner (> 6h)";
+      serviceConfig = {
+        Type = "oneshot";
+        User = "planefs";
+        Group = "planefs";
+        ExecStart = "${pkgs.findutils}/bin/find ${cfg.dataDir}/telegram-bot-api -mindepth 3 -type f -mmin +360 -delete";
+        NoNewPrivileges = true;
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        ReadWritePaths = [ "${cfg.dataDir}/telegram-bot-api" ];
+      };
+    };
+
+    systemd.timers.planefs-local-bot-api-gc = lib.mkIf cfg.enableLocalBotApi {
+      description = "Hourly PlaneFS Local Telegram Bot API Cache Pruner";
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnCalendar = "hourly";
+        RandomizedDelaySec = "5m";
+        Persistent = true;
+      };
+    };
+
     # 1. Core PlaneFS Control Plane + S3 + WebDAV + Media Streaming + MCP + Console UI
     systemd.services.planefs = {
       description = "PlaneFS Core Server (S3, WebDAV, Streaming, MCP & Console)";
       wantedBy = [ "multi-user.target" ];
-      after = [ "network-online.target" ] ++ lib.optionals enableEngine [ "planefs-engine.service" ];
+      after = [ "network-online.target" ]
+        ++ lib.optionals enableEngine [ "planefs-engine.service" ]
+        ++ lib.optionals cfg.enableLocalBotApi [ "planefs-local-bot-api.service" ];
       wants = [ "network-online.target" ];
 
       environment = {
@@ -200,6 +289,10 @@ in
         S3_BASE_DOMAINS = cfg.domain;
       } // lib.optionalAttrs enableEngine {
         PLANEFS_ENGINE_URL = "http://127.0.0.1:8080";
+      } // lib.optionalAttrs cfg.enableLocalBotApi {
+        TELEGRAM_API_BASE = "http://127.0.0.1:${toString cfg.localBotApiPort}";
+        PLANEFS_MAX_CHUNK_BYTES = toString cfg.localBotApiChunkBytes;
+        TELEGRAM_LOCAL_FILES_DIR = "${cfg.dataDir}/telegram-bot-api";
       };
 
       serviceConfig = {
@@ -230,13 +323,17 @@ in
     systemd.services.planefs-engine = lib.mkIf enableEngine {
       description = "PlaneFS Rust Storage Processor";
       wantedBy = [ "multi-user.target" ];
-      after = [ "network-online.target" ];
+      after = [ "network-online.target" ] ++ lib.optionals cfg.enableLocalBotApi [ "planefs-local-bot-api.service" ];
       path = [ pkgs.ffmpeg-headless ];
 
       environment = {
         PLANEFS_ENGINE_HOST = "127.0.0.1";
         PLANEFS_ENGINE_PORT = "8080";
         PLANEFS_JWKS_URL = "http://127.0.0.1:${toString cfg.port}/_planefs/api/auth/jwks";
+      } // lib.optionalAttrs cfg.enableLocalBotApi {
+        TELEGRAM_API_BASE = "http://127.0.0.1:${toString cfg.localBotApiPort}";
+        PLANEFS_MAX_CHUNK_BYTES = toString cfg.localBotApiChunkBytes;
+        TELEGRAM_LOCAL_FILES_DIR = "${cfg.dataDir}/telegram-bot-api";
       };
 
       serviceConfig = {

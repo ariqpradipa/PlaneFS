@@ -6,6 +6,7 @@ import {
   createPlanefsApp,
   DEFAULT_LOCAL_BOT_API_CHUNK_BYTES,
   isPublicTelegramApiBase,
+  logOutFromCloudBotApi,
   MemoryTelegramTransport,
   PUBLIC_BOT_API_DOWNLOAD_HARD_LIMIT,
   PUBLIC_BOT_API_MAX_CHUNK_BYTES,
@@ -60,14 +61,16 @@ function createTestHarness(opts?: {
   return { sqlite, db, app, engine };
 }
 
+let testIpSeq = 10;
 async function registerAdminAndGetCookie(app: any): Promise<string> {
+  const ip = `10.200.0.${++testIpSeq}`;
   const signUpRes = await app.fetch(
     new Request("http://127.0.0.1:19100/_planefs/api/auth/sign-up/email", {
       method: "POST",
       headers: {
         "content-type": "application/json",
         origin: "http://127.0.0.1:19100",
-        "x-forwarded-for": "10.200.0.77",
+        "x-forwarded-for": ip,
       },
       body: JSON.stringify({
         name: "Chunk Admin",
@@ -556,6 +559,146 @@ describe("Telegram Transport Chunk Safety & Local Bot API Server Support", () =>
       expect(Buffer.compare(Buffer.from(read1.body), Buffer.from(data1))).toBe(0);
       expect(Buffer.compare(Buffer.from(read2.body), Buffer.from(data2))).toBe(0);
     } finally {
+      sqlite.close();
+    }
+  });
+
+  it("migrates bots via POST /telegram/bots/logout-cloud, clears stale cached_file_path rows, and enforces admin auth", async () => {
+    const publicBotTransport = new BotApiTransport({ apiBaseUrl: "https://api.telegram.org" });
+    const { sqlite, db, app } = createTestHarness({ transport: publicBotTransport });
+    const calledUrls: string[] = [];
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      calledUrls.push(`${(init?.method ?? "GET").toUpperCase()} ${url}`);
+      if (url.endsWith("/getMe")) {
+        return new Response(
+          JSON.stringify({ ok: true, result: { id: 777001, username: "migrate_bot", first_name: "Migrate" } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/logOut")) {
+        return new Response(JSON.stringify({ ok: true, result: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("Not Found", { status: 404 });
+    }) as typeof fetch;
+
+    try {
+      // Direct helper test (strips accidental leading 'bot' prefix cleanly)
+      const directRes = await logOutFromCloudBotApi("bot777001:DIRECT_TOKEN");
+      expect(directRes.ok).toBe(true);
+      expect(calledUrls.some((u) => u === "POST https://api.telegram.org/bot777001:DIRECT_TOKEN/logOut")).toBe(true);
+
+      // Unauthenticated request MUST fail closed with 401
+      const unauth = await app.fetch(
+        new Request("http://127.0.0.1:19100/_planefs/api/v1/telegram/bots/logout-cloud", {
+          method: "POST",
+          headers: { "content-type": "application/json", origin: "http://127.0.0.1:19100" },
+          body: "{}",
+        }),
+      );
+      expect(unauth.status).toBe(401);
+
+      const cookie = await registerAdminAndGetCookie(app);
+      const headers = {
+        "content-type": "application/json",
+        cookie,
+        origin: "http://127.0.0.1:19100",
+      };
+
+      // Complete setup so default pool & primary channel exist
+      const setupRes = await app.fetch(
+        new Request("http://127.0.0.1:19100/_planefs/api/v1/setup/complete", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            registrationMode: "invite_only",
+            poolName: "Migration Pool",
+            primaryChatId: "-100999888777",
+            primaryChatTitle: "Primary",
+          }),
+        }),
+      );
+      expect(setupRes.status).toBe(200);
+
+      const [poolRow] = await db.select().from(sqliteSchema.storagePools);
+      expect(poolRow).toBeDefined();
+
+      // Add a Telegram bot via POST /telegram/bots
+      const addBotRes = await app.fetch(
+        new Request("http://127.0.0.1:19100/_planefs/api/v1/telegram/bots", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            poolId: poolRow!.id,
+            token: "777001:MIGRATE_BOT_SECRET",
+            label: "Migrate Bot",
+          }),
+        }),
+      );
+      expect(addBotRes.status).toBe(201);
+
+      const [botRow] = await db.select().from(sqliteSchema.telegramBots);
+      const [chanRow] = await db.select().from(sqliteSchema.telegramChannels);
+      expect(botRow).toBeDefined();
+      expect(chanRow).toBeDefined();
+
+      // Seed a chunk_replica with a stale Cloud Bot API cachedFilePath
+      const now = Date.now();
+      await db.insert(sqliteSchema.chunks).values({
+        chunkHash: "chk_stale_path_01",
+        plaintextSize: 1024,
+        storedSize: 1088,
+        cipherSpec: "PFENC1-AES256GCM",
+        frameSize: 65536,
+        refCount: 1,
+        status: "active",
+        createdAt: now,
+      });
+      await db.insert(sqliteSchema.chunkReplicas).values({
+        id: "rep_stale_01",
+        chunkHash: "chk_stale_path_01",
+        channelId: chanRow!.id,
+        messageId: 42,
+        uploaderBotId: botRow!.id,
+        botFileId: "BQAC_TEST_FID",
+        fileUniqueId: "UID_TEST",
+        cachedFilePath: "documents/cloud_old_path.bin",
+        filePathExpiresAt: now + 3_600_000,
+        createdAt: now,
+      });
+
+      // Trigger Cloud logOut migration endpoint
+      const migrateRes = await app.fetch(
+        new Request("http://127.0.0.1:19100/_planefs/api/v1/telegram/bots/logout-cloud", {
+          method: "POST",
+          headers,
+          body: "{}",
+        }),
+      );
+      expect(migrateRes.status).toBe(200);
+      const migrateJson = (await migrateRes.json()) as {
+        ok: boolean;
+        migratedCount: number;
+        results: Array<{ botId: string; username: string; ok: boolean }>;
+      };
+      expect(migrateJson.ok).toBe(true);
+      expect(migrateJson.migratedCount).toBe(1);
+      expect(migrateJson.results[0]!.botId).toBe(botRow!.id);
+      expect(calledUrls.some((u) => u === "POST https://api.telegram.org/bot777001:MIGRATE_BOT_SECRET/logOut")).toBe(
+        true,
+      );
+
+      // Verify stale cachedFilePath was cleared so Local Bot API resolves fresh paths!
+      const [repAfter] = await db.select().from(sqliteSchema.chunkReplicas);
+      expect(repAfter!.cachedFilePath).toBeNull();
+      expect(repAfter!.filePathExpiresAt).toBeNull();
+    } finally {
+      globalThis.fetch = origFetch;
       sqlite.close();
     }
   });

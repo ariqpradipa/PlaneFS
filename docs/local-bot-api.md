@@ -1,0 +1,168 @@
+# PlaneFS — Local Telegram Bot API Server Guide (`--local`, 64–512 MiB Chunks)
+
+By default, PlaneFS talks to Telegram's public Cloud Bot API (`https://api.telegram.org`), which enforces a **20 MiB download cap** (`getFile`) and **50 MiB upload cap** (`sendDocument`). PlaneFS safely caps chunks at **16 MiB** in public mode (which still supports **100 GB+ / multi-TB objects** via transparent sharding).
+
+Running Telegram's official open-source **Local Bot API Server** (`tdlib/telegram-bot-api` with `--local`) removes Telegram's 20 MiB / 50 MiB limits up to **2,000 MiB per chunk**, cuts Telegram API message rate by **4×–16×** on 100 GB+ uploads, and lets PlaneFS read downloaded chunks straight from local disk with **O(1)-RAM byte-range seeking** and zero HTTP proxy overhead.
+
+> [!NOTE]
+> **Zero Data Migration Required:** Upgrading from public `api.telegram.org` (16 MiB chunks) to a Local Bot API Server (64 MiB+ chunks) does **not** require re-uploading any existing files. PlaneFS reads old 16 MiB chunks and new 64 MiB+ chunks side-by-side seamlessly—just keep the same bot tokens and run the one-time **Cloud `logOut`** step below.
+
+---
+
+## Prerequisite: Obtain `TELEGRAM_API_ID` & `TELEGRAM_API_HASH`
+
+1. Sign in at **[https://my.telegram.org](https://my.telegram.org)** with your Telegram account.
+2. Open **API development tools**, create an application, and copy your numeric **`api_id`** (`TELEGRAM_API_ID`) and 32-character **`api_hash`** (`TELEGRAM_API_HASH`).
+
+## Recommended Chunk Sizes
+
+| Mode | Recommended Chunk Size | Notes |
+| :--- | :--- | :--- |
+| Public `api.telegram.org` (default) | **16 MiB** *(hard-clamped)* | Max safe plaintext under Telegram's 20 MiB download ceiling |
+| Local Bot API Server — **Balanced** | **64 MiB** *(PlaneFS default)* | Best mix of **4× faster 100 GB+ uploads**, fast video seeking, low RAM, and efficient SMB/NFS/FUSE edits |
+| Local Bot API Server — **Cold Archives** | **128–256 MiB** | Huge 100 GB–1 TB+ backups/ISOs on VMs with ≥ 2–4 GB RAM |
+
+---
+
+## Deployment Guides by Mode
+
+### 1. Self-Hosted Docker Compose (`deploy/docker/`)
+
+`deploy/docker/docker-compose.yml` shares the `bot_api_data` volume read-only (`:ro`) with both `planefs` and `planefs-engine` so `--local` files are read straight off disk with zero HTTP copy overhead:
+
+```bash
+cd deploy/docker
+cp .env.example .env
+
+# Edit .env and set:
+#   TELEGRAM_API_ID=12345678
+#   TELEGRAM_API_HASH=your_32_char_api_hash
+#   TELEGRAM_API_BASE=http://local-bot-api:8081
+#   PLANEFS_MAX_CHUNK_BYTES=67108864   # 64 MiB (optional)
+
+# Start PlaneFS + Rust engine + Local Bot API Server
+docker compose --profile local-bot-api up -d
+```
+
+Verify health:
+
+```bash
+docker compose ps local-bot-api planefs-engine planefs
+docker compose exec planefs-engine curl -fsS http://127.0.0.1:8080/health
+# Confirm: "is_local_bot_api": true, "max_chunk_bytes": 67108864
+```
+
+---
+
+### 2. Cloudflare Free / Paid + External VPS Processor (`deploy/vps-processor/`)
+
+Keep your PlaneFS Control Plane on **Cloudflare Workers Free ($0/mo)** or **Paid**, and run `planefs-engine` + `local-bot-api` + `cloudflared` on any VPS with **zero open firewall ports**:
+
+```bash
+cd deploy/vps-processor
+cp .env.example .env
+
+# Edit .env and set:
+#   PLANEFS_JWKS_URL=https://storage.example.com/_planefs/api/auth/jwks
+#   CLOUDFLARED_TUNNEL_TOKEN=eyJhIjoi...
+#   TELEGRAM_API_ID=12345678
+#   TELEGRAM_API_HASH=your_32_char_api_hash
+#   TELEGRAM_API_BASE=http://local-bot-api:8081
+#   PLANEFS_MAX_CHUNK_BYTES=67108864   # 64 MiB (stays cleanly under CF's 100 MiB edge upload limit!)
+
+# Start engine + cloudflared tunnel + Local Bot API Server
+docker compose --profile local-bot-api up -d
+```
+
+Then register your tunnel URL (`https://engine.example.com`) under **Console → Super Admin → Processor Nodes → Add Node**:
+- **Kind:** `vps`
+- **Base URL:** `https://engine.example.com`
+- **Max Chunk Size:** `64` MiB *(note: Cloudflare Free/Pro enforces a 100 MiB per-request upload ceiling, so `64 MiB` works cleanly over the edge!)*
+- Click **Probe** to verify connectivity.
+
+---
+
+### 3. Bare-Metal Linux VM (`systemd`, Alpine OpenRC & NixOS)
+
+#### Debian / Ubuntu / Arch / Fedora / RHEL / openSUSE / Alpine (`install.sh`)
+
+Pass `--local-bot-api` (works with **both** `--profile minimal` and `--profile fullstack`, fresh installs AND upgrades!):
+
+```bash
+# Minimal + Local Bot API Server (64 MiB chunks):
+curl -fsSL https://raw.githubusercontent.com/ariqpradipa/PlaneFS/main/deploy/systemd/install.sh | sudo bash -s -- \
+  --profile minimal \
+  --domain storage.example.com \
+  --proxy caddy \
+  --local-bot-api \
+  --tg-api-id 12345678 \
+  --tg-api-hash your_32_char_api_hash \
+  --chunk-size-mb 64
+
+# Fullstack + Local Bot API Server (all 6 protocols + 64 MiB chunks):
+curl -fsSL https://raw.githubusercontent.com/ariqpradipa/PlaneFS/main/deploy/systemd/install.sh | sudo bash -s -- \
+  --profile fullstack \
+  --domain storage.example.com \
+  --bind-ip 10.66.0.1 \
+  --proxy caddy \
+  --local-bot-api \
+  --tg-api-id 12345678 \
+  --tg-api-hash your_32_char_api_hash \
+  --chunk-size-mb 64
+```
+
+How `install.sh --local-bot-api` provisions `telegram-bot-api` automatically per OS:
+1. **Alpine Linux (OpenRC):** Installs the official native `apk add telegram-bot-api` package + `/etc/init.d/planefs-local-bot-api`.
+2. **Existing binary in `$PATH` / `/usr/local/bin/telegram-bot-api` (e.g., Arch AUR `yay -S telegram-bot-api`):** Uses it directly under hardened `planefs-local-bot-api.service` (`User=planefs`, bound strictly to `127.0.0.1:8081`).
+3. **Debian / Ubuntu / Fedora / RHEL / openSUSE:**
+   - If `podman` or `docker` is installed: deploys a hardened loopback-only `planefs-local-bot-api.service` container unit running under host `planefs:planefs` UID:GID sharing `/var/lib/planefs/telegram-bot-api` (5-second setup, zero C++ compile).
+   - Or pass **`--build-local-bot-api`** to compile official `tdlib/telegram-bot-api` natively from source via CMake into `/usr/local/bin/telegram-bot-api` (recommended on VMs with ≥ 4 GB RAM).
+4. **Automatic Disk Cache Pruning:** `install.sh` automatically enables `planefs-local-bot-api-gc.timer` (hourly prune of downloaded `--local` media cache files older than 6 hours so streaming multi-hundred-GB libraries never fills your VPS disk).
+
+#### Declarative NixOS (`deploy/systemd/nixos/module.nix`)
+
+NixOS ships `pkgs.telegram-bot-api` natively—just set `enableLocalBotApi = true;`:
+
+```nix
+services.planefs = {
+  enable = true;
+  profile = "fullstack"; # or "minimal"
+  serverBin = "/usr/local/bin/planefs-server";
+  environmentFile = "/etc/planefs/planefs.env"; # add TELEGRAM_API_ID & TELEGRAM_API_HASH here (mode 0600)
+  domain = "storage.example.com";
+  gatewayBindIp = "10.66.0.1";
+  enableCaddy = true;
+
+  # Native Local Telegram Bot API Server (--local on 127.0.0.1:8081 + hourly cache GC):
+  enableLocalBotApi = true;
+  localBotApiChunkBytes = 67108864; # 64 MiB
+};
+```
+
+---
+
+## Migrating Existing Bots from Public `api.telegram.org` (Zero Data Loss)
+
+Telegram forbids running the same bot token concurrently on `api.telegram.org` and a Local Bot API Server. When upgrading an existing PlaneFS deployment:
+
+1. **Keep the exact same bot tokens** in your pool (Telegram `file_id`s are bound per bot token).
+2. **Call Cloud `logOut`** once for all enabled bots (clears stale `cached_file_path` entries automatically):
+   - **Web Console:** Open **Telegram Storage Engine → Bot Pool → Migrate to Local Bot API (Cloud logOut)**.
+   - **CLI:**
+     ```bash
+     planefs telegram logout-cloud
+     ```
+   - **REST API:**
+     ```bash
+     curl -X POST https://storage.example.com/_planefs/api/v1/telegram/bots/logout-cloud \
+       -H "Authorization: Bearer pfs_mgmt_YOUR_ADMIN_TOKEN"
+     ```
+3. **Switch `TELEGRAM_API_BASE` & restart** (Docker `--profile local-bot-api up -d`, or `install.sh --local-bot-api`, or register the Processor Node in Console).
+4. **Optional:** Pick your preferred chunk size (**Auto**, **64 MiB**, **128 MiB**, etc.) right on your pool card in **Console → Telegram Storage Engine**.
+
+> [!WARNING]
+> After calling `logOut`, Telegram enforces a **10-minute cooldown** before those bot tokens can connect back to public `https://api.telegram.org` if you ever decide to roll back.
+
+---
+
+> **Disclaimer:** PlaneFS is an independent open-source project and is **not affiliated with or endorsed by Telegram**. Use at your own risk and maintain independent backups of critical data.

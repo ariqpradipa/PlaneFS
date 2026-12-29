@@ -49,6 +49,18 @@ Downloads both the standalone `planefs-server` bundle and the pre-built Rust `pl
 curl -fsSL https://raw.githubusercontent.com/ariqpradipa/PlaneFS/main/deploy/systemd/install.sh | sudo bash -s -- --profile fullstack --domain storage.example.com --bind-ip 10.66.0.1 --proxy caddy
 ```
 
+### Optional: Local Telegram Bot API Server (`--local`, 64–512 MiB Chunks)
+
+Add `--local-bot-api` (works with **both** `minimal` and `fullstack`, fresh installs and upgrades) to run a loopback-only Local Bot API Server with direct disk reads and automatic hourly cache pruning:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ariqpradipa/PlaneFS/main/deploy/systemd/install.sh | sudo bash -s -- \
+  --profile fullstack --domain storage.example.com --bind-ip 10.66.0.1 --proxy caddy \
+  --local-bot-api --tg-api-id 12345678 --tg-api-hash your_32_char_api_hash --chunk-size-mb 64
+```
+
+*(Alpine uses official `apk add telegram-bot-api`; NixOS uses `enableLocalBotApi = true;` with `pkgs.telegram-bot-api`; Debian/Ubuntu/RHEL auto-use an existing binary, Podman/Docker loopback unit, or opt-in `--build-local-bot-api`. Full walkthrough in **[`docs/local-bot-api.md`](../../docs/local-bot-api.md)**.)*
+
 ### Upgrade, Pin a Release Version, or Opt-In Local Source Build
 
 Re-running `install.sh` atomically swaps `/usr/local/bin/planefs*` and `/opt/planefs/web-dist`, preserves `/etc/planefs/planefs.env`, `/var/lib/planefs`, and `/etc/samba/smb.conf`, and restarts your services cleanly:

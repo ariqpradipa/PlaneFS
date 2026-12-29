@@ -1,0 +1,26 @@
+[Unit]
+Description=PlaneFS Local Telegram Bot API Server (Container Fallback via Podman/Docker, --local)
+Documentation=https://github.com/ariqpradipa/PlaneFS/blob/main/docs/local-bot-api.md
+After=network-online.target
+Wants=network-online.target
+Before=planefs.service planefs-engine.service
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/planefs/planefs.env
+# Runs aiogram/telegram-bot-api strictly on 127.0.0.1 under the host planefs UID:GID with identical
+# host/container mount path (/var/lib/planefs/telegram-bot-api) so planefs-server & planefs-engine
+# read --local downloaded files straight from disk at zero HTTP overhead!
+ExecStartPre=-/bin/sh -c 'RT="$(command -v podman || command -v docker)"; "$RT" rm -f planefs-local-bot-api >/dev/null 2>&1 || true'
+ExecStart=/bin/sh -c 'RT="$(command -v podman || command -v docker)"; PUID="$(id -u planefs)"; PGID="$(id -g planefs)"; exec "$RT" run --rm --name planefs-local-bot-api --user "${PUID}:${PGID}" --security-opt no-new-privileges:true -p "127.0.0.1:${TELEGRAM_LOCAL_PORT:-8081}:8081" -p "127.0.0.1:${TELEGRAM_LOCAL_STAT_PORT:-8082}:8082" -e TELEGRAM_API_ID -e TELEGRAM_API_HASH -e TELEGRAM_LOCAL=1 -e TELEGRAM_STAT=1 -e TELEGRAM_VERBOSITY="${TELEGRAM_VERBOSITY:-1}" -e TELEGRAM_WORK_DIR=/var/lib/planefs/telegram-bot-api -e TELEGRAM_TEMP_DIR=/var/lib/planefs/telegram-bot-api/tmp -v /var/lib/planefs/telegram-bot-api:/var/lib/planefs/telegram-bot-api "${TELEGRAM_BOT_API_IMAGE:-aiogram/telegram-bot-api:latest}"'
+ExecStop=-/bin/sh -c 'RT="$(command -v podman || command -v docker)"; "$RT" stop -t 15 planefs-local-bot-api >/dev/null 2>&1 || true'
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=planefs-local-bot-api
+
+[Install]
+WantedBy=multi-user.target planefs-fullstack.target

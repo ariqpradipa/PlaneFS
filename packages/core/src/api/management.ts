@@ -53,7 +53,7 @@ import {
 } from "../security/hardening.js";
 import { detectMediaKind, isHlsPlaylistKey, resolveStreamingContentType, signStreamToken } from "../media/mime.js";
 import { S3DomainError, type PlanefsStorageEngine } from "../storage/engine.js";
-import { BotApiTransport } from "../telegram/bot-api.js";
+import { BotApiTransport, logOutFromCloudBotApi } from "../telegram/bot-api.js";
 import { RustEngineTransport } from "../telegram/engine-client.js";
 import type { DecryptedBot, StorageChannelInfo } from "../telegram/types.js";
 import {
@@ -1885,6 +1885,62 @@ export function createManagementApi(deps: ManagementApiDeps) {
       effectiveChunkSizeBytes,
       transportMaxChunkBytes: activeTransport.maxChunkBytes,
       transportKind: activeTransport.kind,
+    });
+  });
+
+  api.post("/telegram/bots/logout-cloud", async (c) => {
+    const principal = await requireAuth(c.req.raw, true);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    if (!requireAdminPerm(principal, "telegram:manage")) return c.json({ error: "Forbidden" }, 403);
+    const body = (await c.req.json().catch(() => ({}))) as { botIds?: string[] };
+    const filterIds = Array.isArray(body.botIds) && body.botIds.length > 0 ? new Set(body.botIds) : null;
+
+    const allBots = await db.select().from(schema.telegramBots);
+    const targetBots = allBots.filter((b: any) => (filterIds ? filterIds.has(b.id) : Boolean(b.enabled)));
+    if (targetBots.length === 0) {
+      return c.json({ ok: true, migratedCount: 0, results: [] });
+    }
+
+    const masterKey = await normalizeMasterKey(deps.masterEncryptionKey);
+    const results: Array<{ botId: string; username: string; ok: boolean; detail: string }> = [];
+    const loggedOutBotIds: string[] = [];
+
+    for (const bot of targetBots) {
+      const token = await decryptSecretString(masterKey, bot.encToken);
+      const res = await logOutFromCloudBotApi(token);
+      results.push({
+        botId: bot.id,
+        username: bot.username,
+        ok: res.ok,
+        detail: res.detail,
+      });
+      if (res.ok) {
+        loggedOutBotIds.push(bot.id);
+      }
+    }
+
+    // Clear stale Telegram Cloud file_path cache entries so downloads resolve fresh paths on the Local Bot API Server
+    if (loggedOutBotIds.length > 0) {
+      await db
+        .update(schema.chunkReplicas)
+        .set({ cachedFilePath: null, filePathExpiresAt: null })
+        .where(inArray(schema.chunkReplicas.uploaderBotId, loggedOutBotIds));
+    }
+
+    const allOk = results.every((r) => r.ok);
+    await logAudit(
+      principal,
+      "telegram:bots_logout_cloud",
+      `${loggedOutBotIds.length}/${results.length} bot(s)`,
+      allOk ? "ok" : "warn",
+      {
+        results: results.map((r) => ({ botId: r.botId, username: r.username, ok: r.ok })),
+      },
+    );
+    return c.json({
+      ok: allOk,
+      migratedCount: loggedOutBotIds.length,
+      results,
     });
   });
 

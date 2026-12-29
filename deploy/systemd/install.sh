@@ -56,6 +56,14 @@ REPO_REF="${PLANEFS_REF:-main}"
 SKIP_BUILD=0
 DRY_RUN=0
 
+# Optional Local Telegram Bot API Server (--local, unlocks 64–512 MiB chunks up to 2,000 MiB!)
+LOCAL_BOT_API=0
+BUILD_LOCAL_BOT_API=0
+TG_API_ID="${TELEGRAM_API_ID:-}"
+TG_API_HASH="${TELEGRAM_API_HASH:-}"
+CHUNK_SIZE_MB=64
+LOCAL_BOT_API_MODE="none" # resolved: native | container | pending
+
 # Resolved paths populated during install_prebuilt_release or build_and_install_from_source
 BUNDLE_SYSTEMD_DIR=""
 BUNDLE_SMB_TEMPLATE=""
@@ -90,6 +98,14 @@ Options:
   --bind-ip <ip>                 Bind IP for NFS/SMB/iSCSI (default: 127.0.0.1 — use LAN/WireGuard/Tailscale!)
   --install-dir <path>           Static asset root (default: /opt/planefs)
   --data-dir <path>              Persistent data/WAL root (default: /var/lib/planefs)
+  --local-bot-api                Enable Local Telegram Bot API Server (--local on 127.0.0.1:8081)
+                                   Unlocks 64–512 MiB chunks (up to 2,000 MiB) & direct disk reads!
+                                   Uses native package on Alpine, existing binary if present,
+                                   Podman/Docker lightweight unit fallback, or --build-local-bot-api.
+  --tg-api-id <id>               Telegram API ID from https://my.telegram.org (with --local-bot-api)
+  --tg-api-hash <hash>           Telegram API Hash from https://my.telegram.org (with --local-bot-api)
+  --chunk-size-mb <16..512>      Chunk size in MiB when --local-bot-api is enabled (default: 64)
+  --build-local-bot-api          Opt-in: compile tdlib/telegram-bot-api from source via CMake
   --dry-run                      Print detected OS/arch/libc & exact planned steps without modifying the system
   -h, --help                     Show this help message
 EOF
@@ -109,6 +125,11 @@ while [[ $# -gt 0 ]]; do
     --bind-ip) BIND_IP="${2:-}"; BIND_IP_EXPLICIT=1; shift 2 ;;
     --install-dir) INSTALL_DIR="${2:-}"; shift 2 ;;
     --data-dir) DATA_DIR="${2:-}"; shift 2 ;;
+    --local-bot-api) LOCAL_BOT_API=1; shift ;;
+    --build-local-bot-api) LOCAL_BOT_API=1; BUILD_LOCAL_BOT_API=1; shift ;;
+    --tg-api-id) TG_API_ID="${2:-}"; shift 2 ;;
+    --tg-api-hash) TG_API_HASH="${2:-}"; shift 2 ;;
+    --chunk-size-mb) CHUNK_SIZE_MB="${2:-64}"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "ERROR: Unknown argument: $1" >&2; usage >&2; exit 2 ;;
@@ -422,6 +443,9 @@ install_os_packages() {
         # (use --build-from-source for native musl Rust compilation).
         extra_pkgs+=(gcompat libgcc fuse3 ffmpeg samba samba-client python3 shadow)
       fi
+      if [[ "$LOCAL_BOT_API" -eq 1 ]]; then
+        extra_pkgs+=(telegram-bot-api)
+      fi
       if [[ "$PROXY" == "caddy" ]]; then extra_pkgs+=(caddy); fi
       if [[ "$PROXY" == "nginx" ]]; then extra_pkgs+=(nginx); fi
       run "apk add --no-cache ${extra_pkgs[*]}"
@@ -468,9 +492,9 @@ create_user_and_dirs() {
       run "useradd --system --gid planefs --home-dir '${DATA_DIR}' --no-create-home --shell /usr/sbin/nologin planefs"
     fi
   fi
-  run "mkdir -p '${INSTALL_DIR}' '${DATA_DIR}/data' '${DATA_DIR}/cache/gateway' '${DATA_DIR}/wal' '${DATA_DIR}/tls' /etc/planefs /var/log/planefs"
+  run "mkdir -p '${INSTALL_DIR}' '${DATA_DIR}/data' '${DATA_DIR}/cache/gateway' '${DATA_DIR}/wal' '${DATA_DIR}/tls' '${DATA_DIR}/telegram-bot-api/tmp' /etc/planefs /var/log/planefs"
   run "chown -R planefs:planefs '${DATA_DIR}' /var/log/planefs"
-  run "chmod 0750 '${DATA_DIR}' /etc/planefs"
+  run "chmod 0750 '${DATA_DIR}' '${DATA_DIR}/telegram-bot-api' /etc/planefs"
   if [[ "$PROFILE" == "fullstack" ]]; then
     run "mkdir -p /srv/planefs /var/cache/planefs-smb"
     if [[ -f /etc/fuse.conf ]] && ! grep -q '^user_allow_other' /etc/fuse.conf; then
@@ -676,7 +700,100 @@ build_and_install_from_source() {
   fi
 }
 
+upsert_env_var() {
+  local key="$1"
+  local value="$2"
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "[dry-run] set ${key} in ${ENV_FILE}"
+    return 0
+  fi
+  if grep -qE "^#?[[:space:]]*${key}=" "$ENV_FILE"; then
+    local tmp_env="${ENV_FILE}.tmp.$$"
+    awk -v k="$key" -v v="$value" '
+      BEGIN { done = 0 }
+      !done && $0 ~ "^#?[[:space:]]*" k "=" {
+        print k "=" v
+        done = 1
+        next
+      }
+      { print }
+      END {
+        if (!done) print k "=" v
+      }
+    ' "$ENV_FILE" > "$tmp_env"
+    mv -f "$tmp_env" "$ENV_FILE"
+  else
+    printf '%s=%s\n' "$key" "$value" >> "$ENV_FILE"
+  fi
+  chown planefs:planefs "$ENV_FILE"
+  chmod 0600 "$ENV_FILE"
+}
+
+prepare_local_bot_api_runtime() {
+  if [[ "$LOCAL_BOT_API" -eq 0 ]]; then
+    return 0
+  fi
+
+  # Clamp --chunk-size-mb cleanly to [16, 512]
+  if ! [[ "$CHUNK_SIZE_MB" =~ ^[0-9]+$ ]] || [[ "$CHUNK_SIZE_MB" -lt 16 ]] || [[ "$CHUNK_SIZE_MB" -gt 512 ]]; then
+    CHUNK_SIZE_MB=64
+  fi
+
+  if command -v telegram-bot-api >/dev/null 2>&1 || [[ -x /usr/local/bin/telegram-bot-api ]]; then
+    LOCAL_BOT_API_MODE="native"
+    log "Local Telegram Bot API binary detected ($(command -v telegram-bot-api || echo /usr/local/bin/telegram-bot-api))"
+    return 0
+  fi
+
+  if [[ "$DISTRO" == "alpine" ]]; then
+    LOCAL_BOT_API_MODE="native"
+    log "Alpine Linux: native telegram-bot-api package enabled via apk"
+    return 0
+  fi
+
+  if [[ "$BUILD_LOCAL_BOT_API" -eq 1 ]]; then
+    LOCAL_BOT_API_MODE="native"
+    log "Compiling official tdlib/telegram-bot-api from source into /usr/local/bin/telegram-bot-api..."
+    case "$DISTRO" in
+      debian) run "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git make cmake g++ libssl-dev zlib1g-dev gperf" ;;
+      arch)   run "pacman -Sy --noconfirm --needed git base-devel cmake openssl zlib gperf" ;;
+      rhel)   run "dnf install -y git make cmake gcc-c++ openssl-devel zlib-devel gperf" ;;
+      suse)   run "zypper --non-interactive install git make cmake gcc-c++ libopenssl-devel zlib-devel gperf" ;;
+    esac
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      echo "[dry-run] git clone --recursive https://github.com/tdlib/telegram-bot-api.git && cmake build -> /usr/local/bin/telegram-bot-api"
+      return 0
+    fi
+    ensure_temp_dir
+    local build_src="${TEMP_WORK_DIR}/telegram-bot-api"
+    git clone --depth 1 --recursive https://github.com/tdlib/telegram-bot-api.git "$build_src"
+    mkdir -p "${build_src}/build"
+    (
+      cd "${build_src}/build"
+      cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local ..
+      cmake --build . --target install -j"$(nproc 2>/dev/null || echo 2)"
+    )
+    return 0
+  fi
+
+  if command -v podman >/dev/null 2>&1 || command -v docker >/dev/null 2>&1; then
+    LOCAL_BOT_API_MODE="container"
+    local rt
+    rt="$(command -v podman || command -v docker)"
+    log "Using lightweight $(basename "$rt") unit for Local Bot API Server (aiogram/telegram-bot-api:latest bound to 127.0.0.1:8081)"
+    return 0
+  fi
+
+  LOCAL_BOT_API_MODE="pending"
+  log "WARNING: No native 'telegram-bot-api' binary (or podman/docker) found on ${DISTRO}."
+  log "         Unit & env config will still be installed. To finish setup, either:"
+  log "         (a) Re-run with --build-local-bot-api (compiles official tdlib/telegram-bot-api from source), OR"
+  log "         (b) Install podman/docker and re-run with --local-bot-api, OR"
+  log "         (c) Place a compiled telegram-bot-api binary at /usr/local/bin/telegram-bot-api."
+}
+
 provision_env_file() {
+  local chunk_bytes=$(( CHUNK_SIZE_MB * 1024 * 1024 ))
   if [[ -f "$ENV_FILE" ]]; then
     log "Preserving existing ${ENV_FILE}"
     # Smoothly migrate older source-checkout PLANEFS_WEB_DIST path if present
@@ -689,10 +806,20 @@ provision_env_file() {
         chmod 0600 "$ENV_FILE"
       fi
     fi
+    if [[ "$LOCAL_BOT_API" -eq 1 ]]; then
+      log "Configuring Local Telegram Bot API settings in existing ${ENV_FILE}..."
+      upsert_env_var "TELEGRAM_API_BASE" "http://127.0.0.1:8081"
+      upsert_env_var "PLANEFS_MAX_CHUNK_BYTES" "${chunk_bytes}"
+      upsert_env_var "TELEGRAM_LOCAL_FILES_DIR" "${DATA_DIR}/telegram-bot-api:/var/lib/telegram-bot-api:/tmp/telegram-bot-api"
+      upsert_env_var "TELEGRAM_LOCAL_PORT" "8081"
+      upsert_env_var "TELEGRAM_LOCAL_STAT_PORT" "8082"
+      if [[ -n "$TG_API_ID" ]]; then upsert_env_var "TELEGRAM_API_ID" "${TG_API_ID}"; fi
+      if [[ -n "$TG_API_HASH" ]]; then upsert_env_var "TELEGRAM_API_HASH" "${TG_API_HASH}"; fi
+    fi
     return 0
   fi
 
-  local auth_secret master_key auth_url s3_domains engine_line
+  local auth_secret master_key auth_url s3_domains engine_line tg_base tg_chunk_line tg_dirs_line tg_id_line tg_hash_line
   if [[ "$DRY_RUN" -eq 1 ]]; then
     auth_secret="<generated-256bit-hex>"
     master_key="<generated-256bit-hex>"
@@ -704,10 +831,23 @@ provision_env_file() {
   auth_url="${auth_url:-http://localhost:9000}"
   s3_domains="${DOMAIN:-localhost:9000}"
   engine_line="$([[ "$PROFILE" == "fullstack" ]] && echo "PLANEFS_ENGINE_URL=http://127.0.0.1:8080" || echo "# PLANEFS_ENGINE_URL=http://127.0.0.1:8080")"
+  if [[ "$LOCAL_BOT_API" -eq 1 ]]; then
+    tg_base="http://127.0.0.1:8081"
+    tg_chunk_line="PLANEFS_MAX_CHUNK_BYTES=${chunk_bytes}"
+    tg_dirs_line="TELEGRAM_LOCAL_FILES_DIR=${DATA_DIR}/telegram-bot-api:/var/lib/telegram-bot-api:/tmp/telegram-bot-api"
+    tg_id_line="TELEGRAM_API_ID=${TG_API_ID}"
+    tg_hash_line="TELEGRAM_API_HASH=${TG_API_HASH}"
+  else
+    tg_base="https://api.telegram.org"
+    tg_chunk_line="# PLANEFS_MAX_CHUNK_BYTES=67108864"
+    tg_dirs_line="# TELEGRAM_LOCAL_FILES_DIR=${DATA_DIR}/telegram-bot-api:/var/lib/telegram-bot-api:/tmp/telegram-bot-api"
+    tg_id_line="# TELEGRAM_API_ID="
+    tg_hash_line="# TELEGRAM_API_HASH="
+  fi
 
   log "Provisioning fresh 256-bit secrets in ${ENV_FILE} (mode 0600)..."
   if [[ "$DRY_RUN" -eq 1 ]]; then
-    echo "[dry-run] write ${ENV_FILE} (BETTER_AUTH_URL=${auth_url}, PLANEFS_WEB_DIST=${INSTALL_DIR}/web-dist, PLANEFS_GATEWAY_HOST=${BIND_IP})"
+    echo "[dry-run] write ${ENV_FILE} (BETTER_AUTH_URL=${auth_url}, TELEGRAM_API_BASE=${tg_base}, PLANEFS_GATEWAY_HOST=${BIND_IP})"
     return 0
   fi
 
@@ -737,10 +877,14 @@ PLANEFS_ENGINE_HOST=127.0.0.1
 PLANEFS_ENGINE_PORT=8080
 PLANEFS_ENGINE_MODE=telegram
 PLANEFS_JWKS_URL=http://127.0.0.1:9000/_planefs/api/auth/jwks
-TELEGRAM_API_BASE=https://api.telegram.org
-# Optional Local Bot API Server tuning (public api.telegram.org is always clamped to 16 MiB):
-# PLANEFS_MAX_CHUNK_BYTES=67108864
-# TELEGRAM_LOCAL_FILES_DIR=/var/lib/telegram-bot-api:/tmp/telegram-bot-api
+TELEGRAM_API_BASE=${tg_base}
+${tg_id_line}
+${tg_hash_line}
+TELEGRAM_LOCAL_PORT=8081
+TELEGRAM_LOCAL_STAT_PORT=8082
+TELEGRAM_VERBOSITY=1
+${tg_chunk_line}
+${tg_dirs_line}
 PLANEFS_MAX_BODY_BYTES=536870912
 RUST_LOG=planefs_engine=info,planefs_gateway=info
 
@@ -793,9 +937,27 @@ configure_native_samba() {
 }
 
 install_services() {
+  local has_tg_creds=0
+  if [[ "$LOCAL_BOT_API" -eq 1 ]]; then
+    if [[ -n "$TG_API_ID" && -n "$TG_API_HASH" ]]; then
+      has_tg_creds=1
+    elif [[ "$DRY_RUN" -eq 0 && -f "$ENV_FILE" ]] && grep -qE '^TELEGRAM_API_ID=[0-9]+' "$ENV_FILE" && grep -qE '^TELEGRAM_API_HASH=.+' "$ENV_FILE"; then
+      has_tg_creds=1
+    fi
+  fi
+
   if [[ "$INIT_SYS" == "systemd" ]]; then
     log "Installing hardened systemd units into /etc/systemd/system/..."
     run "install -m 0644 '${BUNDLE_SYSTEMD_DIR}/units/planefs.service' /etc/systemd/system/planefs.service"
+    if [[ "$LOCAL_BOT_API" -eq 1 ]]; then
+      if [[ "$LOCAL_BOT_API_MODE" == "container" ]]; then
+        run "install -m 0644 '${BUNDLE_SYSTEMD_DIR}/units/planefs-local-bot-api-container.service' /etc/systemd/system/planefs-local-bot-api.service"
+      else
+        run "install -m 0644 '${BUNDLE_SYSTEMD_DIR}/units/planefs-local-bot-api.service' /etc/systemd/system/planefs-local-bot-api.service"
+      fi
+      run "install -m 0644 '${BUNDLE_SYSTEMD_DIR}/units/planefs-local-bot-api-gc.service' /etc/systemd/system/planefs-local-bot-api-gc.service"
+      run "install -m 0644 '${BUNDLE_SYSTEMD_DIR}/units/planefs-local-bot-api-gc.timer' /etc/systemd/system/planefs-local-bot-api-gc.timer"
+    fi
     if [[ "$PROFILE" == "fullstack" ]]; then
       run "install -m 0644 '${BUNDLE_SYSTEMD_DIR}/units/planefs-engine.service' /etc/systemd/system/planefs-engine.service"
       run "install -m 0644 '${BUNDLE_SYSTEMD_DIR}/units/planefs-gateway.service' /etc/systemd/system/planefs-gateway.service"
@@ -803,6 +965,14 @@ install_services() {
       run "install -m 0644 '${BUNDLE_SYSTEMD_DIR}/units/planefs-fullstack.target' /etc/systemd/system/planefs-fullstack.target"
     fi
     run "systemctl daemon-reload"
+    if [[ "$LOCAL_BOT_API" -eq 1 ]]; then
+      run "systemctl enable --now planefs-local-bot-api-gc.timer"
+      if [[ "$LOCAL_BOT_API_MODE" != "pending" && "$has_tg_creds" -eq 1 ]]; then
+        run "systemctl enable planefs-local-bot-api.service && systemctl restart planefs-local-bot-api.service"
+      else
+        log "Local Bot API service installed at /etc/systemd/system/planefs-local-bot-api.service (not started yet — set TELEGRAM_API_ID & TELEGRAM_API_HASH in ${ENV_FILE}, then run: sudo systemctl enable --now planefs-local-bot-api)"
+      fi
+    fi
     if [[ "$PROFILE" == "fullstack" ]]; then
       run "systemctl enable planefs-engine.service planefs.service planefs-gateway.service planefs-smb-sync.service"
       run "systemctl restart planefs-engine.service planefs.service"
@@ -813,6 +983,14 @@ install_services() {
     fi
   elif [[ "$INIT_SYS" == "openrc" ]]; then
     log "Installing native Alpine OpenRC services into /etc/init.d/..."
+    if [[ "$LOCAL_BOT_API" -eq 1 ]]; then
+      run "install -m 0755 '${BUNDLE_SYSTEMD_DIR}/openrc/planefs-local-bot-api.initd' /etc/init.d/planefs-local-bot-api"
+      if [[ "$has_tg_creds" -eq 1 ]]; then
+        run "rc-update add planefs-local-bot-api default && rc-service planefs-local-bot-api restart"
+      else
+        log "OpenRC service /etc/init.d/planefs-local-bot-api installed (set TELEGRAM_API_ID & TELEGRAM_API_HASH in ${ENV_FILE}, then run: rc-update add planefs-local-bot-api default && rc-service planefs-local-bot-api start)"
+      fi
+    fi
     run "install -m 0755 '${BUNDLE_SYSTEMD_DIR}/openrc/planefs.initd' /etc/init.d/planefs"
     run "rc-update add planefs default && rc-service planefs restart"
     if [[ "$PROFILE" == "fullstack" ]]; then
@@ -868,6 +1046,7 @@ configure_proxy() {
 
 install_os_packages
 create_user_and_dirs
+prepare_local_bot_api_runtime
 if [[ "$BUILD_FROM_SOURCE" -eq 1 ]]; then
   build_and_install_from_source
 else
@@ -893,8 +1072,14 @@ PlaneFS Bare-Metal (${PROFILE} | ${INSTALL_MODE} | ${RESOLVED_VERSION}) ready!
   WebDAV Root:  ${PUBLIC_BASE}/_planefs/dav/
   S3 Endpoint:  ${PUBLIC_BASE}/
   Config File:  ${ENV_FILE} (mode 0600 — BACK UP MASTER_ENCRYPTION_KEY!)
+$(if [[ "$LOCAL_BOT_API" -eq 1 ]]; then
+  echo "  Local BotAPI: http://127.0.0.1:8081 (${LOCAL_BOT_API_MODE}, ${CHUNK_SIZE_MB} MiB chunks, hourly cache GC)"
+fi)
 
 Next steps:
   1. Open Console UI -> create Super Admin -> configure Telegram Bot + Channel.
   2. $([[ "$PROFILE" == "fullstack" ]] && echo "Mint an instance_admin API token (pfs_mgmt_...) in Console -> Access & Keys, set PLANEFS_GATEWAY_TOKEN in ${ENV_FILE}, and restart planefs-gateway & planefs-smb-sync." || echo "To upgrade later, just re-run this installer (downloads & verifies the latest GitHub Release atomically).")
+$(if [[ "$LOCAL_BOT_API" -eq 1 ]]; then
+  echo "  3. If migrating existing bots from api.telegram.org, click 'Migrate to Local Bot API (Cloud logOut)' in Console -> Telegram -> Bot Pool (or run: planefs telegram logout-cloud)."
+fi)
 EOF

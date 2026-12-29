@@ -89,15 +89,18 @@ docker compose --profile gateway up -d
 
 See **[`docs/protocols.md`](../../docs/protocols.md)** for full NFS/SMB3/iSCSI provisioning, TLS/mTLS certificates, Mutual CHAP, client mount commands, and the iSCSI Workload Safety Matrix.
 
-## Optional: 2,000 MB Chunks via Local Telegram Bot API
+## Optional: 64–512 MiB Chunks via Local Telegram Bot API (`--local`)
 
 If you obtain a Telegram `API_ID` and `API_HASH` from [my.telegram.org](https://my.telegram.org):
 
-1. Set `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`, and `TELEGRAM_API_BASE=http://local-bot-api:8081` in `.env`.
-2. Start with the `local-bot-api` profile:
+1. Set `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`, `TELEGRAM_API_BASE=http://local-bot-api:8081`, and optionally `PLANEFS_MAX_CHUNK_BYTES=67108864` (64 MiB) in `.env`.
+2. If migrating existing bots from `api.telegram.org`, click **Migrate to Local Bot API (Cloud logOut)** in **Console → Telegram → Bot Pool** (or run `planefs telegram logout-cloud`).
+3. Start with the `local-bot-api` profile (`planefs-engine` automatically mounts `bot_api_data:ro` for zero-HTTP local disk reads!):
    ```bash
    docker compose --profile local-bot-api up -d
    ```
+
+See **[`docs/local-bot-api.md`](../../docs/local-bot-api.md)** for the full walkthrough.
 
 ---
 

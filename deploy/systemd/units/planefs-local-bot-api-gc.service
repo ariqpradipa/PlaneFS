@@ -1,0 +1,15 @@
+[Unit]
+Description=PlaneFS Local Telegram Bot API Downloaded File Cache Pruner (> 6h)
+Documentation=https://github.com/ariqpradipa/PlaneFS/blob/main/docs/local-bot-api.md
+
+[Service]
+Type=oneshot
+User=planefs
+Group=planefs
+# Prunes only downloaded media cache files inside per-bot subdirectories (mindepth 3),
+# preserving TDLib session databases/binlogs. TDLib re-downloads pruned chunks automatically on demand.
+ExecStart=/bin/sh -c 'test -d /var/lib/planefs/telegram-bot-api && find /var/lib/planefs/telegram-bot-api -mindepth 3 -type f -mmin +360 -delete || true'
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/planefs/telegram-bot-api

@@ -2342,6 +2342,51 @@ async function cmdGateway(parsed: ParsedArgs): Promise<void> {
   }
 }
 
+async function cmdTelegram(parsed: ParsedArgs): Promise<void> {
+  const { positionals, flags } = parsed;
+  const sub = positionals[0]?.toLowerCase();
+  if (!sub || sub === "help" || getBoolFlag(flags, "help")) {
+    console.log(`${ansi.bold}planefs telegram${ansi.reset} — Telegram Bot Pool & Local Bot API Migration
+
+${ansi.bold}SUBCOMMANDS${ansi.reset}
+  planefs telegram logout-cloud        Call Telegram Cloud API logOut for all enabled bots
+                                       (required once before switching to a Local Bot API Server)
+`);
+    return;
+  }
+
+  if (sub === "logout-cloud") {
+    const { baseUrl, token } = resolveConnection(flags, true);
+    const resp = await apiFetch(baseUrl, "/_planefs/api/v1/telegram/bots/logout-cloud", {
+      method: "POST",
+      token,
+      body: {},
+    });
+    if (!resp.ok) {
+      throw new Error(`Cloud logOut failed (${resp.status}): ${await readErrorMessage(resp)}`);
+    }
+    const result = (await resp.json()) as {
+      ok: boolean;
+      migratedCount: number;
+      results: Array<{ botId: string; username: string; ok: boolean; detail: string }>;
+    };
+    if (getBoolFlag(flags, "json")) {
+      console.log(JSON.stringify(result, null, 2));
+      return;
+    }
+    console.log(
+      `${result.ok ? ansi.green : ansi.yellow}Telegram Cloud logOut complete (${result.migratedCount}/${result.results.length} bot(s))${ansi.reset}`,
+    );
+    for (const r of result.results) {
+      const icon = r.ok ? `${ansi.green}✓${ansi.reset}` : `${ansi.red}✗${ansi.reset}`;
+      console.log(`  ${icon} @${r.username} — ${r.detail}`);
+    }
+    return;
+  }
+
+  throw new Error(`Unknown telegram subcommand "${sub}". Expected: logout-cloud. Run \`planefs telegram --help\`.`);
+}
+
 function printHelp(): void {
   console.log(`${ansi.bold}${ansi.cyan}planefs${ansi.reset} v${CLI_VERSION} — PlaneFS Distributed S3-over-Telegram CLI
 
@@ -2358,6 +2403,7 @@ ${ansi.bold}COMMANDS${ansi.reset}
     gateway credentials [list|create|revoke]  Manage WebDAV, SMB3, iSCSI Mutual CHAP & NFS mTLS credentials
     gateway exports [list|create|delete] Manage NFSv3+TLS exports
     gateway luns [list|create|delete|snapshot] Manage iSCSI block LUNs & O(1) CoW snapshots
+  telegram logout-cloud                Log out enabled bots from api.telegram.org (Local Bot API migration)
   export-meta --out <file.json>        Export portable metadata snapshot (CF <-> Docker migration)
   import-meta --in <file.json>         Import metadata snapshot without re-uploading Telegram blobs
   snapshot                             Trigger an encrypted manifest snapshot pinned to Telegram
@@ -2399,7 +2445,7 @@ async function main(): Promise<void> {
     printHelp();
     return;
   }
-  if (getBoolFlag(flags, "help") && command !== "mount" && command !== "gateway") {
+  if (getBoolFlag(flags, "help") && command !== "mount" && command !== "gateway" && command !== "telegram") {
     printHelp();
     return;
   }
@@ -2419,6 +2465,9 @@ async function main(): Promise<void> {
       break;
     case "gateway":
       await cmdGateway(parsed);
+      break;
+    case "telegram":
+      await cmdTelegram(parsed);
       break;
     case "export-meta":
       await cmdExportMeta(flags);

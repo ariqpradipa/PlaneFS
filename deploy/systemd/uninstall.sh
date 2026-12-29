@@ -23,15 +23,26 @@ if [[ "$(id -u)" -ne 0 ]]; then
 fi
 
 if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
-  systemctl disable --now planefs-smb-sync.service planefs-gateway.service planefs.service planefs-engine.service planefs-fullstack.target 2>/dev/null || true
+  systemctl disable --now \
+    planefs-smb-sync.service \
+    planefs-gateway.service \
+    planefs.service \
+    planefs-engine.service \
+    planefs-local-bot-api.service \
+    planefs-local-bot-api-gc.timer \
+    planefs-local-bot-api-gc.service \
+    planefs-fullstack.target 2>/dev/null || true
   rm -f /etc/systemd/system/planefs.service \
         /etc/systemd/system/planefs-engine.service \
         /etc/systemd/system/planefs-gateway.service \
         /etc/systemd/system/planefs-smb-sync.service \
+        /etc/systemd/system/planefs-local-bot-api.service \
+        /etc/systemd/system/planefs-local-bot-api-gc.service \
+        /etc/systemd/system/planefs-local-bot-api-gc.timer \
         /etc/systemd/system/planefs-fullstack.target
   systemctl daemon-reload
 elif command -v rc-service >/dev/null 2>&1; then
-  for svc in planefs-smb-sync planefs-gateway planefs planefs-engine; do
+  for svc in planefs-smb-sync planefs-gateway planefs planefs-engine planefs-local-bot-api; do
     rc-service "$svc" stop 2>/dev/null || true
     rc-update del "$svc" default 2>/dev/null || true
     rm -f "/etc/init.d/${svc}"

@@ -81,16 +81,21 @@ Enable PostgreSQL for multi-node HA metadata and Redis for Better Auth secondary
 docker compose --profile postgres --profile redis up -d
 ```
 
-### Local Telegram Bot API (2,000 MB Chunks)
-Bypass Telegram Cloud Bot API's 20 MB download cap by running a local Bot API server alongside `planefs-engine`:
+### Local Telegram Bot API (64–512 MiB Chunks, up to 2,000 MiB)
+Bypass Telegram Cloud Bot API's 20 MiB download cap by running a Local Bot API Server alongside `planefs` & `planefs-engine` (with shared `:ro` volume for direct O(1)-RAM disk reads):
 
 ```bash
-# Add to deploy/docker/.env:
-# TELEGRAM_API_ID=12345678
-# TELEGRAM_API_HASH=your_api_hash
-# TELEGRAM_API_BASE=http://local-bot-api:8081
+# 1. Copy .env.example (or add to deploy/docker/.env):
+#    TELEGRAM_API_ID=12345678
+#    TELEGRAM_API_HASH=your_32_char_api_hash
+#    TELEGRAM_API_BASE=http://local-bot-api:8081
+#    PLANEFS_MAX_CHUNK_BYTES=67108864
+# 2. If migrating existing bots from api.telegram.org, run Cloud logOut in Console -> Telegram -> Bot Pool
+# 3. Start with the local-bot-api profile:
 docker compose --profile local-bot-api up -d
 ```
+
+See **[`docs/local-bot-api.md`](../../docs/local-bot-api.md)** for full setup, zero-migration bot upgrade, and tuning details.
 
 ## Seamless Cloudflare <-> Docker Migration
 

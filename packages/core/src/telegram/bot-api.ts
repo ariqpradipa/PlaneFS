@@ -99,6 +99,43 @@ interface TgApiResponse<T> {
   };
 }
 
+export interface BotCloudLogOutResult {
+  ok: boolean;
+  detail: string;
+}
+
+/**
+ * Calls Telegram Cloud Bot API `logOut` (`https://api.telegram.org/bot<TOKEN>/logOut`),
+ * required by Telegram before connecting an existing bot token to a self-hosted Local Bot API Server.
+ * Note: Telegram enforces a 10-minute cooldown before the bot can log back into public api.telegram.org.
+ */
+export async function logOutFromCloudBotApi(
+  token: string,
+  cloudApiBase = "https://api.telegram.org",
+): Promise<BotCloudLogOutResult> {
+  const cleanToken = token.trim().replace(/^bot(?=\d+:)/i, "");
+  if (!cleanToken) {
+    return { ok: false, detail: "Empty bot token" };
+  }
+  const base = cloudApiBase.replace(/\/$/, "");
+  try {
+    const resp = await fetch(`${base}/bot${cleanToken}/logOut`, { method: "POST" });
+    const payload = (await resp.json().catch(() => null)) as TgApiResponse<boolean> | null;
+    if (resp.ok && payload?.ok) {
+      return { ok: true, detail: "Logged out from Telegram Cloud Bot API (ready for Local Bot API Server)" };
+    }
+    return {
+      ok: false,
+      detail: payload?.description ?? `HTTP ${resp.status} ${resp.statusText}`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      detail: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
 export class BotApiTransport implements TelegramTransport {
   readonly kind: "bot_api" | "local_bot_api";
   readonly maxChunkBytes: number;

@@ -111,34 +111,61 @@ TLS / HTTPS:    ${endpoint.startsWith("https://") ? "Enabled" : "Disabled (Local
 }
 
 export function buildVpsProcessorCompose(jwksUrl: string): string {
-  return `# Deploy this on any $3-5/mo VPS to unlock 2 GiB/chunk MTProto streaming,
-# zero-CPU-limit uploads, and 1 KiB exact Range seeking behind Cloudflare Free!
+  return `# Deploy on any cheap/free VPS to accelerate Cloudflare Free/Paid with Rust planefs-engine
+# + optional self-hosted Local Telegram Bot API Server (--profile local-bot-api) for 64-512 MiB chunks!
 services:
   planefs-engine:
     image: ghcr.io/ariqpradipa/planefs-engine:latest
     restart: unless-stopped
     environment:
-      PORT: "8080"
-      RUST_LOG: "info,planefs_engine=debug"
+      PLANEFS_ENGINE_HOST: "0.0.0.0"
+      PLANEFS_ENGINE_PORT: "8080"
+      RUST_LOG: "planefs_engine=info,tower_http=info"
       # Verifies short-lived EdDSA JWTs minted by Better Auth on your Control Plane
       PLANEFS_JWKS_URL: "${jwksUrl}"
-      # Optional: Telegram MTProto credentials from https://my.telegram.org
-      TELEGRAM_API_ID: "\${TELEGRAM_API_ID:-}"
-      TELEGRAM_API_HASH: "\${TELEGRAM_API_HASH:-}"
+      # Default public Bot API (16 MiB) OR set http://local-bot-api:8081 with --profile local-bot-api:
+      TELEGRAM_API_BASE: "\${TELEGRAM_API_BASE:-https://api.telegram.org}"
+      PLANEFS_MAX_CHUNK_BYTES: "\${PLANEFS_MAX_CHUNK_BYTES:-}"
+      TELEGRAM_LOCAL_FILES_DIR: "/var/lib/telegram-bot-api"
+    group_add:
+      - "101"
+    volumes:
+      - bot_api_data:/var/lib/telegram-bot-api:ro
     expose:
       - "8080"
+
+  # Optional: start with \`docker compose --profile local-bot-api up -d\`
+  # Requires TELEGRAM_API_ID & TELEGRAM_API_HASH from https://my.telegram.org
+  local-bot-api:
+    image: aiogram/telegram-bot-api:latest
+    profiles: ["local-bot-api"]
+    restart: unless-stopped
+    environment:
+      TELEGRAM_API_ID: "\${TELEGRAM_API_ID:-}"
+      TELEGRAM_API_HASH: "\${TELEGRAM_API_HASH:-}"
+      TELEGRAM_LOCAL: "1"
+      TELEGRAM_STAT: "1"
+    volumes:
+      - bot_api_data:/var/lib/telegram-bot-api
+    expose:
+      - "8081"
 
   cloudflared:
     image: cloudflare/cloudflared:latest
     restart: unless-stopped
     command: tunnel --no-autoupdate run
     environment:
-      TUNNEL_TOKEN: "\${CLOUDFLARE_TUNNEL_TOKEN}"
+      TUNNEL_TOKEN: "\${CLOUDFLARED_TUNNEL_TOKEN}"
     depends_on:
       - planefs-engine
+
+volumes:
+  bot_api_data:
 
 # Next steps:
 # 1. Point your Cloudflare Tunnel public hostname (e.g. https://engine-eu.yourdomain.com)
 #    to http://planefs-engine:8080 and protect it with a Cloudflare Access Service Token.
-# 2. Register https://engine-eu.yourdomain.com in PlaneFS -> Super Admin -> Processor Nodes.`;
+# 2. Register https://engine-eu.yourdomain.com in PlaneFS -> Super Admin -> Processor Nodes.
+# 3. If switching existing bots to local-bot-api, click "Migrate to Local Bot API (Cloud logOut)"
+#    in Console -> Telegram Storage Engine first!`;
 }
