@@ -15,6 +15,11 @@ on:
         required: false
         default: false
         type: boolean
+      telegram_bot_api_only:
+        description: "Skip main release and only build & attach static Linux telegram-bot-api binaries to an existing release"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -25,7 +30,7 @@ permissions:
 jobs:
   verify:
     name: Pre-Release Verification Gate
-    if: ${{ !inputs.macos_only }}
+    if: ${{ !inputs.macos_only && !inputs.telegram_bot_api_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -64,7 +69,7 @@ jobs:
   build-rust-binaries:
     name: Build Rust Binaries (${{ matrix.target_label }})
     needs: verify
-    if: ${{ !inputs.macos_only }}
+    if: ${{ !inputs.macos_only && !inputs.telegram_bot_api_only }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -146,7 +151,7 @@ jobs:
   build-server-web-cli:
     name: Build Pre-Built Server Bundles, Console SPA & Standalone CLIs
     needs: verify
-    if: ${{ !inputs.macos_only }}
+    if: ${{ !inputs.macos_only && !inputs.telegram_bot_api_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
@@ -262,7 +267,7 @@ jobs:
   build-telegram-bot-api:
     name: Build Static Local Bot API Binary (${{ matrix.target_label }})
     needs: verify
-    if: ${{ !inputs.macos_only }}
+    if: ${{ always() && (inputs.telegram_bot_api_only || (!inputs.macos_only && needs.verify.result == 'success')) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
@@ -377,7 +382,7 @@ jobs:
   publish-release:
     name: Publish GitHub Release & Checksums
     needs: [build-rust-binaries, build-server-web-cli, build-telegram-bot-api]
-    if: ${{ !inputs.macos_only }}
+    if: ${{ !inputs.macos_only && !inputs.telegram_bot_api_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -450,12 +455,63 @@ jobs:
 
             > **Note on macOS Rust binaries:** `planefs-rust-${{ steps.meta.outputs.tag }}-macos-aarch64.tar.gz` builds asynchronously in a non-blocking post-release job (`build-macos-rust`) so Linux/Windows releases are never held up by macOS runner queues; once it completes, the archive and its `SHA256SUMS.txt` entry are attached automatically.
 
+  attach-telegram-bot-api:
+    name: Attach Static Local Bot API Binaries to Existing Release
+    needs: [build-telegram-bot-api]
+    if: ${{ inputs.telegram_bot_api_only }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Determine release tag
+        id: meta
+        run: echo "tag=${{ inputs.tag || github.ref_name }}" >> "$GITHUB_OUTPUT"
+
+      - name: Download built telegram-bot-api archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: telegram-bot-api-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Attest build provenance for telegram-bot-api archives
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "release-assets/*"
+
+      - name: Upload archives & merge SHA256SUMS.txt on existing release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          gh release upload "${TAG}" release-assets/*.tar.gz --clobber
+
+          WORK_DIR="$(mktemp -d)"
+          trap 'rm -rf "$WORK_DIR"' EXIT
+          gh release download "${TAG}" -p "SHA256SUMS.txt" -D "${WORK_DIR}" || touch "${WORK_DIR}/SHA256SUMS.txt"
+          cp "${WORK_DIR}/SHA256SUMS.txt" "${WORK_DIR}/SHA256SUMS.new"
+
+          for f in release-assets/*.tar.gz; do
+            ASSET="$(basename "$f")"
+            HASH="$(sha256sum "$f" | awk '{print $1}')"
+            awk -v target="${ASSET}" '$2 != target && $2 != ("*" target)' "${WORK_DIR}/SHA256SUMS.new" > "${WORK_DIR}/SHA256SUMS.tmp"
+            printf '%s  %s\n' "${HASH}" "${ASSET}" >> "${WORK_DIR}/SHA256SUMS.tmp"
+            mv "${WORK_DIR}/SHA256SUMS.tmp" "${WORK_DIR}/SHA256SUMS.new"
+          done
+
+          LC_ALL=C sort -k2,2 "${WORK_DIR}/SHA256SUMS.new" > "${WORK_DIR}/SHA256SUMS.txt"
+          gh release upload "${TAG}" "${WORK_DIR}/SHA256SUMS.txt" --clobber
+          cat "${WORK_DIR}/SHA256SUMS.txt"
+
   build-macos-rust:
     name: Build & Attach Optional Rust Binaries (macos-aarch64)
     needs: [publish-release]
     # Non-blocking: runs AFTER publish-release succeeds (never delays or gates the release!).
     # Can also be re-run via GitHub Actions "Re-run failed jobs" or workflow_dispatch (macos_only=true).
-    if: ${{ always() && (inputs.macos_only || needs.publish-release.result == 'success') }}
+    if: ${{ always() && (inputs.macos_only || (!inputs.telegram_bot_api_only && needs.publish-release.result == 'success')) }}
     runs-on: macos-15
     timeout-minutes: 25
 
