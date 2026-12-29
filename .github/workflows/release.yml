@@ -35,17 +35,17 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ inputs.macos_only && inputs.tag || github.ref }}
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 26
           cache: pnpm
 
       - name: Setup Bun
@@ -94,7 +94,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ inputs.macos_only && inputs.tag || github.ref }}
 
@@ -143,7 +143,7 @@ jobs:
           fi
 
       - name: Upload binary archive artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: binaries-${{ matrix.target_label }}
           path: dist-out/*
@@ -157,7 +157,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ inputs.macos_only && inputs.tag || github.ref }}
 
@@ -166,12 +166,12 @@ jobs:
         run: echo "value=${{ inputs.tag || github.ref_name }}" >> "$GITHUB_OUTPUT"
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 26
           cache: pnpm
 
       - name: Setup Bun
@@ -259,7 +259,7 @@ jobs:
           wait "$SERVER_PID" 2>/dev/null || true
 
       - name: Upload server, web & CLI artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: server-web-and-cli
           path: dist-out/*
@@ -294,7 +294,7 @@ jobs:
 
       - name: Restore cached static telegram-bot-api binary
         id: cache-tbapi
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ${{ runner.temp }}/planefs-tbapi-cache
           key: telegram-bot-api-static-v1-${{ matrix.target_label }}-${{ steps.meta.outputs.sha }}
@@ -376,7 +376,7 @@ jobs:
 
       - name: Save compiled static telegram-bot-api binary to cache
         if: steps.cache-tbapi.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: ${{ runner.temp }}/planefs-tbapi-cache
           key: telegram-bot-api-static-v1-${{ matrix.target_label }}-${{ steps.meta.outputs.sha }}
@@ -427,7 +427,7 @@ jobs:
           tar -C dist-stage -czf "dist-out/${ARCHIVE_BASE}.tar.gz" "${ARCHIVE_BASE}"
 
       - name: Upload static telegram-bot-api artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: telegram-bot-api-${{ matrix.target_label }}
           path: dist-out/*
@@ -441,7 +441,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ inputs.macos_only && inputs.tag || github.ref }}
 
@@ -452,7 +452,7 @@ jobs:
           echo "owner=$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
 
       - name: Download all release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-assets
           merge-multiple: true
@@ -464,12 +464,12 @@ jobs:
           cat SHA256SUMS.txt
 
       - name: Attest build provenance for release artifacts
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: "release-assets/*"
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: PlaneFS ${{ steps.meta.outputs.tag }}
@@ -521,14 +521,14 @@ jobs:
         run: echo "tag=${{ inputs.tag || github.ref_name }}" >> "$GITHUB_OUTPUT"
 
       - name: Download built telegram-bot-api archives
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: telegram-bot-api-*
           path: release-assets
           merge-multiple: true
 
       - name: Attest build provenance for telegram-bot-api archives
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: "release-assets/*"
 
@@ -570,7 +570,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ inputs.macos_only && inputs.tag || github.ref }}
 
@@ -611,7 +611,7 @@ jobs:
           tar -C dist-stage -czf "dist-out/${ARCHIVE_BASE}.tar.gz" "${ARCHIVE_BASE}"
 
       - name: Attest build provenance for macOS archive
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: "dist-out/*"
 
