@@ -1,5 +1,5 @@
 import * as React from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { RegistrationMode, SystemStatusDTO } from "@planefs/contracts";
 import {
   ActivityIcon,
@@ -15,6 +15,7 @@ import {
   SearchIcon,
   ServerIcon,
   ShieldAlertIcon,
+  ShieldCheckIcon,
   Trash2Icon,
   UserCheckIcon,
   UserCogIcon,
@@ -36,6 +37,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { CodeBlock } from "@/components/ui/code-block";
+import { DataPagination } from "@/components/ui/data-pagination";
 import {
   Dialog,
   DialogContent,
@@ -82,6 +84,8 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { useDebouncedValue } from "@/hooks/use-debounced-value";
+import { usePaginationState } from "@/hooks/use-pagination-state";
 import { api, type AuditLogRowDTO, type ProcessorNodeDTO, type TenantQuotaDTO } from "@/lib/api";
 import { authClient } from "@/lib/auth-client";
 import { cacheTierLabels, deploymentProfileLabel, formatBytes, formatDate, formatRelativeTime } from "@/lib/format";
@@ -106,20 +110,55 @@ interface AdminViewProps {
 export function AdminView({ isAdmin, currentUserId, status }: AdminViewProps) {
   const queryClient = useQueryClient();
 
+  // Pagination & server-side search state for every admin list
+  const [userSearch, setUserSearch] = React.useState("");
+  const debouncedUserSearch = useDebouncedValue(userSearch, 250);
+  const {
+    page: usersPage,
+    pageSize: usersPageSize,
+    setPage: setUsersPage,
+    setPageSize: setUsersPageSize,
+  } = usePaginationState(debouncedUserSearch, 15);
+
+  const [invPage, setInvPage] = React.useState(1);
+  const [invPageSize, setInvPageSize] = React.useState(10);
+
+  const [quotaPage, setQuotaPage] = React.useState(1);
+  const [quotaPageSize, setQuotaPageSize] = React.useState(10);
+
+  const [nodesPage, setNodesPage] = React.useState(1);
+  const [nodesPageSize, setNodesPageSize] = React.useState(15);
+
+  // Audit log filters, pagination & detail
+  const [auditSearch, setAuditSearch] = React.useState("");
+  const debouncedAuditSearch = useDebouncedValue(auditSearch, 250);
+  const [auditStatusFilter, setAuditStatusFilter] = React.useState("all");
+  const {
+    page: auditPage,
+    pageSize: auditPageSize,
+    setPage: setAuditPage,
+    setPageSize: setAuditPageSize,
+  } = usePaginationState(`${auditStatusFilter}:${debouncedAuditSearch}`, 25);
+  const [inspectLog, setInspectLog] = React.useState<AuditLogRowDTO | null>(null);
+  const [verifyingChain, setVerifyingChain] = React.useState(false);
+
   const usersQuery = useQuery({
-    queryKey: ["admin-users"],
+    queryKey: ["admin-users", debouncedUserSearch, usersPage, usersPageSize],
     enabled: isAdmin,
-    queryFn: async () => {
-      const res = await authClient.admin.listUsers({ query: { limit: 100 } });
-      if (res.error) throw new Error(res.error.message || "Failed to list users");
-      return ((res.data as { users?: AdminUserRow[] } | null)?.users ?? []) as AdminUserRow[];
-    },
+    placeholderData: keepPreviousData,
+    queryFn: () =>
+      api.listAdminUsers({
+        search: debouncedUserSearch.trim() || undefined,
+        page: usersPage,
+        pageSize: usersPageSize,
+      }),
   });
 
   const invitationsQuery = useQuery({
-    queryKey: ["admin-invitations"],
+    queryKey: ["admin-invitations", invPage, invPageSize],
     enabled: isAdmin,
-    queryFn: () => api.listInvitations(),
+    placeholderData: keepPreviousData,
+    queryFn: () => api.listInvitations({ page: invPage, pageSize: invPageSize }),
   });
 
   const settingsQuery = useQuery({
@@ -129,21 +168,30 @@ export function AdminView({ isAdmin, currentUserId, status }: AdminViewProps) {
   });
 
   const quotasQuery = useQuery({
-    queryKey: ["admin-quotas"],
+    queryKey: ["admin-quotas", quotaPage, quotaPageSize],
     enabled: isAdmin,
-    queryFn: () => api.listQuotas(),
+    placeholderData: keepPreviousData,
+    queryFn: () => api.listQuotas({ page: quotaPage, pageSize: quotaPageSize }),
   });
 
   const nodesQuery = useQuery({
-    queryKey: ["admin-processor-nodes"],
+    queryKey: ["admin-processor-nodes", nodesPage, nodesPageSize],
     enabled: isAdmin,
-    queryFn: () => api.listProcessorNodes(),
+    placeholderData: keepPreviousData,
+    queryFn: () => api.listProcessorNodes({ page: nodesPage, pageSize: nodesPageSize }),
   });
 
   const auditQuery = useQuery({
-    queryKey: ["admin-audit-logs"],
+    queryKey: ["admin-audit-logs", debouncedAuditSearch, auditStatusFilter, auditPage, auditPageSize],
     enabled: isAdmin,
-    queryFn: () => api.listAuditLogs(150),
+    placeholderData: keepPreviousData,
+    queryFn: () =>
+      api.listAuditLogs({
+        page: auditPage,
+        pageSize: auditPageSize,
+        status: auditStatusFilter,
+        search: debouncedAuditSearch.trim() || undefined,
+      }),
   });
 
   // Ban / Unban & Destructive Confirmations state
@@ -215,24 +263,25 @@ export function AdminView({ isAdmin, currentUserId, status }: AdminViewProps) {
   const [addingNode, setAddingNode] = React.useState(false);
   const [probingNodeId, setProbingNodeId] = React.useState<string | null>(null);
 
-  // Audit log filters & detail
-  const [auditSearch, setAuditSearch] = React.useState("");
-  const [auditStatusFilter, setAuditStatusFilter] = React.useState("all");
-  const [inspectLog, setInspectLog] = React.useState<AuditLogRowDTO | null>(null);
-
-  const filteredLogs = React.useMemo(() => {
-    const rows = auditQuery.data?.logs ?? [];
-    const q = auditSearch.trim().toLowerCase();
-    return rows.filter((r) => {
-      if (auditStatusFilter !== "all" && r.status !== auditStatusFilter) return false;
-      if (!q) return true;
-      return (
-        r.action.toLowerCase().includes(q) ||
-        (r.actorEmail || "").toLowerCase().includes(q) ||
-        r.target.toLowerCase().includes(q)
-      );
-    });
-  }, [auditQuery.data, auditSearch, auditStatusFilter]);
+  const handleVerifyAuditChain = async () => {
+    setVerifyingChain(true);
+    try {
+      const res = await api.verifyAuditChain(250);
+      if (res.ok) {
+        toast.success(
+          `Audit chain intact (${res.signedEntries} ${res.signatureAlgorithm} signed · ${res.totalChecked} checked)`,
+        );
+      } else {
+        toast.error(
+          `Audit chain violation: ${res.brokenLinks} broken link(s), ${res.invalidSignatures} invalid signature(s)`,
+        );
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to verify audit chain");
+    } finally {
+      setVerifyingChain(false);
+    }
+  };
 
   if (!isAdmin) {
     return (
@@ -481,10 +530,16 @@ export function AdminView({ isAdmin, currentUserId, status }: AdminViewProps) {
     }
   };
 
-  const users = usersQuery.data ?? [];
+  const users = usersQuery.data?.users ?? [];
+  const usersPagination = usersQuery.data?.pagination;
   const invitations = invitationsQuery.data?.invitations ?? [];
+  const invitationsPagination = invitationsQuery.data?.pagination;
   const quotas = quotasQuery.data?.quotas ?? [];
+  const quotasPagination = quotasQuery.data?.pagination;
   const nodes = nodesQuery.data?.nodes ?? [];
+  const nodesPagination = nodesQuery.data?.pagination;
+  const auditLogs = auditQuery.data?.logs ?? [];
+  const auditPagination = auditQuery.data?.pagination;
   const jwksUrl = nodesQuery.data?.jwksUrl || `${window.location.origin}/_planefs/api/auth/jwks`;
 
   const capabilitiesList = cacheLabels.isSelfHosted
@@ -523,10 +578,16 @@ export function AdminView({ isAdmin, currentUserId, status }: AdminViewProps) {
 
       <Tabs defaultValue="users">
         <TabsList className="flex-wrap">
-          <TabsTrigger value="users">Users &amp; Invitations ({users.length})</TabsTrigger>
+          <TabsTrigger value="users">
+            Users &amp; Invitations ({usersPagination?.total ?? users.length})
+          </TabsTrigger>
           <TabsTrigger value="deployment">{cacheLabels.tabLabel}</TabsTrigger>
-          <TabsTrigger value="nodes">Processor Nodes ({nodes.length})</TabsTrigger>
-          <TabsTrigger value="audit">Audit Logs</TabsTrigger>
+          <TabsTrigger value="nodes">
+            Processor Nodes ({nodesPagination?.total ?? nodes.length})
+          </TabsTrigger>
+          <TabsTrigger value="audit">
+            Audit Logs{auditPagination ? ` (${auditPagination.total.toLocaleString()})` : ""}
+          </TabsTrigger>
         </TabsList>
 
         {/* USERS & INVITATIONS TAB */}
@@ -540,10 +601,22 @@ export function AdminView({ isAdmin, currentUserId, status }: AdminViewProps) {
                     Banning a user immediately suspends their personal S3 access keys and Management REST tokens.
                   </CardDescription>
                 </div>
-                <Button variant="outline" size="sm" onClick={() => void usersQuery.refetch()}>
-                  <RefreshCwIcon className="size-3.5" />
-                  Refresh
-                </Button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <InputGroup className="w-56">
+                    <InputGroupAddon>
+                      <SearchIcon className="size-3.5" />
+                    </InputGroupAddon>
+                    <InputGroupInput
+                      placeholder="Search name or email..."
+                      value={userSearch}
+                      onChange={(e) => setUserSearch(e.target.value)}
+                    />
+                  </InputGroup>
+                  <Button variant="outline" size="sm" onClick={() => void usersQuery.refetch()}>
+                    <RefreshCwIcon className={usersQuery.isFetching ? "size-3.5 animate-spin" : "size-3.5"} />
+                    Refresh
+                  </Button>
+                </div>
               </div>
             </CardHeader>
             <Table>
@@ -677,6 +750,22 @@ export function AdminView({ isAdmin, currentUserId, status }: AdminViewProps) {
                 )}
               </TableBody>
             </Table>
+            {usersPagination && (
+              <DataPagination
+                page={usersPagination.page}
+                pageSize={usersPagination.pageSize}
+                total={usersPagination.total}
+                totalPages={usersPagination.totalPages}
+                pageSizeOptions={[10, 15, 25, 50]}
+                itemLabel="users"
+                isFetching={usersQuery.isFetching}
+                onPageChange={setUsersPage}
+                onPageSizeChange={(sz) => {
+                  setUsersPageSize(sz);
+                  setUsersPage(1);
+                }}
+              />
+            )}
           </Card>
 
           <div className="grid gap-4 lg:grid-cols-2">
@@ -743,6 +832,22 @@ export function AdminView({ isAdmin, currentUserId, status }: AdminViewProps) {
                   )}
                 </TableBody>
               </Table>
+              {invitationsPagination && (
+                <DataPagination
+                  compact
+                  page={invitationsPagination.page}
+                  pageSize={invitationsPagination.pageSize}
+                  total={invitationsPagination.total}
+                  totalPages={invitationsPagination.totalPages}
+                  itemLabel="invitations"
+                  isFetching={invitationsQuery.isFetching}
+                  onPageChange={setInvPage}
+                  onPageSizeChange={(sz) => {
+                    setInvPageSize(sz);
+                    setInvPage(1);
+                  }}
+                />
+              )}
             </Card>
 
             {/* Tenant Quotas */}
@@ -792,6 +897,22 @@ export function AdminView({ isAdmin, currentUserId, status }: AdminViewProps) {
                   )}
                 </TableBody>
               </Table>
+              {quotasPagination && (
+                <DataPagination
+                  compact
+                  page={quotasPagination.page}
+                  pageSize={quotasPagination.pageSize}
+                  total={quotasPagination.total}
+                  totalPages={quotasPagination.totalPages}
+                  itemLabel="quotas"
+                  isFetching={quotasQuery.isFetching}
+                  onPageChange={setQuotaPage}
+                  onPageSizeChange={(sz) => {
+                    setQuotaPageSize(sz);
+                    setQuotaPage(1);
+                  }}
+                />
+              )}
             </Card>
           </div>
         </TabsContent>
@@ -1127,6 +1248,22 @@ export function AdminView({ isAdmin, currentUserId, status }: AdminViewProps) {
                 )}
               </TableBody>
             </Table>
+            {nodesPagination && (
+              <DataPagination
+                page={nodesPagination.page}
+                pageSize={nodesPagination.pageSize}
+                total={nodesPagination.total}
+                totalPages={nodesPagination.totalPages}
+                pageSizeOptions={[10, 15, 25, 50]}
+                itemLabel="nodes"
+                isFetching={nodesQuery.isFetching}
+                onPageChange={setNodesPage}
+                onPageSizeChange={(sz) => {
+                  setNodesPageSize(sz);
+                  setNodesPage(1);
+                }}
+              />
+            )}
           </Card>
 
           <CodeBlock
@@ -1162,10 +1299,21 @@ export function AdminView({ isAdmin, currentUserId, status }: AdminViewProps) {
                 </SelectContent>
               </Select>
             </div>
-            <Button variant="outline" size="sm" onClick={() => void auditQuery.refetch()}>
-              <RefreshCwIcon className="size-3.5" />
-              Refresh
-            </Button>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={verifyingChain}
+                onClick={() => void handleVerifyAuditChain()}
+              >
+                {verifyingChain ? <Spinner className="size-3.5" /> : <ShieldCheckIcon className="size-3.5 text-emerald-500" />}
+                Verify Chain
+              </Button>
+              <Button variant="outline" size="sm" onClick={() => void auditQuery.refetch()}>
+                <RefreshCwIcon className={auditQuery.isFetching ? "size-3.5 animate-spin" : "size-3.5"} />
+                Refresh
+              </Button>
+            </div>
           </div>
 
           <Card className="overflow-hidden py-0">
@@ -1192,14 +1340,14 @@ export function AdminView({ isAdmin, currentUserId, status }: AdminViewProps) {
                       <TableCell className="text-right"><Skeleton className="ml-auto h-6 w-6 rounded-md" /></TableCell>
                     </TableRow>
                   ))
-                ) : filteredLogs.length === 0 ? (
+                ) : auditLogs.length === 0 ? (
                   <TableRow>
                     <TableCell colSpan={6} className="py-8 text-center text-xs text-muted-foreground">
                       No audit logs match the current filter.
                     </TableCell>
                   </TableRow>
                 ) : (
-                  filteredLogs.map((log) => (
+                  auditLogs.map((log) => (
                     <TableRow key={log.id}>
                       <TableCell className="text-xs text-muted-foreground tabular-nums">
                         {formatRelativeTime(log.createdAt)}
@@ -1237,6 +1385,22 @@ export function AdminView({ isAdmin, currentUserId, status }: AdminViewProps) {
                 )}
               </TableBody>
             </Table>
+            {auditPagination && (
+              <DataPagination
+                page={auditPagination.page}
+                pageSize={auditPagination.pageSize}
+                total={auditPagination.total}
+                totalPages={auditPagination.totalPages}
+                pageSizeOptions={[15, 25, 50, 100]}
+                itemLabel="audit logs"
+                isFetching={auditQuery.isFetching}
+                onPageChange={setAuditPage}
+                onPageSizeChange={(sz) => {
+                  setAuditPageSize(sz);
+                  setAuditPage(1);
+                }}
+              />
+            )}
           </Card>
         </TabsContent>
       </Tabs>

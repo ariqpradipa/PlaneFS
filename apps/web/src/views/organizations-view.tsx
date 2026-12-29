@@ -1,10 +1,11 @@
 import * as React from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import { planefsRoles, planefsStatement, type PlanefsOrgRole } from "@planefs/contracts/permissions";
 import {
   Building2Icon,
   CheckIcon,
   PlusIcon,
+  SearchIcon,
   ShieldCheckIcon,
   Trash2Icon,
   UserPlusIcon,
@@ -25,6 +26,7 @@ import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { DataPagination } from "@/components/ui/data-pagination";
 import {
   Dialog,
   DialogContent,
@@ -43,6 +45,7 @@ import {
 } from "@/components/ui/empty";
 import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
 import {
   Select,
   SelectContent,
@@ -61,6 +64,9 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { useDebouncedValue } from "@/hooks/use-debounced-value";
+import { usePaginationState } from "@/hooks/use-pagination-state";
+import { api } from "@/lib/api";
 import { authClient } from "@/lib/auth-client";
 
 const ROLE_LIST: PlanefsOrgRole[] = ["owner", "admin", "uploader", "readonly"];
@@ -93,6 +99,31 @@ export function OrganizationsView() {
   const [removeMemberTarget, setRemoveMemberTarget] = React.useState<{ id: string; label: string } | null>(null);
   const [cancelInviteTarget, setCancelInviteTarget] = React.useState<{ id: string; email: string } | null>(null);
   const [removeTeamTarget, setRemoveTeamTarget] = React.useState<{ id: string; name: string } | null>(null);
+
+  // Server-side pagination for Workspace Members
+  const [memberSearch, setMemberSearch] = React.useState("");
+  const debouncedMemberSearch = useDebouncedValue(memberSearch, 250);
+  const {
+    page: memberPage,
+    pageSize: memberPageSize,
+    setPage: setMemberPage,
+    setPageSize: setMemberPageSize,
+  } = usePaginationState(`${activeOrg?.id ?? ""}:${debouncedMemberSearch}`, 15);
+
+  const membersQuery = useQuery({
+    queryKey: ["workspace-members", activeOrg?.id, debouncedMemberSearch, memberPage, memberPageSize],
+    enabled: Boolean(activeOrg?.id),
+    placeholderData: keepPreviousData,
+    queryFn: () =>
+      api.listWorkspaceMembers(activeOrg!.id, {
+        search: debouncedMemberSearch.trim() || undefined,
+        page: memberPage,
+        pageSize: memberPageSize,
+      }),
+  });
+
+  const paginatedMembers = membersQuery.data?.members ?? [];
+  const membersPagination = membersQuery.data?.pagination;
 
   const teamsQuery = useQuery({
     queryKey: ["org-teams", activeOrg?.id],
@@ -189,6 +220,7 @@ export function OrganizationsView() {
         return;
       }
       activeOrgHook.refetch();
+      await queryClient.invalidateQueries({ queryKey: ["workspace-members", activeOrg.id] });
       toast.success("Member role updated");
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Role update failed");
@@ -207,6 +239,7 @@ export function OrganizationsView() {
         return;
       }
       activeOrgHook.refetch();
+      await queryClient.invalidateQueries({ queryKey: ["workspace-members", activeOrg.id] });
       toast.success("Member removed");
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Remove failed");
@@ -360,7 +393,7 @@ export function OrganizationsView() {
         <Tabs defaultValue="members">
           <TabsList>
             <TabsTrigger value="members">
-              Members ({activeOrg.members?.length ?? 0})
+              Members ({membersPagination?.total ?? activeOrg.members?.length ?? 0})
             </TabsTrigger>
             <TabsTrigger value="teams">
               Teams ({teamsQuery.data?.length ?? 0})
@@ -370,8 +403,17 @@ export function OrganizationsView() {
 
           {/* MEMBERS & INVITATIONS */}
           <TabsContent value="members" className="mt-4 space-y-4">
-            <div className="flex items-center justify-between">
-              <div className="text-sm font-medium">{activeOrg.name} Members</div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <InputGroup className="max-w-xs">
+                <InputGroupAddon>
+                  <SearchIcon className="size-3.5" />
+                </InputGroupAddon>
+                <InputGroupInput
+                  placeholder="Search members by name or email..."
+                  value={memberSearch}
+                  onChange={(e) => setMemberSearch(e.target.value)}
+                />
+              </InputGroup>
               <Button size="sm" onClick={() => setInviteOpen(true)}>
                 <UserPlusIcon className="size-4" />
                 Invite Member
@@ -388,57 +430,89 @@ export function OrganizationsView() {
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {(activeOrg.members ?? []).map((m) => (
-                    <TableRow key={m.id}>
-                      <TableCell>
-                        <div className="flex items-center gap-2.5">
-                          <Avatar size="sm">
-                            <AvatarFallback className="text-[11px]">
-                              {(m.user?.name || m.user?.email || "M").slice(0, 2).toUpperCase()}
-                            </AvatarFallback>
-                          </Avatar>
-                          <div>
-                            <div className="text-sm font-medium">{m.user?.name || "Member"}</div>
-                            <div className="text-xs text-muted-foreground">{m.user?.email}</div>
-                          </div>
-                        </div>
-                      </TableCell>
-                      <TableCell>
-                        <Select
-                          value={m.role}
-                          onValueChange={(v) => v && void handleUpdateRole(m.id, v as PlanefsOrgRole)}
-                        >
-                          <SelectTrigger size="sm" className="w-36 capitalize">
-                            <SelectValue />
-                          </SelectTrigger>
-                          <SelectContent>
-                            {ROLE_LIST.map((r) => (
-                              <SelectItem key={r} value={r} className="capitalize">
-                                {r}
-                              </SelectItem>
-                            ))}
-                          </SelectContent>
-                        </Select>
-                      </TableCell>
-                      <TableCell className="text-right">
-                        <Button
-                          variant="ghost"
-                          size="icon-xs"
-                          onClick={() =>
-                            setRemoveMemberTarget({
-                              id: m.id,
-                              label: m.user?.email || m.user?.name || "this member",
-                            })
-                          }
-                          aria-label="Remove member"
-                        >
-                          <Trash2Icon className="size-3.5 text-destructive" />
-                        </Button>
+                  {membersQuery.isLoading ? (
+                    Array.from({ length: 3 }).map((_, i) => (
+                      <TableRow key={i}>
+                        <TableCell><Skeleton className="h-4 w-44" /></TableCell>
+                        <TableCell><Skeleton className="h-7 w-28" /></TableCell>
+                        <TableCell className="text-right"><Skeleton className="ml-auto h-6 w-6" /></TableCell>
+                      </TableRow>
+                    ))
+                  ) : paginatedMembers.length === 0 ? (
+                    <TableRow>
+                      <TableCell colSpan={3} className="py-8 text-center text-xs text-muted-foreground">
+                        {memberSearch ? "No members match your search." : "No members in this organization."}
                       </TableCell>
                     </TableRow>
-                  ))}
+                  ) : (
+                    paginatedMembers.map((m) => (
+                      <TableRow key={m.id}>
+                        <TableCell>
+                          <div className="flex items-center gap-2.5">
+                            <Avatar size="sm">
+                              <AvatarFallback className="text-[11px]">
+                                {(m.name || m.email || "M").slice(0, 2).toUpperCase()}
+                              </AvatarFallback>
+                            </Avatar>
+                            <div>
+                              <div className="text-sm font-medium">{m.name || "Member"}</div>
+                              <div className="text-xs text-muted-foreground">{m.email}</div>
+                            </div>
+                          </div>
+                        </TableCell>
+                        <TableCell>
+                          <Select
+                            value={m.role}
+                            onValueChange={(v) => v && void handleUpdateRole(m.id, v as PlanefsOrgRole)}
+                          >
+                            <SelectTrigger size="sm" className="w-36 capitalize">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              {ROLE_LIST.map((r) => (
+                                <SelectItem key={r} value={r} className="capitalize">
+                                  {r}
+                                </SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        </TableCell>
+                        <TableCell className="text-right">
+                          <Button
+                            variant="ghost"
+                            size="icon-xs"
+                            onClick={() =>
+                              setRemoveMemberTarget({
+                                id: m.id,
+                                label: m.email || m.name || "this member",
+                              })
+                            }
+                            aria-label="Remove member"
+                          >
+                            <Trash2Icon className="size-3.5 text-destructive" />
+                          </Button>
+                        </TableCell>
+                      </TableRow>
+                    ))
+                  )}
                 </TableBody>
               </Table>
+              {membersPagination && (
+                <DataPagination
+                  page={membersPagination.page}
+                  pageSize={membersPagination.pageSize}
+                  total={membersPagination.total}
+                  totalPages={membersPagination.totalPages}
+                  pageSizeOptions={[10, 15, 25, 50]}
+                  itemLabel="members"
+                  isFetching={membersQuery.isFetching}
+                  onPageChange={setMemberPage}
+                  onPageSizeChange={(sz) => {
+                    setMemberPageSize(sz);
+                    setMemberPage(1);
+                  }}
+                />
+              )}
             </Card>
 
             {(activeOrg.invitations?.length ?? 0) > 0 && (

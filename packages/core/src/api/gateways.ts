@@ -29,6 +29,7 @@ import {
   type IscsiSnapshotDTO,
   MIN_ISCSI_LUN_SIZE_BYTES,
   type NfsExportDTO,
+  type PaginationMetaDTO,
   type SystemStatusDTO,
   type UpdateGatewayCredentialInput,
   updateGatewayCredentialSchema,
@@ -37,7 +38,7 @@ import {
   type UpdateNfsExportInput,
   updateNfsExportSchema,
 } from "@planefs/contracts";
-import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import {
   canManageWorkspace,
   canReadWorkspace,
@@ -49,10 +50,12 @@ import {
 import { randomBytes, randomHex, sha256Hex } from "../crypto/hash.js";
 import { computeNtHashHex } from "../crypto/ntlm.js";
 import { decryptSecretString, encryptSecretString, normalizeMasterKey } from "../crypto/pfenc.js";
+import { sqlContainsInsensitive } from "../db/prefix-match.js";
 import * as schema from "../db/schema.sqlite.js";
 import { appendSignedAuditLog } from "../security/hardening.js";
 import type { PlanefsStorageEngine } from "../storage/engine.js";
 import { ControlPlaneError } from "./control-plane.js";
+import { buildPaginationMeta } from "./pagination.js";
 
 export interface GatewayControlPlaneDeps {
   db: any;
@@ -450,42 +453,60 @@ function assertGatewayRowAccess(
   }
 }
 
+function buildScopedWhereClause(table: any, principal: ResolvedPrincipal): SQL | undefined {
+  if (principal.tokenPolicy?.organizationId) {
+    return and(eq(table.ownerType, "organization"), eq(table.organizationId, principal.tokenPolicy.organizationId));
+  }
+  if (principal.activeOrganizationId) {
+    return and(eq(table.ownerType, "organization"), eq(table.organizationId, principal.activeOrganizationId));
+  }
+  if (isInstanceAdmin(principal)) {
+    return undefined;
+  }
+  const personalCond = and(eq(table.ownerType, "user"), eq(table.userId, principal.userId));
+  const orgIds = principal.memberships.map((m) => m.organizationId);
+  if (orgIds.length === 0) return personalCond;
+  return or(personalCond, and(eq(table.ownerType, "organization"), inArray(table.organizationId, orgIds)));
+}
+
+async function queryScopedRowsPaginated<T>(
+  db: any,
+  table: any,
+  principal: ResolvedPrincipal,
+  orderCol: any,
+  extraConds: SQL[],
+  page: number,
+  pageSize: number,
+): Promise<{ rows: T[]; pagination: PaginationMetaDTO }> {
+  const scopeCond = buildScopedWhereClause(table, principal);
+  const allConds = [...(scopeCond ? [scopeCond] : []), ...extraConds];
+  const whereClause = allConds.length > 0 ? and(...allConds) : undefined;
+  const safePage = Math.max(1, page);
+  const safeSize = Math.min(200, Math.max(1, pageSize));
+  const offset = (safePage - 1) * safeSize;
+
+  const [countRow] = whereClause
+    ? await db.select({ total: sql<number>`COUNT(*)` }).from(table).where(whereClause)
+    : await db.select({ total: sql<number>`COUNT(*)` }).from(table);
+  const total = Number(countRow?.total ?? 0);
+
+  const rows: T[] = whereClause
+    ? await db.select().from(table).where(whereClause).orderBy(desc(orderCol)).limit(safeSize).offset(offset)
+    : await db.select().from(table).orderBy(desc(orderCol)).limit(safeSize).offset(offset);
+
+  return { rows, pagination: buildPaginationMeta(total, safePage, safeSize) };
+}
+
 async function queryScopedRows<T extends { ownerType: string; userId: string; organizationId: string | null }>(
   db: any,
   table: any,
   principal: ResolvedPrincipal,
   orderCol: any,
 ): Promise<T[]> {
-  if (principal.tokenPolicy?.organizationId) {
-    return await db
-      .select()
-      .from(table)
-      .where(and(eq(table.ownerType, "organization"), eq(table.organizationId, principal.tokenPolicy.organizationId)))
-      .orderBy(desc(orderCol));
-  }
-  if (principal.activeOrganizationId) {
-    return await db
-      .select()
-      .from(table)
-      .where(and(eq(table.ownerType, "organization"), eq(table.organizationId, principal.activeOrganizationId)))
-      .orderBy(desc(orderCol));
-  }
-  if (isInstanceAdmin(principal)) {
-    return await db.select().from(table).orderBy(desc(orderCol));
-  }
-  const personal: T[] = await db
-    .select()
-    .from(table)
-    .where(and(eq(table.ownerType, "user"), eq(table.userId, principal.userId)))
-    .orderBy(desc(orderCol));
-  const orgIds = principal.memberships.map((m) => m.organizationId);
-  if (orgIds.length === 0) return personal;
-  const orgRows: T[] = await db
-    .select()
-    .from(table)
-    .where(and(eq(table.ownerType, "organization"), inArray(table.organizationId, orgIds)))
-    .orderBy(desc(orderCol));
-  return [...personal, ...orgRows];
+  const scopeCond = buildScopedWhereClause(table, principal);
+  return scopeCond
+    ? await db.select().from(table).where(scopeCond).orderBy(desc(orderCol))
+    : await db.select().from(table).orderBy(desc(orderCol));
 }
 
 // ============================================================================
@@ -623,27 +644,50 @@ export async function getGatewaySummary(
 // 2. GATEWAY CREDENTIALS (SMB3 NT-Hash, iSCSI Mutual CHAP, NFS mTLS)
 // ============================================================================
 
+export async function listGatewayCredentialsPaginated(
+  deps: GatewayControlPlaneDeps,
+  principal: ResolvedPrincipal,
+  opts?: { kind?: GatewayCredentialKind; includeRevoked?: boolean; search?: string; page?: number; pageSize?: number },
+): Promise<{ credentials: GatewayCredentialDTO[]; pagination: PaginationMetaDTO }> {
+  if (!hasPermission(principal, "gateway:read")) {
+    throw new ControlPlaneError("Forbidden: missing 'gateway:read' permission", 403, "FORBIDDEN");
+  }
+  const extraConds: SQL[] = [];
+  if (!opts?.includeRevoked) {
+    extraConds.push(isNull(schema.gatewayCredentials.revokedAt));
+  }
+  if (opts?.kind) {
+    extraConds.push(eq(schema.gatewayCredentials.kind, opts.kind));
+  }
+  const q = (opts?.search ?? "").trim();
+  if (q) {
+    extraConds.push(
+      or(
+        sqlContainsInsensitive(schema.gatewayCredentials.username, q),
+        sqlContainsInsensitive(schema.gatewayCredentials.label, q),
+        sqlContainsInsensitive(schema.gatewayCredentials.bucket, q),
+      )!,
+    );
+  }
+  const { rows, pagination } = await queryScopedRowsPaginated<typeof schema.gatewayCredentials.$inferSelect>(
+    deps.db,
+    schema.gatewayCredentials,
+    principal,
+    schema.gatewayCredentials.createdAt,
+    extraConds,
+    opts?.page ?? 1,
+    opts?.pageSize ?? 50,
+  );
+  return { credentials: rows.map(mapCredentialRow), pagination };
+}
+
 export async function listGatewayCredentials(
   deps: GatewayControlPlaneDeps,
   principal: ResolvedPrincipal,
   opts?: { kind?: GatewayCredentialKind; includeRevoked?: boolean },
 ): Promise<GatewayCredentialDTO[]> {
-  if (!hasPermission(principal, "gateway:read")) {
-    throw new ControlPlaneError("Forbidden: missing 'gateway:read' permission", 403, "FORBIDDEN");
-  }
-  let rows = await queryScopedRows<typeof schema.gatewayCredentials.$inferSelect>(
-    deps.db,
-    schema.gatewayCredentials,
-    principal,
-    schema.gatewayCredentials.createdAt,
-  );
-  if (!opts?.includeRevoked) {
-    rows = rows.filter((r) => !r.revokedAt);
-  }
-  if (opts?.kind) {
-    rows = rows.filter((r) => r.kind === opts.kind);
-  }
-  return rows.map(mapCredentialRow);
+  const { credentials } = await listGatewayCredentialsPaginated(deps, principal, { ...opts, page: 1, pageSize: 200 });
+  return credentials;
 }
 
 export async function createGatewayCredential(
@@ -999,20 +1043,43 @@ export async function getGatewaySyncBundle(
 // 4. NFS EXPORTS CRUD
 // ============================================================================
 
-export async function listNfsExports(
+export async function listNfsExportsPaginated(
   deps: GatewayControlPlaneDeps,
   principal: ResolvedPrincipal,
-): Promise<NfsExportDTO[]> {
+  opts?: { search?: string; page?: number; pageSize?: number },
+): Promise<{ exports: NfsExportDTO[]; pagination: PaginationMetaDTO }> {
   if (!hasPermission(principal, "gateway:read")) {
     throw new ControlPlaneError("Forbidden: missing 'gateway:read' permission", 403, "FORBIDDEN");
   }
-  const rows = await queryScopedRows<typeof schema.nfsExports.$inferSelect>(
+  const extraConds: SQL[] = [];
+  const q = (opts?.search ?? "").trim();
+  if (q) {
+    extraConds.push(
+      or(
+        sqlContainsInsensitive(schema.nfsExports.name, q),
+        sqlContainsInsensitive(schema.nfsExports.exportPath, q),
+        sqlContainsInsensitive(schema.nfsExports.bucket, q),
+      )!,
+    );
+  }
+  const { rows, pagination } = await queryScopedRowsPaginated<typeof schema.nfsExports.$inferSelect>(
     deps.db,
     schema.nfsExports,
     principal,
     schema.nfsExports.createdAt,
+    extraConds,
+    opts?.page ?? 1,
+    opts?.pageSize ?? 50,
   );
-  return rows.map(mapNfsExportRow);
+  return { exports: rows.map(mapNfsExportRow), pagination };
+}
+
+export async function listNfsExports(
+  deps: GatewayControlPlaneDeps,
+  principal: ResolvedPrincipal,
+): Promise<NfsExportDTO[]> {
+  const { exports } = await listNfsExportsPaginated(deps, principal, { page: 1, pageSize: 200 });
+  return exports;
 }
 
 export async function createNfsExport(
@@ -1161,20 +1228,43 @@ export async function deleteNfsExport(
 // 5. iSCSI LUNs, O(1) CoW SNAPSHOTS & EXCLUSIVE SINGLE-WRITER LEASES
 // ============================================================================
 
-export async function listIscsiLuns(
+export async function listIscsiLunsPaginated(
   deps: GatewayControlPlaneDeps,
   principal: ResolvedPrincipal,
-): Promise<IscsiLunDTO[]> {
+  opts?: { search?: string; page?: number; pageSize?: number },
+): Promise<{ luns: IscsiLunDTO[]; pagination: PaginationMetaDTO }> {
   if (!hasPermission(principal, "gateway:read")) {
     throw new ControlPlaneError("Forbidden: missing 'gateway:read' permission", 403, "FORBIDDEN");
   }
-  const rows = await queryScopedRows<typeof schema.iscsiLuns.$inferSelect>(
+  const extraConds: SQL[] = [];
+  const q = (opts?.search ?? "").trim();
+  if (q) {
+    extraConds.push(
+      or(
+        sqlContainsInsensitive(schema.iscsiLuns.name, q),
+        sqlContainsInsensitive(schema.iscsiLuns.iqn, q),
+        sqlContainsInsensitive(schema.iscsiLuns.bucket, q),
+      )!,
+    );
+  }
+  const { rows, pagination } = await queryScopedRowsPaginated<typeof schema.iscsiLuns.$inferSelect>(
     deps.db,
     schema.iscsiLuns,
     principal,
     schema.iscsiLuns.createdAt,
+    extraConds,
+    opts?.page ?? 1,
+    opts?.pageSize ?? 50,
   );
-  return rows.map(mapIscsiLunRow);
+  return { luns: rows.map(mapIscsiLunRow), pagination };
+}
+
+export async function listIscsiLuns(
+  deps: GatewayControlPlaneDeps,
+  principal: ResolvedPrincipal,
+): Promise<IscsiLunDTO[]> {
+  const { luns } = await listIscsiLunsPaginated(deps, principal, { page: 1, pageSize: 200 });
+  return luns;
 }
 
 export async function createIscsiLun(
@@ -1373,21 +1463,43 @@ export async function deleteIscsiLun(
   return { ok: true, id: existing.id };
 }
 
-export async function listIscsiSnapshots(
+export async function listIscsiSnapshotsPaginated(
   deps: GatewayControlPlaneDeps,
   principal: ResolvedPrincipal,
   lunId: string,
-): Promise<IscsiSnapshotDTO[]> {
+  opts?: { page?: number; pageSize?: number },
+): Promise<{ snapshots: IscsiSnapshotDTO[]; pagination: PaginationMetaDTO }> {
   const [lun] = await deps.db.select().from(schema.iscsiLuns).where(eq(schema.iscsiLuns.id, lunId)).limit(1);
   if (!lun) throw new ControlPlaneError("iSCSI LUN not found", 404, "NOT_FOUND");
   assertGatewayRowAccess(principal, lun, "read");
+
+  const page = Math.max(1, opts?.page ?? 1);
+  const pageSize = Math.min(200, Math.max(1, opts?.pageSize ?? 50));
+  const offset = (page - 1) * pageSize;
+
+  const [countRow] = await deps.db
+    .select({ total: sql<number>`COUNT(*)` })
+    .from(schema.iscsiSnapshots)
+    .where(eq(schema.iscsiSnapshots.lunId, lun.id));
+  const total = Number(countRow?.total ?? 0);
 
   const rows = await deps.db
     .select()
     .from(schema.iscsiSnapshots)
     .where(eq(schema.iscsiSnapshots.lunId, lun.id))
-    .orderBy(desc(schema.iscsiSnapshots.generation), desc(schema.iscsiSnapshots.createdAt));
-  return rows.map(mapIscsiSnapshotRow);
+    .orderBy(desc(schema.iscsiSnapshots.generation), desc(schema.iscsiSnapshots.createdAt))
+    .limit(pageSize)
+    .offset(offset);
+  return { snapshots: rows.map(mapIscsiSnapshotRow), pagination: buildPaginationMeta(total, page, pageSize) };
+}
+
+export async function listIscsiSnapshots(
+  deps: GatewayControlPlaneDeps,
+  principal: ResolvedPrincipal,
+  lunId: string,
+): Promise<IscsiSnapshotDTO[]> {
+  const { snapshots } = await listIscsiSnapshotsPaginated(deps, principal, lunId, { page: 1, pageSize: 200 });
+  return snapshots;
 }
 
 /**

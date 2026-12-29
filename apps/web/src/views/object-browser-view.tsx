@@ -1,5 +1,5 @@
 import * as React from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeftIcon,
   CheckCircle2Icon,
@@ -55,6 +55,9 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
 import { CodeBlock } from "@/components/ui/code-block";
+import { DataPagination } from "@/components/ui/data-pagination";
+import { useDebouncedValue } from "@/hooks/use-debounced-value";
+import { usePaginationState } from "@/hooks/use-pagination-state";
 import {
   Dialog,
   DialogContent,
@@ -159,6 +162,11 @@ export function ObjectBrowserView({ bucket, status }: ObjectBrowserViewProps) {
 
   const [prefix, setPrefix] = React.useState("");
   const [search, setSearch] = React.useState("");
+  const debouncedSearch = useDebouncedValue(search, 250);
+  const { page, pageSize, setPage, setPageSize } = usePaginationState(
+    `${bucket}:${prefix}:${debouncedSearch}`,
+    50,
+  );
   const [viewMode, setViewMode] = React.useState<"list" | "grid">("list");
   const [showDropzone, setShowDropzone] = React.useState(false);
   const [selectedKeys, setSelectedKeys] = React.useState<Set<string>>(new Set());
@@ -205,9 +213,17 @@ export function ObjectBrowserView({ bucket, status }: ObjectBrowserViewProps) {
   const [sharing, setSharing] = React.useState(false);
 
   const objectsQuery = useQuery({
-    queryKey: ["objects", bucket, prefix, search],
-    queryFn: () => api.listObjects(bucket, { prefix: prefix || undefined, search: search.trim() || undefined }),
+    queryKey: ["objects", bucket, prefix, debouncedSearch, page, pageSize],
+    placeholderData: keepPreviousData,
+    queryFn: () =>
+      api.listObjects(bucket, {
+        prefix: prefix || undefined,
+        search: debouncedSearch.trim() || undefined,
+        page,
+        pageSize,
+      }),
   });
+  const objectsPagination = objectsQuery.data?.pagination;
 
   const detailQuery = useQuery({
     queryKey: ["object-detail", bucket, inspectTarget?.key, inspectTarget?.versionId],
@@ -827,8 +843,29 @@ export function ObjectBrowserView({ bucket, status }: ObjectBrowserViewProps) {
               })}
             </TableBody>
           </Table>
+          {objectsPagination && (
+            <DataPagination
+              page={objectsPagination.page}
+              pageSize={objectsPagination.pageSize}
+              total={objectsPagination.total}
+              totalPages={objectsPagination.totalPages}
+              pageSizeOptions={[25, 50, 100, 200]}
+              itemLabel="entries"
+              isFetching={objectsQuery.isFetching}
+              onPageChange={(next) => {
+                setPage(next);
+                setSelectedKeys(new Set());
+              }}
+              onPageSizeChange={(sz) => {
+                setPageSize(sz);
+                setPage(1);
+                setSelectedKeys(new Set());
+              }}
+            />
+          )}
         </Card>
       ) : (
+        <div className="space-y-4">
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
           {folders.map((folder) => (
             <Card
@@ -924,6 +961,30 @@ export function ObjectBrowserView({ bucket, status }: ObjectBrowserViewProps) {
               </Card>
             );
           })}
+        </div>
+        {objectsPagination && objectsPagination.total > 0 && (
+          <Card className="overflow-hidden py-0">
+            <DataPagination
+              className="border-t-0"
+              page={objectsPagination.page}
+              pageSize={objectsPagination.pageSize}
+              total={objectsPagination.total}
+              totalPages={objectsPagination.totalPages}
+              pageSizeOptions={[25, 50, 100, 200]}
+              itemLabel="entries"
+              isFetching={objectsQuery.isFetching}
+              onPageChange={(next) => {
+                setPage(next);
+                setSelectedKeys(new Set());
+              }}
+              onPageSizeChange={(sz) => {
+                setPageSize(sz);
+                setPage(1);
+                setSelectedKeys(new Set());
+              }}
+            />
+          </Card>
+        )}
         </div>
       )}
 

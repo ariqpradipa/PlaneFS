@@ -11,6 +11,7 @@ import type {
   NfsSquashMode,
   ObjectDetailDTO,
   OverviewMetricsDTO,
+  PaginationMetaDTO,
   RegistrationMode,
   S3KeyScopeRule,
   ScopedTokenDTO,
@@ -114,6 +115,9 @@ export interface ObjectListResponseDTO {
   prefix: string;
   folders: Array<{ prefix: string; name: string }>;
   objects: ObjectListEntryDTO[];
+  totalFolders?: number;
+  totalObjects?: number;
+  pagination: PaginationMetaDTO;
 }
 
 export interface ObjectVerifyResultDTO {
@@ -293,12 +297,21 @@ export const api = {
   getSystemStatus: () => request<SystemStatusDTO>("/system/status"),
 
   // Scoped MCP & Management API Tokens
-  listScopedTokens: (params?: { kind?: "mcp" | "api"; organizationId?: string }) => {
+  listScopedTokens: (params?: {
+    kind?: "mcp" | "api";
+    organizationId?: string;
+    search?: string;
+    page?: number;
+    pageSize?: number;
+  }) => {
     const qs = new URLSearchParams();
     if (params?.kind) qs.set("kind", params.kind);
     if (params?.organizationId) qs.set("organizationId", params.organizationId);
+    if (params?.search) qs.set("search", params.search);
+    if (params?.page) qs.set("page", String(params.page));
+    if (params?.pageSize) qs.set("pageSize", String(params.pageSize));
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
-    return request<{ tokens: ScopedTokenDTO[] }>(`/tokens${suffix}`);
+    return request<{ tokens: ScopedTokenDTO[]; pagination: PaginationMetaDTO }>(`/tokens${suffix}`);
   },
   createScopedToken: (payload: {
     name: string;
@@ -330,11 +343,36 @@ export const api = {
     }),
 
   // Workspaces & Admin Users (Management API)
-  listWorkspaces: () => request<{ workspaces: WorkspaceSummaryDTO[] }>("/workspaces"),
-  listWorkspaceMembers: (orgId: string) =>
-    request<{ members: WorkspaceMemberDTO[]; invitations: unknown[] }>(`/workspaces/${encodeURIComponent(orgId)}/members`),
-  listAdminUsers: (search?: string) =>
-    request<{ users: AdminUserDTO[] }>(`/admin/users${search ? `?search=${encodeURIComponent(search)}` : ""}`),
+  listWorkspaces: (params?: { search?: string; page?: number; pageSize?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.search) qs.set("search", params.search);
+    if (params?.page) qs.set("page", String(params.page));
+    if (params?.pageSize) qs.set("pageSize", String(params.pageSize));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request<{ workspaces: WorkspaceSummaryDTO[]; pagination: PaginationMetaDTO }>(`/workspaces${suffix}`);
+  },
+  listWorkspaceMembers: (
+    orgId: string,
+    params?: { search?: string; page?: number; pageSize?: number },
+  ) => {
+    const qs = new URLSearchParams();
+    if (params?.search) qs.set("search", params.search);
+    if (params?.page) qs.set("page", String(params.page));
+    if (params?.pageSize) qs.set("pageSize", String(params.pageSize));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request<{ members: WorkspaceMemberDTO[]; invitations: unknown[]; pagination: PaginationMetaDTO }>(
+      `/workspaces/${encodeURIComponent(orgId)}/members${suffix}`,
+    );
+  },
+  listAdminUsers: (params?: string | { search?: string; page?: number; pageSize?: number }) => {
+    const opts = typeof params === "string" ? { search: params } : (params ?? {});
+    const qs = new URLSearchParams();
+    if (opts.search) qs.set("search", opts.search);
+    if (opts.page) qs.set("page", String(opts.page));
+    if (opts.pageSize) qs.set("pageSize", String(opts.pageSize));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request<{ users: AdminUserDTO[]; pagination: PaginationMetaDTO }>(`/admin/users${suffix}`);
+  },
   setAdminUserRole: (userId: string, role: "admin" | "user") =>
     request<{ ok: boolean; userId: string; role: "admin" | "user" }>(
       `/admin/users/${encodeURIComponent(userId)}/role`,
@@ -365,7 +403,14 @@ export const api = {
   getOverview: () => request<OverviewMetricsDTO>("/overview"),
 
   // Buckets
-  listBuckets: () => request<{ buckets: BucketSummaryDTO[] }>("/buckets"),
+  listBuckets: (params?: { search?: string; page?: number; pageSize?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.search) qs.set("search", params.search);
+    if (params?.page) qs.set("page", String(params.page));
+    if (params?.pageSize) qs.set("pageSize", String(params.pageSize));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request<{ buckets: BucketSummaryDTO[]; pagination: PaginationMetaDTO }>(`/buckets${suffix}`);
+  },
   createBucket: (payload: {
     name: string;
     ownerType?: "user" | "organization";
@@ -408,10 +453,15 @@ export const api = {
     }),
 
   // Objects
-  listObjects: (bucket: string, params?: { prefix?: string; search?: string }) => {
+  listObjects: (
+    bucket: string,
+    params?: { prefix?: string; search?: string; page?: number; pageSize?: number },
+  ) => {
     const qs = new URLSearchParams();
     if (params?.prefix) qs.set("prefix", params.prefix);
     if (params?.search) qs.set("search", params.search);
+    if (params?.page) qs.set("page", String(params.page));
+    if (params?.pageSize) qs.set("pageSize", String(params.pageSize));
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
     return request<ObjectListResponseDTO>(`/buckets/${encodeURIComponent(bucket)}/objects${suffix}`);
   },
@@ -588,9 +638,25 @@ export const api = {
     }>("/telegram/snapshot", {
       method: "POST",
     }),
+  listTelegramSnapshots: (params?: { page?: number; pageSize?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.page) qs.set("page", String(params.page));
+    if (params?.pageSize) qs.set("pageSize", String(params.pageSize));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request<{ snapshots: ManifestSnapshotDTO[]; pagination: PaginationMetaDTO }>(
+      `/telegram/snapshots${suffix}`,
+    );
+  },
 
   // S3 Access Keys
-  listS3Keys: () => request<{ keys: S3AccessKeyDTO[] }>("/s3-keys"),
+  listS3Keys: (params?: { search?: string; page?: number; pageSize?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.search) qs.set("search", params.search);
+    if (params?.page) qs.set("page", String(params.page));
+    if (params?.pageSize) qs.set("pageSize", String(params.pageSize));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request<{ keys: S3AccessKeyDTO[]; pagination: PaginationMetaDTO }>(`/s3-keys${suffix}`);
+  },
   createS3Key: (payload: {
     label: string;
     ownerType?: "user" | "organization";
@@ -619,7 +685,16 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify(payload),
     }),
-  listInvitations: () => request<{ invitations: SystemInvitationDTO[] }>("/admin/invitations"),
+  listInvitations: (params?: { search?: string; page?: number; pageSize?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.search) qs.set("search", params.search);
+    if (params?.page) qs.set("page", String(params.page));
+    if (params?.pageSize) qs.set("pageSize", String(params.pageSize));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request<{ invitations: SystemInvitationDTO[]; pagination: PaginationMetaDTO }>(
+      `/admin/invitations${suffix}`,
+    );
+  },
   createInvitation: (payload: { email: string; role?: "user" | "admin"; expiresDays?: number }) =>
     request<{ id: string; email: string }>("/admin/invitations", {
       method: "POST",
@@ -629,7 +704,14 @@ export const api = {
     request<{ ok: boolean }>(`/admin/invitations/${encodeURIComponent(id)}`, {
       method: "DELETE",
     }),
-  listQuotas: () => request<{ quotas: TenantQuotaDTO[] }>("/admin/quotas"),
+  listQuotas: (params?: { search?: string; page?: number; pageSize?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.search) qs.set("search", params.search);
+    if (params?.page) qs.set("page", String(params.page));
+    if (params?.pageSize) qs.set("pageSize", String(params.pageSize));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request<{ quotas: TenantQuotaDTO[]; pagination: PaginationMetaDTO }>(`/admin/quotas${suffix}`);
+  },
   updateQuota: (payload: {
     ownerType: "user" | "organization";
     ownerId: string;
@@ -642,8 +724,16 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(payload),
     }),
-  listProcessorNodes: () =>
-    request<{ nodes: ProcessorNodeDTO[]; jwksUrl: string }>("/admin/processor-nodes"),
+  listProcessorNodes: (params?: { search?: string; page?: number; pageSize?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.search) qs.set("search", params.search);
+    if (params?.page) qs.set("page", String(params.page));
+    if (params?.pageSize) qs.set("pageSize", String(params.pageSize));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request<{ nodes: ProcessorNodeDTO[]; jwksUrl: string; pagination: PaginationMetaDTO }>(
+      `/admin/processor-nodes${suffix}`,
+    );
+  },
   addProcessorNode: (payload: {
     name: string;
     kind: "vps" | "cloudflare-container" | "local-bot-api" | "docker-sidecar";
@@ -678,8 +768,21 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ forceImmediate }),
     }),
-  listAuditLogs: (limit = 150) =>
-    request<{ logs: AuditLogRowDTO[] }>(`/admin/audit-logs?limit=${limit}`),
+  listAuditLogs: (
+    params?:
+      | number
+      | { page?: number; pageSize?: number; status?: string; search?: string; action?: string },
+  ) => {
+    const opts = typeof params === "number" ? { pageSize: params } : (params ?? {});
+    const qs = new URLSearchParams();
+    if (opts.page) qs.set("page", String(opts.page));
+    if (opts.pageSize) qs.set("pageSize", String(opts.pageSize));
+    if (opts.status && opts.status !== "all") qs.set("status", opts.status);
+    if (opts.search) qs.set("search", opts.search);
+    if (opts.action) qs.set("action", opts.action);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request<{ logs: AuditLogRowDTO[]; pagination: PaginationMetaDTO }>(`/admin/audit-logs${suffix}`);
+  },
   exportMetadata: () => request<Record<string, unknown>>("/admin/export-meta"),
   verifyAuditChain: (limit = 200) =>
     request<{
@@ -700,12 +803,32 @@ export const api = {
   // Protocol Gateways (FUSE, WebDAV, NFSv3 + TLS, SMB 3.1.1, iSCSI Block LUNs)
   getGatewaySummary: () => request<GatewaySummaryDTO>("/gateways/summary"),
 
-  listGatewayCredentials: (kind?: GatewayCredentialKind, includeRevoked = false) => {
+  listGatewayCredentials: (
+    params?:
+      | GatewayCredentialKind
+      | {
+          kind?: GatewayCredentialKind;
+          includeRevoked?: boolean;
+          search?: string;
+          page?: number;
+          pageSize?: number;
+        },
+    includeRevoked = false,
+  ) => {
+    const opts =
+      typeof params === "string"
+        ? { kind: params, includeRevoked }
+        : (params ?? { includeRevoked });
     const qs = new URLSearchParams();
-    if (kind) qs.set("kind", kind);
-    if (includeRevoked) qs.set("includeRevoked", "true");
+    if (opts.kind) qs.set("kind", opts.kind);
+    if (opts.includeRevoked) qs.set("includeRevoked", "true");
+    if (opts.search) qs.set("search", opts.search);
+    if (opts.page) qs.set("page", String(opts.page));
+    if (opts.pageSize) qs.set("pageSize", String(opts.pageSize));
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
-    return request<{ credentials: GatewayCredentialDTO[] }>(`/gateways/credentials${suffix}`);
+    return request<{ credentials: GatewayCredentialDTO[]; pagination: PaginationMetaDTO }>(
+      `/gateways/credentials${suffix}`,
+    );
   },
   createGatewayCredential: (payload: {
     kind: GatewayCredentialKind;
@@ -747,7 +870,14 @@ export const api = {
       method: "DELETE",
     }),
 
-  listNfsExports: () => request<{ exports: NfsExportDTO[] }>("/gateways/nfs/exports"),
+  listNfsExports: (params?: { search?: string; page?: number; pageSize?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.search) qs.set("search", params.search);
+    if (params?.page) qs.set("page", String(params.page));
+    if (params?.pageSize) qs.set("pageSize", String(params.pageSize));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request<{ exports: NfsExportDTO[]; pagination: PaginationMetaDTO }>(`/gateways/nfs/exports${suffix}`);
+  },
   createNfsExport: (payload: {
     name: string;
     exportPath: string;
@@ -789,7 +919,14 @@ export const api = {
       method: "DELETE",
     }),
 
-  listIscsiLuns: () => request<{ luns: IscsiLunDTO[] }>("/gateways/iscsi/luns"),
+  listIscsiLuns: (params?: { search?: string; page?: number; pageSize?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.search) qs.set("search", params.search);
+    if (params?.page) qs.set("page", String(params.page));
+    if (params?.pageSize) qs.set("pageSize", String(params.pageSize));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request<{ luns: IscsiLunDTO[]; pagination: PaginationMetaDTO }>(`/gateways/iscsi/luns${suffix}`);
+  },
   createIscsiLun: (payload: {
     name: string;
     iqn?: string;
@@ -834,8 +971,15 @@ export const api = {
       method: "DELETE",
     }),
 
-  listIscsiSnapshots: (lunId: string) =>
-    request<{ snapshots: IscsiSnapshotDTO[] }>(`/gateways/iscsi/luns/${encodeURIComponent(lunId)}/snapshots`),
+  listIscsiSnapshots: (lunId: string, params?: { page?: number; pageSize?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.page) qs.set("page", String(params.page));
+    if (params?.pageSize) qs.set("pageSize", String(params.pageSize));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request<{ snapshots: IscsiSnapshotDTO[]; pagination: PaginationMetaDTO }>(
+      `/gateways/iscsi/luns/${encodeURIComponent(lunId)}/snapshots${suffix}`,
+    );
+  },
   createIscsiSnapshot: (lunId: string, name?: string) =>
     request<{ snapshot: IscsiSnapshotDTO; lunGeneration: number }>(
       `/gateways/iscsi/luns/${encodeURIComponent(lunId)}/snapshots`,

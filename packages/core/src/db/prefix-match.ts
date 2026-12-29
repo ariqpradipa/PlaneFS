@@ -21,3 +21,12 @@ export function sqlPrefixMatch(column: unknown, prefix: string): SQL {
     sql`substr(${column}, 1, ${codePointLen}) = ${prefix}`,
   )!;
 }
+
+/**
+ * Portable case-insensitive substring matcher (`LOWER(COALESCE(col, '')) LIKE '%term%' ESCAPE '!'`).
+ * Safely escapes `!`, `%`, and `_` across SQLite, Cloudflare D1, and PostgreSQL.
+ */
+export function sqlContainsInsensitive(column: unknown, term: string): SQL {
+  const escaped = term.toLowerCase().replace(/[!%_]/g, "!$&");
+  return sql`LOWER(COALESCE(${column}, '')) LIKE ${`%${escaped}%`} ESCAPE '!'`;
+}

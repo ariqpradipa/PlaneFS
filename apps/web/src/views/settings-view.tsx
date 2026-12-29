@@ -31,6 +31,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { CodeBlock } from "@/components/ui/code-block";
+import { DataPagination } from "@/components/ui/data-pagination";
 import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { InputOTP, InputOTPGroup, InputOTPSeparator, InputOTPSlot } from "@/components/ui/input-otp";
@@ -81,6 +82,8 @@ export function SettingsView({ user, currentSessionId, onSessionRefresh }: Setti
   const [deletePasskeyTarget, setDeletePasskeyTarget] = React.useState<{ id: string; name: string } | null>(null);
   const [revokeSessionTarget, setRevokeSessionTarget] = React.useState<{ token: string; label: string } | null>(null);
   const [revokeOthersOpen, setRevokeOthersOpen] = React.useState(false);
+  const [sessionPage, setSessionPage] = React.useState(1);
+  const [sessionPageSize, setSessionPageSize] = React.useState(10);
 
   // 2FA TOTP
   const [tfaPassword, setTfaPassword] = React.useState("");
@@ -656,7 +659,9 @@ export function SettingsView({ user, currentSessionId, onSessionRefresh }: Setti
                     </TableRow>
                   ))
                 ) : (
-                  (sessionsQuery.data ?? []).map((sess) => {
+                  (sessionsQuery.data ?? [])
+                    .slice((sessionPage - 1) * sessionPageSize, sessionPage * sessionPageSize)
+                    .map((sess) => {
                     const isCurrent = sess.id === currentSessionId;
                     return (
                       <TableRow key={sess.id}>
@@ -701,6 +706,22 @@ export function SettingsView({ user, currentSessionId, onSessionRefresh }: Setti
                 )}
               </TableBody>
             </Table>
+            {(sessionsQuery.data?.length ?? 0) > 0 && (
+              <DataPagination
+                page={sessionPage}
+                pageSize={sessionPageSize}
+                total={sessionsQuery.data?.length ?? 0}
+                totalPages={Math.max(1, Math.ceil((sessionsQuery.data?.length ?? 0) / sessionPageSize))}
+                pageSizeOptions={[10, 25, 50]}
+                itemLabel="sessions"
+                isFetching={sessionsQuery.isFetching}
+                onPageChange={setSessionPage}
+                onPageSizeChange={(sz) => {
+                  setSessionPageSize(sz);
+                  setSessionPage(1);
+                }}
+              />
+            )}
           </Card>
         </TabsContent>
 

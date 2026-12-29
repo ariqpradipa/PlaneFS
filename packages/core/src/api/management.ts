@@ -21,7 +21,7 @@ import {
   parseStoredCorsRules,
   updateSystemSettingsSchema,
 } from "@planefs/contracts";
-import { and, asc, desc, eq, gte, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import { Hono } from "hono";
 import type { PlanefsAuth } from "../auth/create-auth.js";
 import {
@@ -47,7 +47,7 @@ import {
   unwrapKeyBytes,
   wrapKeyBytes,
 } from "../crypto/pfenc.js";
-import { sqlPrefixMatch } from "../db/prefix-match.js";
+import { sqlContainsInsensitive, sqlPrefixMatch } from "../db/prefix-match.js";
 import * as schema from "../db/schema.sqlite.js";
 import { generatePresignedUrl } from "../s3/sigv4.js";
 import {
@@ -70,11 +70,11 @@ import {
   createWorkspace,
   getOrCreateTenantSignerKey,
   getWorkspaceDetail,
-  listAdminUsers,
-  listScopedAuditLogs,
-  listScopedTokens,
-  listWorkspaceMembers,
-  listWorkspaces,
+  listAdminUsersPaginated,
+  listScopedAuditLogsPaginated,
+  listScopedTokensPaginated,
+  listWorkspaceMembersPaginated,
+  listWorkspacesPaginated,
   patchObjectRangesZeroCopy,
   readObjectInline,
   removeWorkspaceMember,
@@ -98,15 +98,16 @@ import {
   getGatewaySummary,
   getGatewaySyncBundle,
   handleIscsiLease,
-  listGatewayCredentials,
-  listIscsiLuns,
-  listIscsiSnapshots,
-  listNfsExports,
+  listGatewayCredentialsPaginated,
+  listIscsiLunsPaginated,
+  listIscsiSnapshotsPaginated,
+  listNfsExportsPaginated,
   revokeGatewayCredential,
   updateGatewayCredential,
   updateIscsiLun,
   updateNfsExport,
 } from "./gateways.js";
+import { buildPaginationMeta, paginateArray, parsePaginationParams } from "./pagination.js";
 
 export interface LiveTelemetryBucketPoint {
   bucket: string;
@@ -473,8 +474,16 @@ export function createManagementApi(deps: ManagementApiDeps) {
     const kindParam = c.req.query("kind");
     const kind = kindParam === "mcp" || kindParam === "api" ? kindParam : undefined;
     const orgId = c.req.query("organizationId") || undefined;
-    const tokens = await listScopedTokens(cpDeps, principal, { kind, organizationId: orgId });
-    return c.json({ tokens });
+    const search = c.req.query("search") || undefined;
+    const pg = parsePaginationParams((k) => c.req.query(k), { defaultPageSize: 100, maxPageSize: 200 });
+    const res = await listScopedTokensPaginated(cpDeps, principal, {
+      kind,
+      organizationId: orgId,
+      search,
+      page: pg.page,
+      pageSize: pg.pageSize,
+    });
+    return c.json(res);
   });
 
   api.post("/tokens", async (c) => {
@@ -511,8 +520,13 @@ export function createManagementApi(deps: ManagementApiDeps) {
   api.get("/admin/users", async (c) => {
     const principal = await requireAuth(c.req.raw, true);
     if (!principal) return c.json({ error: "Unauthorized" }, 401);
-    const users = await listAdminUsers(cpDeps, principal, c.req.query("search") ?? undefined);
-    return c.json({ users });
+    const pg = parsePaginationParams((k) => c.req.query(k), { defaultPageSize: 100, maxPageSize: 200 });
+    const res = await listAdminUsersPaginated(cpDeps, principal, {
+      search: c.req.query("search") ?? undefined,
+      page: pg.page,
+      pageSize: pg.pageSize,
+    });
+    return c.json(res);
   });
 
   api.patch("/admin/users/:id/role", async (c) => {
@@ -541,7 +555,14 @@ export function createManagementApi(deps: ManagementApiDeps) {
   api.get("/workspaces", async (c) => {
     const principal = await requireAuth(c.req.raw);
     if (!principal) return c.json({ error: "Unauthorized" }, 401);
-    return c.json({ workspaces: await listWorkspaces(cpDeps, principal) });
+    const pg = parsePaginationParams((k) => c.req.query(k), { defaultPageSize: 100, maxPageSize: 200 });
+    return c.json(
+      await listWorkspacesPaginated(cpDeps, principal, {
+        search: c.req.query("search") ?? undefined,
+        page: pg.page,
+        pageSize: pg.pageSize,
+      }),
+    );
   });
 
   api.post("/workspaces", async (c) => {
@@ -562,7 +583,14 @@ export function createManagementApi(deps: ManagementApiDeps) {
   api.get("/workspaces/:orgId/members", async (c) => {
     const principal = await requireAuth(c.req.raw);
     if (!principal) return c.json({ error: "Unauthorized" }, 401);
-    return c.json(await listWorkspaceMembers(cpDeps, principal, c.req.param("orgId")));
+    const pg = parsePaginationParams((k) => c.req.query(k), { defaultPageSize: 100, maxPageSize: 200 });
+    return c.json(
+      await listWorkspaceMembersPaginated(cpDeps, principal, c.req.param("orgId"), {
+        search: c.req.query("search") ?? undefined,
+        page: pg.page,
+        pageSize: pg.pageSize,
+      }),
+    );
   });
 
   api.post("/workspaces/:orgId/members", async (c) => {
@@ -596,12 +624,18 @@ export function createManagementApi(deps: ManagementApiDeps) {
   api.get("/workspaces/:orgId/audit-logs", async (c) => {
     const principal = await requireAuth(c.req.raw);
     if (!principal) return c.json({ error: "Unauthorized" }, 401);
-    const limit = Math.min(200, Math.max(1, Number(c.req.query("limit") ?? "100")));
-    const logs = await listScopedAuditLogs(cpDeps, principal, {
+    const pg = parsePaginationParams((k) => c.req.query(k), { defaultPageSize: 50, maxPageSize: 200 });
+    const rawStatus = c.req.query("status");
+    const status = rawStatus === "ok" || rawStatus === "warn" || rawStatus === "error" ? rawStatus : undefined;
+    const res = await listScopedAuditLogsPaginated(cpDeps, principal, {
       organizationId: c.req.param("orgId"),
-      limit,
+      status,
+      action: c.req.query("action") ?? undefined,
+      search: c.req.query("search") ?? undefined,
+      page: pg.page,
+      pageSize: pg.pageSize,
     });
-    return c.json({ logs });
+    return c.json(res);
   });
 
   // ==========================================================================
@@ -1089,7 +1123,10 @@ export function createManagementApi(deps: ManagementApiDeps) {
     if (!principal) return c.json({ error: "Unauthorized" }, 401);
     if (!hasPermission(principal, "buckets:read")) return c.json({ error: "Forbidden: missing buckets:read" }, 403);
 
-    const rows =
+    const search = (c.req.query("search") ?? "").trim().toLowerCase();
+    const pg = parsePaginationParams((k) => c.req.query(k), { defaultPageSize: 100, maxPageSize: 200 });
+
+    const allRows =
       principal.activeOrganizationId || principal.tokenPolicy?.organizationId
         ? await listAuthorizedBuckets(db, principal)
         : isInstanceAdmin(principal)
@@ -1104,34 +1141,63 @@ export function createManagementApi(deps: ManagementApiDeps) {
                 .orderBy(asc(schema.buckets.name))
             : await listAuthorizedBuckets(db, principal);
 
-    const enriched = [];
-    for (const b of rows) {
-      const [stats] = await db
-        .select({
-          objectCount: sql<number>`COUNT(*)`,
-          totalBytes: sql<number>`COALESCE(SUM(${schema.objectVersions.size}), 0)`,
-        })
-        .from(schema.objectVersions)
-        .where(
-          and(
-            eq(schema.objectVersions.bucketId, b.id),
-            eq(schema.objectVersions.isLatest, true),
-            eq(schema.objectVersions.isDeleteMarker, false),
-          ),
-        );
-      const [r2] = await db
-        .select({ cachedBytes: sql<number>`COALESCE(SUM(${schema.r2CacheEntries.sizeBytes}), 0)` })
-        .from(schema.r2CacheEntries)
-        .where(eq(schema.r2CacheEntries.bucketId, b.id));
+    const filteredRows = search
+      ? allRows.filter((b: any) => String(b.name ?? "").toLowerCase().includes(search))
+      : allRows;
 
-      enriched.push({
-        ...b,
-        objectCount: Number(stats?.objectCount ?? 0),
-        totalBytes: Number(stats?.totalBytes ?? 0),
-        r2CachedBytes: Number(r2?.cachedBytes ?? 0),
-      });
+    const { items: pageRows, pagination } = paginateArray(filteredRows, pg.page, pg.pageSize);
+    const pageBucketIds = pageRows.map((b: any) => b.id);
+
+    const objStatsMap = new Map<string, { objectCount: number; totalBytes: number }>();
+    const r2StatsMap = new Map<string, number>();
+
+    if (pageBucketIds.length > 0) {
+      const [objRows, r2Rows] = await Promise.all([
+        db
+          .select({
+            bucketId: schema.objectVersions.bucketId,
+            objectCount: sql<number>`COUNT(*)`,
+            totalBytes: sql<number>`COALESCE(SUM(${schema.objectVersions.size}), 0)`,
+          })
+          .from(schema.objectVersions)
+          .where(
+            and(
+              inArray(schema.objectVersions.bucketId, pageBucketIds),
+              eq(schema.objectVersions.isLatest, true),
+              eq(schema.objectVersions.isDeleteMarker, false),
+            ),
+          )
+          .groupBy(schema.objectVersions.bucketId),
+        db
+          .select({
+            bucketId: schema.r2CacheEntries.bucketId,
+            cachedBytes: sql<number>`COALESCE(SUM(${schema.r2CacheEntries.sizeBytes}), 0)`,
+          })
+          .from(schema.r2CacheEntries)
+          .where(inArray(schema.r2CacheEntries.bucketId, pageBucketIds))
+          .groupBy(schema.r2CacheEntries.bucketId),
+      ]);
+      for (const s of objRows) {
+        objStatsMap.set(s.bucketId, {
+          objectCount: Number(s.objectCount ?? 0),
+          totalBytes: Number(s.totalBytes ?? 0),
+        });
+      }
+      for (const r of r2Rows) {
+        if (r.bucketId) r2StatsMap.set(r.bucketId, Number(r.cachedBytes ?? 0));
+      }
     }
-    return c.json({ buckets: enriched });
+
+    const enriched = pageRows.map((b: any) => {
+      const stats = objStatsMap.get(b.id);
+      return {
+        ...b,
+        objectCount: stats?.objectCount ?? 0,
+        totalBytes: stats?.totalBytes ?? 0,
+        r2CachedBytes: r2StatsMap.get(b.id) ?? 0,
+      };
+    });
+    return c.json({ buckets: enriched, pagination });
   });
 
   api.post("/buckets", async (c) => {
@@ -1291,55 +1357,118 @@ export function createManagementApi(deps: ManagementApiDeps) {
 
     const prefix = c.req.query("prefix") ?? "";
     const delimiter = c.req.query("delimiter") ?? "/";
-    const search = (c.req.query("search") ?? "").toLowerCase();
+    const search = (c.req.query("search") ?? "").trim();
+    const pg = parsePaginationParams((k) => c.req.query(k), { defaultPageSize: 200, maxPageSize: 500 });
 
+    const conds: SQL[] = [
+      eq(schema.objectVersions.bucketId, bucket.id),
+      eq(schema.objectVersions.isLatest, true),
+      eq(schema.objectVersions.isDeleteMarker, false),
+    ];
+    if (prefix) conds.push(sqlPrefixMatch(schema.objectVersions.key, prefix));
+    if (search) conds.push(sqlContainsInsensitive(schema.objectVersions.key, search));
+
+    // Project only lightweight metadata columns (never pull inline_blob binary data into listings!)
     const rows = await db
-      .select()
+      .select({
+        key: schema.objectVersions.key,
+        versionId: schema.objectVersions.versionId,
+        size: schema.objectVersions.size,
+        etag: schema.objectVersions.etag,
+        contentType: schema.objectVersions.contentType,
+        createdAt: schema.objectVersions.createdAt,
+        isInline: schema.objectVersions.isInline,
+        sseAlgorithm: schema.objectVersions.sseAlgorithm,
+      })
       .from(schema.objectVersions)
-      .where(
-        and(
-          eq(schema.objectVersions.bucketId, bucket.id),
-          eq(schema.objectVersions.isLatest, true),
-          eq(schema.objectVersions.isDeleteMarker, false),
-          ...(prefix ? [sqlPrefixMatch(schema.objectVersions.key, prefix)] : []),
-        ),
-      )
+      .where(and(...conds))
       .orderBy(asc(schema.objectVersions.key));
 
-    // Fetch hot R2 chunk hashes once for instant tier badges
-    const r2Rows = await db
-      .select({ chunkHash: schema.r2CacheEntries.chunkHash })
-      .from(schema.r2CacheEntries)
-      .where(eq(schema.r2CacheEntries.bucketId, bucket.id));
-    const hotHashes = new Set(r2Rows.map((r: any) => r.chunkHash).filter(Boolean));
-
-    const folders = new Set<string>();
-    const objects: Array<any> = [];
+    const folderSet = new Set<string>();
+    const matchedRows: typeof rows = [];
 
     for (const row of rows) {
       if (prefix && !row.key.startsWith(prefix)) continue;
       if (!isKeyPrefixAllowedByToken(principal, row.key)) continue;
-      if (search && !row.key.toLowerCase().includes(search)) continue;
       const rest = row.key.slice(prefix.length);
       if (delimiter && !search) {
         const dIdx = rest.indexOf(delimiter);
         if (dIdx >= 0) {
           const folderPrefix = prefix + rest.slice(0, dIdx + delimiter.length);
-          folders.add(folderPrefix);
+          folderSet.add(folderPrefix);
           continue;
         }
       }
       if (row.key === prefix && row.size === 0 && row.key.endsWith("/")) continue;
+      matchedRows.push(row);
+    }
 
-      const chunkLinks = row.isInline
-        ? []
-        : await db
-            .select({ chunkHash: schema.objectChunks.chunkHash })
-            .from(schema.objectChunks)
-            .where(eq(schema.objectChunks.versionId, row.versionId));
+    const sortedFolders = Array.from(folderSet)
+      .sort()
+      .map((p) => ({
+        prefix: p,
+        name: p.slice(prefix.length).replace(/\/$/, ""),
+      }));
 
-      const isHotInR2 = chunkLinks.some((cl: any) => hotHashes.has(cl.chunkHash));
-      objects.push({
+    // Deterministic pagination over combined [folders..., objects...] so every page is strictly bounded.
+    const totalEntries = sortedFolders.length + matchedRows.length;
+    const pagination = buildPaginationMeta(totalEntries, pg.page, pg.pageSize);
+    const startIdx = (pagination.page - 1) * pagination.pageSize;
+    const endIdx = startIdx + pagination.pageSize;
+
+    const pageFolders = sortedFolders.slice(
+      Math.min(startIdx, sortedFolders.length),
+      Math.min(endIdx, sortedFolders.length),
+    );
+    const objStart = Math.max(0, startIdx - sortedFolders.length);
+    const objEnd = Math.max(0, endIdx - sortedFolders.length);
+    const pageRows = matchedRows.slice(objStart, objEnd);
+
+    // Batch-fetch chunk counts and hot-cache hashes ONLY for non-inline objects on the current page (O(2) SQL queries total!)
+    const nonInlineIds = pageRows.filter((r: any) => !r.isInline).map((r: any) => r.versionId);
+    const chunkLinksByVersion = new Map<string, string[]>();
+    const hotHashes = new Set<string>();
+
+    if (nonInlineIds.length > 0) {
+      const chunkLinks = await db
+        .select({
+          versionId: schema.objectChunks.versionId,
+          chunkHash: schema.objectChunks.chunkHash,
+        })
+        .from(schema.objectChunks)
+        .where(inArray(schema.objectChunks.versionId, nonInlineIds));
+
+      const uniqueHashes = new Set<string>();
+      for (const cl of chunkLinks) {
+        let arr = chunkLinksByVersion.get(cl.versionId);
+        if (!arr) {
+          arr = [];
+          chunkLinksByVersion.set(cl.versionId, arr);
+        }
+        arr.push(cl.chunkHash);
+        uniqueHashes.add(cl.chunkHash);
+      }
+
+      if (uniqueHashes.size > 0) {
+        const hashList = Array.from(uniqueHashes);
+        // Chunk IN(...) batches to stay well within SQLite/D1 999-parameter bind limit
+        for (let i = 0; i < hashList.length; i += 400) {
+          const slice = hashList.slice(i, i + 400);
+          const r2Rows = await db
+            .select({ chunkHash: schema.r2CacheEntries.chunkHash })
+            .from(schema.r2CacheEntries)
+            .where(and(eq(schema.r2CacheEntries.bucketId, bucket.id), inArray(schema.r2CacheEntries.chunkHash, slice)));
+          for (const r of r2Rows) {
+            if (r.chunkHash) hotHashes.add(r.chunkHash);
+          }
+        }
+      }
+    }
+
+    const objects = pageRows.map((row: any) => {
+      const rest = row.key.slice(prefix.length);
+      const hashes = row.isInline ? [] : (chunkLinksByVersion.get(row.versionId) ?? []);
+      return {
         key: row.key,
         name: rest || row.key,
         versionId: row.versionId,
@@ -1348,22 +1477,20 @@ export function createManagementApi(deps: ManagementApiDeps) {
         contentType: row.contentType,
         lastModified: new Date(row.createdAt).toISOString(),
         isInline: Boolean(row.isInline),
-        isHotInR2,
-        chunkCount: row.isInline ? 0 : chunkLinks.length,
+        isHotInR2: hashes.some((h) => hotHashes.has(h)),
+        chunkCount: row.isInline ? 0 : hashes.length,
         encrypted: Boolean(row.sseAlgorithm || bucket.encryptionEnabled),
-      });
-    }
+      };
+    });
 
     return c.json({
       bucket: bucket.name,
       prefix,
-      folders: Array.from(folders)
-        .sort()
-        .map((p) => ({
-          prefix: p,
-          name: p.slice(prefix.length).replace(/\/$/, ""),
-        })),
+      folders: pageFolders,
       objects,
+      totalFolders: sortedFolders.length,
+      totalObjects: matchedRows.length,
+      pagination,
     });
   });
 
@@ -2175,6 +2302,21 @@ export function createManagementApi(deps: ManagementApiDeps) {
     return c.json(snap, 201);
   });
 
+  api.get("/telegram/snapshots", async (c) => {
+    const principal = await requireAuth(c.req.raw);
+    if (!principal) return c.json({ error: "Unauthorized" }, 401);
+    const pg = parsePaginationParams((k) => c.req.query(k), { defaultPageSize: 20, maxPageSize: 200 });
+    const [countRow] = await db.select({ total: sql<number>`COUNT(*)` }).from(schema.manifestSnapshots);
+    const total = Number(countRow?.total ?? 0);
+    const snapshots = await db
+      .select()
+      .from(schema.manifestSnapshots)
+      .orderBy(desc(schema.manifestSnapshots.createdAt))
+      .limit(pg.pageSize)
+      .offset(pg.offset);
+    return c.json({ snapshots, pagination: buildPaginationMeta(total, pg.page, pg.pageSize) });
+  });
+
   // ==========================================================================
   // 7. S3 ACCESS KEYS (Envelope-Encrypted SigV4 Keys linked to Better Auth)
   // ==========================================================================
@@ -2183,33 +2325,53 @@ export function createManagementApi(deps: ManagementApiDeps) {
     if (!principal) return c.json({ error: "Unauthorized" }, 401);
     if (!hasPermission(principal, "s3keys:read")) return c.json({ error: "Forbidden: missing s3keys:read" }, 403);
 
-    const rows = principal.activeOrganizationId
-      ? await db
-          .select()
-          .from(schema.s3AccessKeys)
-          .where(and(eq(schema.s3AccessKeys.organizationId, principal.activeOrganizationId), isNull(schema.s3AccessKeys.revokedAt)))
-          .orderBy(desc(schema.s3AccessKeys.createdAt))
-      : await db
-          .select()
-          .from(schema.s3AccessKeys)
-          .where(and(eq(schema.s3AccessKeys.userId, principal.userId), isNull(schema.s3AccessKeys.revokedAt)))
-          .orderBy(desc(schema.s3AccessKeys.createdAt));
+    const search = (c.req.query("search") ?? "").trim();
+    const pg = parsePaginationParams((k) => c.req.query(k), { defaultPageSize: 100, maxPageSize: 200 });
+
+    const conds: SQL[] = [
+      isNull(schema.s3AccessKeys.revokedAt),
+      sql`COALESCE(${schema.s3AccessKeys.label}, '') NOT LIKE '!_!_planefs!_%' ESCAPE '!'`,
+    ];
+    if (principal.activeOrganizationId) {
+      conds.push(eq(schema.s3AccessKeys.organizationId, principal.activeOrganizationId));
+    } else {
+      conds.push(eq(schema.s3AccessKeys.userId, principal.userId));
+    }
+    if (search) {
+      conds.push(
+        or(
+          sqlContainsInsensitive(schema.s3AccessKeys.label, search),
+          sqlContainsInsensitive(schema.s3AccessKeys.accessKeyId, search),
+        )!,
+      );
+    }
+
+    const whereClause = and(...conds);
+    const [countRow] = await db.select({ total: sql<number>`COUNT(*)` }).from(schema.s3AccessKeys).where(whereClause);
+    const total = Number(countRow?.total ?? 0);
+
+    const rows = await db
+      .select()
+      .from(schema.s3AccessKeys)
+      .where(whereClause)
+      .orderBy(desc(schema.s3AccessKeys.createdAt))
+      .limit(pg.pageSize)
+      .offset(pg.offset);
 
     return c.json({
-      keys: rows
-        .filter((k: any) => !String(k.label || "").startsWith("__planefs_"))
-        .map((k: any) => ({
-          accessKeyId: k.accessKeyId,
-          label: k.label,
-          ownerType: k.ownerType,
-          organizationId: k.organizationId,
-          scopes: JSON.parse(k.scopesJson || "[]"),
-          enabled: Boolean(k.enabled),
-          suspendedByBan: Boolean(k.suspendedByBan),
-          expiresAt: k.expiresAt,
-          lastUsedAt: k.lastUsedAt,
-          createdAt: k.createdAt,
-        })),
+      keys: rows.map((k: any) => ({
+        accessKeyId: k.accessKeyId,
+        label: k.label,
+        ownerType: k.ownerType,
+        organizationId: k.organizationId,
+        scopes: JSON.parse(k.scopesJson || "[]"),
+        enabled: Boolean(k.enabled),
+        suspendedByBan: Boolean(k.suspendedByBan),
+        expiresAt: k.expiresAt,
+        lastUsedAt: k.lastUsedAt,
+        createdAt: k.createdAt,
+      })),
+      pagination: buildPaginationMeta(total, pg.page, pg.pageSize),
     });
   });
 
@@ -2297,8 +2459,17 @@ export function createManagementApi(deps: ManagementApiDeps) {
         ? kindParam
         : undefined;
     const includeRevoked = c.req.query("includeRevoked") === "true";
-    const credentials = await listGatewayCredentials(gwDeps, principal, { kind, includeRevoked });
-    return c.json({ credentials });
+    const search = c.req.query("search") || undefined;
+    const pg = parsePaginationParams((k) => c.req.query(k), { defaultPageSize: 100, maxPageSize: 200 });
+    return c.json(
+      await listGatewayCredentialsPaginated(gwDeps, principal, {
+        kind,
+        includeRevoked,
+        search,
+        page: pg.page,
+        pageSize: pg.pageSize,
+      }),
+    );
   });
 
   api.post("/gateways/credentials", async (c) => {
@@ -2331,8 +2502,14 @@ export function createManagementApi(deps: ManagementApiDeps) {
   api.get("/gateways/nfs/exports", async (c) => {
     const principal = await requireAuth(c.req.raw);
     if (!principal) return c.json({ error: "Unauthorized" }, 401);
-    const exports = await listNfsExports(gwDeps, principal);
-    return c.json({ exports });
+    const pg = parsePaginationParams((k) => c.req.query(k), { defaultPageSize: 100, maxPageSize: 200 });
+    return c.json(
+      await listNfsExportsPaginated(gwDeps, principal, {
+        search: c.req.query("search") || undefined,
+        page: pg.page,
+        pageSize: pg.pageSize,
+      }),
+    );
   });
 
   api.post("/gateways/nfs/exports", async (c) => {
@@ -2359,8 +2536,14 @@ export function createManagementApi(deps: ManagementApiDeps) {
   api.get("/gateways/iscsi/luns", async (c) => {
     const principal = await requireAuth(c.req.raw);
     if (!principal) return c.json({ error: "Unauthorized" }, 401);
-    const luns = await listIscsiLuns(gwDeps, principal);
-    return c.json({ luns });
+    const pg = parsePaginationParams((k) => c.req.query(k), { defaultPageSize: 100, maxPageSize: 200 });
+    return c.json(
+      await listIscsiLunsPaginated(gwDeps, principal, {
+        search: c.req.query("search") || undefined,
+        page: pg.page,
+        pageSize: pg.pageSize,
+      }),
+    );
   });
 
   api.post("/gateways/iscsi/luns", async (c) => {
@@ -2387,8 +2570,13 @@ export function createManagementApi(deps: ManagementApiDeps) {
   api.get("/gateways/iscsi/luns/:id/snapshots", async (c) => {
     const principal = await requireAuth(c.req.raw);
     if (!principal) return c.json({ error: "Unauthorized" }, 401);
-    const snapshots = await listIscsiSnapshots(gwDeps, principal, c.req.param("id"));
-    return c.json({ snapshots });
+    const pg = parsePaginationParams((k) => c.req.query(k), { defaultPageSize: 100, maxPageSize: 200 });
+    return c.json(
+      await listIscsiSnapshotsPaginated(gwDeps, principal, c.req.param("id"), {
+        page: pg.page,
+        pageSize: pg.pageSize,
+      }),
+    );
   });
 
   api.post("/gateways/iscsi/luns/:id/snapshots", async (c) => {
@@ -2446,8 +2634,30 @@ export function createManagementApi(deps: ManagementApiDeps) {
   api.get("/admin/invitations", async (c) => {
     const principal = await requireAuth(c.req.raw);
     if (!requireAdminPerm(principal, "users:read")) return c.json({ error: "Forbidden" }, 403);
-    const rows = await db.select().from(schema.systemInvitations).orderBy(desc(schema.systemInvitations.createdAt));
-    return c.json({ invitations: rows });
+    const search = (c.req.query("search") ?? "").trim();
+    const pg = parsePaginationParams((k) => c.req.query(k), { defaultPageSize: 100, maxPageSize: 200 });
+    const whereClause = search ? sqlContainsInsensitive(schema.systemInvitations.email, search) : undefined;
+
+    const [countRow] = whereClause
+      ? await db.select({ total: sql<number>`COUNT(*)` }).from(schema.systemInvitations).where(whereClause)
+      : await db.select({ total: sql<number>`COUNT(*)` }).from(schema.systemInvitations);
+    const total = Number(countRow?.total ?? 0);
+
+    const rows = whereClause
+      ? await db
+          .select()
+          .from(schema.systemInvitations)
+          .where(whereClause)
+          .orderBy(desc(schema.systemInvitations.createdAt))
+          .limit(pg.pageSize)
+          .offset(pg.offset)
+      : await db
+          .select()
+          .from(schema.systemInvitations)
+          .orderBy(desc(schema.systemInvitations.createdAt))
+          .limit(pg.pageSize)
+          .offset(pg.offset);
+    return c.json({ invitations: rows, pagination: buildPaginationMeta(total, pg.page, pg.pageSize) });
   });
 
   api.post("/admin/invitations", async (c) => {
@@ -2478,8 +2688,35 @@ export function createManagementApi(deps: ManagementApiDeps) {
   api.get("/admin/quotas", async (c) => {
     const principal = await requireAuth(c.req.raw);
     if (!requireAdminPerm(principal, "system:read")) return c.json({ error: "Forbidden" }, 403);
-    const quotas = await db.select().from(schema.tenantQuotas);
-    return c.json({ quotas });
+    const search = (c.req.query("search") ?? "").trim();
+    const pg = parsePaginationParams((k) => c.req.query(k), { defaultPageSize: 100, maxPageSize: 200 });
+    const whereClause = search
+      ? or(
+          sqlContainsInsensitive(schema.tenantQuotas.ownerId, search),
+          sqlContainsInsensitive(schema.tenantQuotas.ownerType, search),
+        )
+      : undefined;
+
+    const [countRow] = whereClause
+      ? await db.select({ total: sql<number>`COUNT(*)` }).from(schema.tenantQuotas).where(whereClause)
+      : await db.select({ total: sql<number>`COUNT(*)` }).from(schema.tenantQuotas);
+    const total = Number(countRow?.total ?? 0);
+
+    const quotas = whereClause
+      ? await db
+          .select()
+          .from(schema.tenantQuotas)
+          .where(whereClause)
+          .orderBy(desc(schema.tenantQuotas.usedTelegramBytes))
+          .limit(pg.pageSize)
+          .offset(pg.offset)
+      : await db
+          .select()
+          .from(schema.tenantQuotas)
+          .orderBy(desc(schema.tenantQuotas.usedTelegramBytes))
+          .limit(pg.pageSize)
+          .offset(pg.offset);
+    return c.json({ quotas, pagination: buildPaginationMeta(total, pg.page, pg.pageSize) });
   });
 
   api.put("/admin/quotas", async (c) => {
@@ -2518,7 +2755,35 @@ export function createManagementApi(deps: ManagementApiDeps) {
   api.get("/admin/processor-nodes", async (c) => {
     const principal = await requireAuth(c.req.raw);
     if (!requireAdminPerm(principal, "infra:read")) return c.json({ error: "Forbidden" }, 403);
-    const rows = await db.select().from(schema.processorNodes).orderBy(asc(schema.processorNodes.priority));
+    const search = (c.req.query("search") ?? "").trim();
+    const pg = parsePaginationParams((k) => c.req.query(k), { defaultPageSize: 100, maxPageSize: 200 });
+    const whereClause = search
+      ? or(
+          sqlContainsInsensitive(schema.processorNodes.name, search),
+          sqlContainsInsensitive(schema.processorNodes.baseUrl, search),
+          sqlContainsInsensitive(schema.processorNodes.kind, search),
+        )
+      : undefined;
+
+    const [countRow] = whereClause
+      ? await db.select({ total: sql<number>`COUNT(*)` }).from(schema.processorNodes).where(whereClause)
+      : await db.select({ total: sql<number>`COUNT(*)` }).from(schema.processorNodes);
+    const total = Number(countRow?.total ?? 0);
+
+    const rows = whereClause
+      ? await db
+          .select()
+          .from(schema.processorNodes)
+          .where(whereClause)
+          .orderBy(asc(schema.processorNodes.priority))
+          .limit(pg.pageSize)
+          .offset(pg.offset)
+      : await db
+          .select()
+          .from(schema.processorNodes)
+          .orderBy(asc(schema.processorNodes.priority))
+          .limit(pg.pageSize)
+          .offset(pg.offset);
     return c.json({
       nodes: rows.map((n: any) => ({
         id: n.id,
@@ -2536,6 +2801,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
         hasCfAccessAuth: Boolean(n.encCfAccessId),
       })),
       jwksUrl: `${resolvePublicRequestOrigin(c.req.raw, deps.baseURL)}/_planefs/api/auth/jwks`,
+      pagination: buildPaginationMeta(total, pg.page, pg.pageSize),
     });
   });
 
@@ -2641,9 +2907,46 @@ export function createManagementApi(deps: ManagementApiDeps) {
   api.get("/admin/audit-logs", async (c) => {
     const principal = await requireAuth(c.req.raw);
     if (!requireAdminPerm(principal, "audit:read")) return c.json({ error: "Forbidden" }, 403);
-    const limit = Math.min(200, Math.max(1, Number(c.req.query("limit") ?? "100")));
-    const rows = await db.select().from(schema.auditLogs).orderBy(desc(schema.auditLogs.createdAt)).limit(limit);
-    return c.json({ logs: rows });
+    const pg = parsePaginationParams((k) => c.req.query(k), { defaultPageSize: 50, maxPageSize: 200 });
+    const rawStatus = c.req.query("status");
+    const status = rawStatus === "ok" || rawStatus === "warn" || rawStatus === "error" ? rawStatus : undefined;
+    const action = (c.req.query("action") ?? "").trim();
+    const search = (c.req.query("search") ?? "").trim();
+
+    const conds: SQL[] = [];
+    if (status) conds.push(eq(schema.auditLogs.status, status));
+    if (action) conds.push(sqlContainsInsensitive(schema.auditLogs.action, action));
+    if (search) {
+      conds.push(
+        or(
+          sqlContainsInsensitive(schema.auditLogs.action, search),
+          sqlContainsInsensitive(schema.auditLogs.actorEmail, search),
+          sqlContainsInsensitive(schema.auditLogs.target, search),
+        )!,
+      );
+    }
+
+    const whereClause = conds.length > 0 ? and(...conds) : undefined;
+    const [countRow] = whereClause
+      ? await db.select({ total: sql<number>`COUNT(*)` }).from(schema.auditLogs).where(whereClause)
+      : await db.select({ total: sql<number>`COUNT(*)` }).from(schema.auditLogs);
+    const total = Number(countRow?.total ?? 0);
+
+    const rows = whereClause
+      ? await db
+          .select()
+          .from(schema.auditLogs)
+          .where(whereClause)
+          .orderBy(desc(schema.auditLogs.createdAt))
+          .limit(pg.pageSize)
+          .offset(pg.offset)
+      : await db
+          .select()
+          .from(schema.auditLogs)
+          .orderBy(desc(schema.auditLogs.createdAt))
+          .limit(pg.pageSize)
+          .offset(pg.offset);
+    return c.json({ logs: rows, pagination: buildPaginationMeta(total, pg.page, pg.pageSize) });
   });
 
   api.get("/admin/audit-logs/verify", async (c) => {

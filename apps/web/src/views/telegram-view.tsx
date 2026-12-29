@@ -1,5 +1,5 @@
 import * as React from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ActivityIcon,
   BotIcon,
@@ -29,6 +29,7 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { DataPagination } from "@/components/ui/data-pagination";
 import {
   Dialog,
   DialogContent,
@@ -80,14 +81,23 @@ interface TelegramViewProps {
 
 export function TelegramView({ isAdmin }: TelegramViewProps) {
   const queryClient = useQueryClient();
+  const [snapPage, setSnapPage] = React.useState(1);
+  const [snapPageSize, setSnapPageSize] = React.useState(15);
 
   const poolsQuery = useQuery({
     queryKey: ["telegram-pools"],
     queryFn: () => api.getTelegramPools(),
   });
 
+  const snapshotsQuery = useQuery({
+    queryKey: ["telegram-snapshots", snapPage, snapPageSize],
+    placeholderData: keepPreviousData,
+    queryFn: () => api.listTelegramSnapshots({ page: snapPage, pageSize: snapPageSize }),
+  });
+
   const pools = React.useMemo(() => poolsQuery.data?.pools ?? [], [poolsQuery.data]);
-  const snapshots = poolsQuery.data?.snapshots ?? [];
+  const snapshots = snapshotsQuery.data?.snapshots ?? poolsQuery.data?.snapshots ?? [];
+  const snapshotsPagination = snapshotsQuery.data?.pagination;
   const defaultPoolId = pools[0]?.id ?? "";
   const [nowTs, setNowTs] = React.useState(() => Date.now());
 
@@ -133,6 +143,7 @@ export function TelegramView({ isAdmin }: TelegramViewProps) {
 
   const invalidate = () => {
     void queryClient.invalidateQueries({ queryKey: ["telegram-pools"] });
+    void queryClient.invalidateQueries({ queryKey: ["telegram-snapshots"] });
     void queryClient.invalidateQueries({ queryKey: ["overview"] });
   };
 
@@ -804,6 +815,22 @@ export function TelegramView({ isAdmin }: TelegramViewProps) {
                   )}
                 </TableBody>
               </Table>
+              {snapshotsPagination && (
+                <DataPagination
+                  page={snapshotsPagination.page}
+                  pageSize={snapshotsPagination.pageSize}
+                  total={snapshotsPagination.total}
+                  totalPages={snapshotsPagination.totalPages}
+                  pageSizeOptions={[10, 15, 25, 50]}
+                  itemLabel="snapshots"
+                  isFetching={snapshotsQuery.isFetching}
+                  onPageChange={setSnapPage}
+                  onPageSizeChange={(sz) => {
+                    setSnapPageSize(sz);
+                    setSnapPage(1);
+                  }}
+                />
+              )}
             </Card>
           </TabsContent>
         </Tabs>

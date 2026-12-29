@@ -1,5 +1,5 @@
 import * as React from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { AccessTier, S3KeyScopeRule, ScopedTokenDTO, SystemStatusDTO } from "@planefs/contracts";
 import {
   AlertTriangleIcon,
@@ -8,6 +8,7 @@ import {
   KeyRoundIcon,
   PlusIcon,
   RefreshCwIcon,
+  SearchIcon,
   ShieldCheckIcon,
   TerminalIcon,
   Trash2Icon,
@@ -29,6 +30,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
 import { CodeBlock } from "@/components/ui/code-block";
+import { DataPagination } from "@/components/ui/data-pagination";
 import {
   Dialog,
   DialogContent,
@@ -46,6 +48,7 @@ import {
 } from "@/components/ui/empty";
 import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
 import {
   Select,
   SelectContent,
@@ -65,6 +68,8 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { useDebouncedValue } from "@/hooks/use-debounced-value";
+import { usePaginationState } from "@/hooks/use-pagination-state";
 import { api, type CreatedS3KeyDTO, type S3AccessKeyDTO } from "@/lib/api";
 import { copyToClipboard, formatDate, formatRelativeTime } from "@/lib/format";
 import { buildS3Snippets } from "@/lib/snippets";
@@ -79,14 +84,38 @@ interface AccessViewProps {
 export function AccessView({ status, activeOrganizationId }: AccessViewProps) {
   const queryClient = useQueryClient();
 
+  const [s3Search, setS3Search] = React.useState("");
+  const debouncedS3Search = useDebouncedValue(s3Search, 250);
+  const {
+    page: s3Page,
+    pageSize: s3PageSize,
+    setPage: setS3Page,
+    setPageSize: setS3PageSize,
+  } = usePaginationState(`${activeOrganizationId ?? "personal"}:${debouncedS3Search}`, 15);
+
+  const [tokenSearch, setTokenSearch] = React.useState("");
+  const debouncedTokenSearch = useDebouncedValue(tokenSearch, 250);
+  const {
+    page: tokenPage,
+    pageSize: tokenPageSize,
+    setPage: setTokenPage,
+    setPageSize: setTokenPageSize,
+  } = usePaginationState(`${activeOrganizationId ?? "personal"}:${debouncedTokenSearch}`, 15);
+
   const s3KeysQuery = useQuery({
-    queryKey: ["s3-keys", activeOrganizationId ?? "personal"],
-    queryFn: () => api.listS3Keys(),
+    queryKey: ["s3-keys", activeOrganizationId ?? "personal", debouncedS3Search, s3Page, s3PageSize],
+    placeholderData: keepPreviousData,
+    queryFn: () =>
+      api.listS3Keys({
+        search: debouncedS3Search.trim() || undefined,
+        page: s3Page,
+        pageSize: s3PageSize,
+      }),
   });
 
   const bucketsQuery = useQuery({
-    queryKey: ["buckets"],
-    queryFn: () => api.listBuckets(),
+    queryKey: ["buckets", "selector"],
+    queryFn: () => api.listBuckets({ page: 1, pageSize: 200 }),
   });
 
   const whoAmIQuery = useQuery({
@@ -95,8 +124,14 @@ export function AccessView({ status, activeOrganizationId }: AccessViewProps) {
   });
 
   const scopedTokensQuery = useQuery({
-    queryKey: ["scoped-tokens", activeOrganizationId ?? "personal"],
-    queryFn: () => api.listScopedTokens(),
+    queryKey: ["scoped-tokens", activeOrganizationId ?? "personal", debouncedTokenSearch, tokenPage, tokenPageSize],
+    placeholderData: keepPreviousData,
+    queryFn: () =>
+      api.listScopedTokens({
+        search: debouncedTokenSearch.trim() || undefined,
+        page: tokenPage,
+        pageSize: tokenPageSize,
+      }),
   });
 
   // Create S3 Key state
@@ -135,8 +170,10 @@ export function AccessView({ status, activeOrganizationId }: AccessViewProps) {
   const [snippetAccessKey, setSnippetAccessKey] = React.useState("");
 
   const s3Keys = React.useMemo(() => s3KeysQuery.data?.keys ?? [], [s3KeysQuery.data]);
+  const s3Pagination = s3KeysQuery.data?.pagination;
   const buckets = React.useMemo(() => bucketsQuery.data?.buckets ?? [], [bucketsQuery.data]);
   const scopedTokens = React.useMemo(() => scopedTokensQuery.data?.tokens ?? [], [scopedTokensQuery.data]);
+  const tokensPagination = scopedTokensQuery.data?.pagination;
   const whoAmI = whoAmIQuery.data;
   const adminWorkspaces = React.useMemo(
     () =>
@@ -301,17 +338,24 @@ export function AccessView({ status, activeOrganizationId }: AccessViewProps) {
 
       <Tabs defaultValue="s3">
         <TabsList>
-          <TabsTrigger value="s3">S3 Access Keys ({s3Keys.length})</TabsTrigger>
-          <TabsTrigger value="mgmt">MCP &amp; Management API ({scopedTokens.length})</TabsTrigger>
+          <TabsTrigger value="s3">S3 Access Keys ({s3Pagination?.total ?? s3Keys.length})</TabsTrigger>
+          <TabsTrigger value="mgmt">MCP &amp; Management API ({tokensPagination?.total ?? scopedTokens.length})</TabsTrigger>
           <TabsTrigger value="snippets">S3 Client Snippets (6)</TabsTrigger>
         </TabsList>
 
         {/* S3 ACCESS KEYS TAB */}
         <TabsContent value="s3" className="mt-4 space-y-4">
-          <div className="flex items-center justify-between">
-            <div className="text-xs text-muted-foreground">
-              Secrets are envelope-encrypted under your Master KEK and auto-suspended if the owning user is banned.
-            </div>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <InputGroup className="max-w-xs">
+              <InputGroupAddon>
+                <SearchIcon className="size-3.5" />
+              </InputGroupAddon>
+              <InputGroupInput
+                placeholder="Search key label or ID..."
+                value={s3Search}
+                onChange={(e) => setS3Search(e.target.value)}
+              />
+            </InputGroup>
             <Button
               size="sm"
               onClick={() => {
@@ -452,6 +496,22 @@ export function AccessView({ status, activeOrganizationId }: AccessViewProps) {
                   ))}
                 </TableBody>
               </Table>
+              {s3Pagination && (
+                <DataPagination
+                  page={s3Pagination.page}
+                  pageSize={s3Pagination.pageSize}
+                  total={s3Pagination.total}
+                  totalPages={s3Pagination.totalPages}
+                  pageSizeOptions={[10, 15, 25, 50]}
+                  itemLabel="S3 keys"
+                  isFetching={s3KeysQuery.isFetching}
+                  onPageChange={setS3Page}
+                  onPageSizeChange={(sz) => {
+                    setS3PageSize(sz);
+                    setS3Page(1);
+                  }}
+                />
+              )}
             </Card>
           )}
         </TabsContent>
@@ -459,10 +519,16 @@ export function AccessView({ status, activeOrganizationId }: AccessViewProps) {
         {/* SCOPED MCP & MANAGEMENT API TOKENS TAB */}
         <TabsContent value="mgmt" className="mt-4 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="text-xs text-muted-foreground">
-              Connect AI agents to <span className="font-mono">/_planefs/mcp</span> (Streamable HTTP MCP) or scripts to{" "}
-              <span className="font-mono">/_planefs/api/v1/*</span> with strict three-tier RBAC scoping.
-            </div>
+            <InputGroup className="max-w-xs">
+              <InputGroupAddon>
+                <SearchIcon className="size-3.5" />
+              </InputGroupAddon>
+              <InputGroupInput
+                placeholder="Search token name or tier..."
+                value={tokenSearch}
+                onChange={(e) => setTokenSearch(e.target.value)}
+              />
+            </InputGroup>
             <Button
               size="sm"
               onClick={() => {
@@ -573,6 +639,22 @@ export function AccessView({ status, activeOrganizationId }: AccessViewProps) {
                 )}
               </TableBody>
             </Table>
+            {tokensPagination && (
+              <DataPagination
+                page={tokensPagination.page}
+                pageSize={tokensPagination.pageSize}
+                total={tokensPagination.total}
+                totalPages={tokensPagination.totalPages}
+                pageSizeOptions={[10, 15, 25, 50]}
+                itemLabel="tokens"
+                isFetching={scopedTokensQuery.isFetching}
+                onPageChange={setTokenPage}
+                onPageSizeChange={(sz) => {
+                  setTokenPageSize(sz);
+                  setTokenPage(1);
+                }}
+              />
+            )}
           </Card>
 
           <div className="grid gap-4 lg:grid-cols-2 [&>*]:min-w-0">

@@ -1,5 +1,5 @@
 import * as React from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Building2Icon,
   FolderOpenIcon,
@@ -29,6 +29,9 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
+import { DataPagination } from "@/components/ui/data-pagination";
+import { useDebouncedValue } from "@/hooks/use-debounced-value";
+import { usePaginationState } from "@/hooks/use-pagination-state";
 import {
   Dialog,
   DialogContent,
@@ -86,6 +89,8 @@ export function BucketsView({ status }: { status: SystemStatusDTO }) {
   const cacheLabels = cacheTierLabels(status.deploymentProfile, status.capabilities.databaseDialect);
 
   const [search, setSearch] = React.useState("");
+  const debouncedSearch = useDebouncedValue(search, 250);
+  const { page, pageSize, setPage, setPageSize } = usePaginationState(debouncedSearch, 20);
   const [createOpen, setCreateOpen] = React.useState(false);
   const [editBucket, setEditBucket] = React.useState<BucketSummaryDTO | null>(null);
   const [corsBucket, setCorsBucket] = React.useState<string | null>(null);
@@ -110,18 +115,20 @@ export function BucketsView({ status }: { status: SystemStatusDTO }) {
   const [savingEdit, setSavingEdit] = React.useState(false);
 
   const bucketsQuery = useQuery({
-    queryKey: ["buckets"],
-    queryFn: () => api.listBuckets(),
+    queryKey: ["buckets", debouncedSearch, page, pageSize],
+    placeholderData: keepPreviousData,
+    queryFn: () =>
+      api.listBuckets({
+        search: debouncedSearch.trim() || undefined,
+        page,
+        pageSize,
+      }),
   });
 
   const nameError = newName ? validateBucketName(newName.trim().toLowerCase()) : null;
 
-  const filteredBuckets = React.useMemo(() => {
-    const all = bucketsQuery.data?.buckets ?? [];
-    const q = search.trim().toLowerCase();
-    if (!q) return all;
-    return all.filter((b) => b.name.toLowerCase().includes(q));
-  }, [bucketsQuery.data, search]);
+  const filteredBuckets = bucketsQuery.data?.buckets ?? [];
+  const bucketsPagination = bucketsQuery.data?.pagination;
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -237,7 +244,8 @@ export function BucketsView({ status }: { status: SystemStatusDTO }) {
           />
         </InputGroup>
         <div className="text-xs text-muted-foreground tabular-nums">
-          {filteredBuckets.length} bucket{filteredBuckets.length === 1 ? "" : "s"}
+          {(bucketsPagination?.total ?? filteredBuckets.length).toLocaleString()} bucket
+          {(bucketsPagination?.total ?? filteredBuckets.length) === 1 ? "" : "s"}
         </div>
       </div>
 
@@ -424,6 +432,22 @@ export function BucketsView({ status }: { status: SystemStatusDTO }) {
               ))}
             </TableBody>
           </Table>
+          {bucketsPagination && (
+            <DataPagination
+              page={bucketsPagination.page}
+              pageSize={bucketsPagination.pageSize}
+              total={bucketsPagination.total}
+              totalPages={bucketsPagination.totalPages}
+              pageSizeOptions={[10, 20, 50, 100]}
+              itemLabel="buckets"
+              isFetching={bucketsQuery.isFetching}
+              onPageChange={setPage}
+              onPageSizeChange={(sz) => {
+                setPageSize(sz);
+                setPage(1);
+              }}
+            />
+          )}
         </Card>
       )}
 

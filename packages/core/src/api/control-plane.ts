@@ -5,13 +5,14 @@
 import {
   type AdminUserDTO,
   type CreateScopedTokenInput,
+  type PaginationMetaDTO,
   type ScopedTokenDTO,
   type ScopedTokenPolicy,
   type WhoAmIDTO,
   type WorkspaceMemberDTO,
   type WorkspaceSummaryDTO,
 } from "@planefs/contracts";
-import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import type { PlanefsAuth } from "../auth/create-auth.js";
 import {
   canManageWorkspace,
@@ -27,10 +28,12 @@ import {
 import { createS3AccessKeyRecord, resolveS3Credential } from "../auth/s3-keys.js";
 import { base64ToBytes, bytesToBase64, randomHex } from "../crypto/hash.js";
 import { generateRandomKeyBytes, normalizeMasterKey, wrapKeyBytes } from "../crypto/pfenc.js";
+import { sqlContainsInsensitive } from "../db/prefix-match.js";
 import * as schema from "../db/schema.sqlite.js";
 import { resolveStreamingContentType } from "../media/mime.js";
 import { appendSignedAuditLog } from "../security/hardening.js";
 import { S3DomainError, type PlanefsStorageEngine } from "../storage/engine.js";
+import { buildPaginationMeta, paginateArray } from "./pagination.js";
 
 export interface ControlPlaneDeps {
   db: any;
@@ -208,7 +211,7 @@ function mapApiKeyRowToDto(row: any): ScopedTokenDTO {
 export async function listScopedTokens(
   deps: ControlPlaneDeps,
   principal: ResolvedPrincipal,
-  filter?: { kind?: "mcp" | "api"; organizationId?: string },
+  filter?: { kind?: "mcp" | "api"; organizationId?: string; search?: string },
 ): Promise<ScopedTokenDTO[]> {
   let rows: any[];
   if (isInstanceAdmin(principal) && !filter?.organizationId) {
@@ -240,7 +243,27 @@ export async function listScopedTokens(
   let mapped = rows.map(mapApiKeyRowToDto);
   if (filter?.kind) mapped = mapped.filter((t) => t.kind === filter.kind);
   if (filter?.organizationId) mapped = mapped.filter((t) => t.organizationId === filter.organizationId);
+  const q = (filter?.search ?? "").trim().toLowerCase();
+  if (q) {
+    mapped = mapped.filter(
+      (t) =>
+        t.name.toLowerCase().includes(q) ||
+        t.start.toLowerCase().includes(q) ||
+        t.tier.toLowerCase().includes(q) ||
+        t.kind.toLowerCase().includes(q),
+    );
+  }
   return mapped;
+}
+
+export async function listScopedTokensPaginated(
+  deps: ControlPlaneDeps,
+  principal: ResolvedPrincipal,
+  filter?: { kind?: "mcp" | "api"; organizationId?: string; search?: string; page?: number; pageSize?: number },
+): Promise<{ tokens: ScopedTokenDTO[]; pagination: PaginationMetaDTO }> {
+  const all = await listScopedTokens(deps, principal, filter);
+  const { items, pagination } = paginateArray(all, filter?.page ?? 1, filter?.pageSize ?? 100);
+  return { tokens: items, pagination };
 }
 
 export async function createScopedToken(
@@ -378,25 +401,72 @@ export async function revokeScopedToken(
 // 2. INSTANCE ADMIN USER MANAGEMENT
 // ============================================================================
 
-export async function listAdminUsers(
+export async function listAdminUsersPaginated(
   deps: ControlPlaneDeps,
   principal: ResolvedPrincipal,
-  search?: string,
-): Promise<AdminUserDTO[]> {
+  opts?: { search?: string; page?: number; pageSize?: number },
+): Promise<{ users: AdminUserDTO[]; pagination: PaginationMetaDTO }> {
   if (!isInstanceAdmin(principal) || !hasPermission(principal, "users:read")) {
     throw new ControlPlaneError("Instance Super Admin permission 'users:read' required", 403, "FORBIDDEN");
   }
-  const users = await deps.db.select().from(schema.user).orderBy(desc(schema.user.createdAt));
-  const members = await deps.db.select().from(schema.member);
-  const buckets = await deps.db.select().from(schema.buckets);
-  const quotas = await deps.db.select().from(schema.tenantQuotas).where(eq(schema.tenantQuotas.ownerType, "user"));
+  const q = (opts?.search ?? "").trim();
+  const page = Math.max(1, opts?.page ?? 1);
+  const pageSize = Math.min(200, Math.max(1, opts?.pageSize ?? 50));
+  const offset = (page - 1) * pageSize;
 
-  const q = (search ?? "").trim().toLowerCase();
-  const quotaByUser = new Map<string, number>(quotas.map((qt: any) => [qt.ownerId, Number(qt.usedTelegramBytes ?? 0)]));
+  const whereClause: SQL | undefined = q
+    ? or(sqlContainsInsensitive(schema.user.email, q), sqlContainsInsensitive(schema.user.name, q))
+    : undefined;
 
-  return users
-    .filter((u: any) => !q || u.email.toLowerCase().includes(q) || u.name.toLowerCase().includes(q))
-    .map((u: any) => ({
+  const [countRow] = whereClause
+    ? await deps.db.select({ total: sql<number>`COUNT(*)` }).from(schema.user).where(whereClause)
+    : await deps.db.select({ total: sql<number>`COUNT(*)` }).from(schema.user);
+  const total = Number(countRow?.total ?? 0);
+
+  const users = whereClause
+    ? await deps.db
+        .select()
+        .from(schema.user)
+        .where(whereClause)
+        .orderBy(desc(schema.user.createdAt))
+        .limit(pageSize)
+        .offset(offset)
+    : await deps.db
+        .select()
+        .from(schema.user)
+        .orderBy(desc(schema.user.createdAt))
+        .limit(pageSize)
+        .offset(offset);
+
+  const userIds: string[] = users.map((u: any) => u.id);
+  const memberCounts = new Map<string, number>();
+  const bucketCounts = new Map<string, number>();
+  const quotaByUser = new Map<string, number>();
+
+  if (userIds.length > 0) {
+    const [mRows, bRows, qRows] = await Promise.all([
+      deps.db
+        .select({ userId: schema.member.userId, cnt: sql<number>`COUNT(*)` })
+        .from(schema.member)
+        .where(inArray(schema.member.userId, userIds))
+        .groupBy(schema.member.userId),
+      deps.db
+        .select({ ownerUserId: schema.buckets.ownerUserId, cnt: sql<number>`COUNT(*)` })
+        .from(schema.buckets)
+        .where(and(eq(schema.buckets.ownerType, "user"), inArray(schema.buckets.ownerUserId, userIds)))
+        .groupBy(schema.buckets.ownerUserId),
+      deps.db
+        .select({ ownerId: schema.tenantQuotas.ownerId, used: schema.tenantQuotas.usedTelegramBytes })
+        .from(schema.tenantQuotas)
+        .where(and(eq(schema.tenantQuotas.ownerType, "user"), inArray(schema.tenantQuotas.ownerId, userIds))),
+    ]);
+    for (const r of mRows) memberCounts.set(r.userId, Number(r.cnt ?? 0));
+    for (const r of bRows) bucketCounts.set(r.ownerUserId, Number(r.cnt ?? 0));
+    for (const r of qRows) quotaByUser.set(r.ownerId, Number(r.used ?? 0));
+  }
+
+  return {
+    users: users.map((u: any) => ({
       id: u.id,
       name: u.name,
       email: u.email,
@@ -405,11 +475,22 @@ export async function listAdminUsers(
       banReason: u.banReason ?? null,
       emailVerified: Boolean(u.emailVerified),
       twoFactorEnabled: Boolean(u.twoFactorEnabled),
-      workspaceCount: members.filter((m: any) => m.userId === u.id).length,
-      bucketCount: buckets.filter((b: any) => b.ownerType === "user" && b.ownerUserId === u.id).length,
+      workspaceCount: memberCounts.get(u.id) ?? 0,
+      bucketCount: bucketCounts.get(u.id) ?? 0,
       usedTelegramBytes: quotaByUser.get(u.id) ?? 0,
       createdAt: toIso(u.createdAt),
-    }));
+    })),
+    pagination: buildPaginationMeta(total, page, pageSize),
+  };
+}
+
+export async function listAdminUsers(
+  deps: ControlPlaneDeps,
+  principal: ResolvedPrincipal,
+  search?: string,
+): Promise<AdminUserDTO[]> {
+  const { users } = await listAdminUsersPaginated(deps, principal, { search, page: 1, pageSize: 200 });
+  return users;
 }
 
 export async function setAdminUserRole(
@@ -506,54 +587,105 @@ export async function setAdminUserBanned(
 // 3. WORKSPACE (ORGANIZATION) & MEMBER MANAGEMENT
 // ============================================================================
 
-export async function listWorkspaces(deps: ControlPlaneDeps, principal: ResolvedPrincipal): Promise<WorkspaceSummaryDTO[]> {
+export async function listWorkspacesPaginated(
+  deps: ControlPlaneDeps,
+  principal: ResolvedPrincipal,
+  opts?: { search?: string; page?: number; pageSize?: number },
+): Promise<{ workspaces: WorkspaceSummaryDTO[]; pagination: PaginationMetaDTO }> {
   if (!hasPermission(principal, "workspaces:read")) {
     throw new ControlPlaneError("Permission 'workspaces:read' required", 403, "FORBIDDEN");
   }
 
-  let orgs: any[];
+  const q = (opts?.search ?? "").trim();
+  const page = Math.max(1, opts?.page ?? 1);
+  const pageSize = Math.min(200, Math.max(1, opts?.pageSize ?? 50));
+  const offset = (page - 1) * pageSize;
+
+  const conds: SQL[] = [];
   if (principal.tokenPolicy?.organizationId) {
-    orgs = await deps.db
-      .select()
-      .from(schema.organization)
-      .where(eq(schema.organization.id, principal.tokenPolicy.organizationId));
-  } else if (isInstanceAdmin(principal)) {
-    orgs = await deps.db.select().from(schema.organization).orderBy(asc(schema.organization.name));
-  } else {
+    conds.push(eq(schema.organization.id, principal.tokenPolicy.organizationId));
+  } else if (!isInstanceAdmin(principal)) {
     const ids = principal.memberships.map((m) => m.organizationId);
-    orgs =
-      ids.length > 0
-        ? await deps.db
-            .select()
-            .from(schema.organization)
-            .where(inArray(schema.organization.id, ids))
-            .orderBy(asc(schema.organization.name))
-        : [];
+    if (ids.length === 0) {
+      return { workspaces: [], pagination: buildPaginationMeta(0, page, pageSize) };
+    }
+    conds.push(inArray(schema.organization.id, ids));
+  }
+  if (q) {
+    conds.push(or(sqlContainsInsensitive(schema.organization.name, q), sqlContainsInsensitive(schema.organization.slug, q))!);
   }
 
-  const allMembers = await deps.db.select().from(schema.member);
-  const allBuckets = await deps.db.select().from(schema.buckets).where(eq(schema.buckets.ownerType, "organization"));
-  const allQuotas = await deps.db
-    .select()
-    .from(schema.tenantQuotas)
-    .where(eq(schema.tenantQuotas.ownerType, "organization"));
-  const quotaMap = new Map<string, any>(allQuotas.map((q: any) => [q.ownerId, q]));
+  const whereClause = conds.length > 0 ? and(...conds) : undefined;
+  const [countRow] = whereClause
+    ? await deps.db.select({ total: sql<number>`COUNT(*)` }).from(schema.organization).where(whereClause)
+    : await deps.db.select({ total: sql<number>`COUNT(*)` }).from(schema.organization);
+  const total = Number(countRow?.total ?? 0);
 
-  return orgs.map((org: any) => {
-    const qt = quotaMap.get(org.id);
-    return {
-      id: org.id,
-      name: org.name,
-      slug: org.slug,
-      logo: org.logo ?? null,
-      myRole: getOrgRoleForPrincipal(principal, org.id),
-      memberCount: allMembers.filter((m: any) => m.organizationId === org.id).length,
-      bucketCount: allBuckets.filter((b: any) => b.ownerOrgId === org.id).length,
-      usedTelegramBytes: Number(qt?.usedTelegramBytes ?? 0),
-      maxTelegramBytes: Number(qt?.maxTelegramBytes ?? 100 * 1024 * 1024 * 1024),
-      createdAt: toIso(org.createdAt),
-    };
-  });
+  const orgs = whereClause
+    ? await deps.db
+        .select()
+        .from(schema.organization)
+        .where(whereClause)
+        .orderBy(asc(schema.organization.name))
+        .limit(pageSize)
+        .offset(offset)
+    : await deps.db
+        .select()
+        .from(schema.organization)
+        .orderBy(asc(schema.organization.name))
+        .limit(pageSize)
+        .offset(offset);
+
+  const orgIds: string[] = orgs.map((o: any) => o.id);
+  const memberCounts = new Map<string, number>();
+  const bucketCounts = new Map<string, number>();
+  const quotaMap = new Map<string, any>();
+
+  if (orgIds.length > 0) {
+    const [mRows, bRows, qRows] = await Promise.all([
+      deps.db
+        .select({ organizationId: schema.member.organizationId, cnt: sql<number>`COUNT(*)` })
+        .from(schema.member)
+        .where(inArray(schema.member.organizationId, orgIds))
+        .groupBy(schema.member.organizationId),
+      deps.db
+        .select({ ownerOrgId: schema.buckets.ownerOrgId, cnt: sql<number>`COUNT(*)` })
+        .from(schema.buckets)
+        .where(and(eq(schema.buckets.ownerType, "organization"), inArray(schema.buckets.ownerOrgId, orgIds)))
+        .groupBy(schema.buckets.ownerOrgId),
+      deps.db
+        .select()
+        .from(schema.tenantQuotas)
+        .where(and(eq(schema.tenantQuotas.ownerType, "organization"), inArray(schema.tenantQuotas.ownerId, orgIds))),
+    ]);
+    for (const r of mRows) memberCounts.set(r.organizationId, Number(r.cnt ?? 0));
+    for (const r of bRows) if (r.ownerOrgId) bucketCounts.set(r.ownerOrgId, Number(r.cnt ?? 0));
+    for (const r of qRows) quotaMap.set(r.ownerId, r);
+  }
+
+  return {
+    workspaces: orgs.map((org: any) => {
+      const qt = quotaMap.get(org.id);
+      return {
+        id: org.id,
+        name: org.name,
+        slug: org.slug,
+        logo: org.logo ?? null,
+        myRole: getOrgRoleForPrincipal(principal, org.id),
+        memberCount: memberCounts.get(org.id) ?? 0,
+        bucketCount: bucketCounts.get(org.id) ?? 0,
+        usedTelegramBytes: Number(qt?.usedTelegramBytes ?? 0),
+        maxTelegramBytes: Number(qt?.maxTelegramBytes ?? 100 * 1024 * 1024 * 1024),
+        createdAt: toIso(org.createdAt),
+      };
+    }),
+    pagination: buildPaginationMeta(total, page, pageSize),
+  };
+}
+
+export async function listWorkspaces(deps: ControlPlaneDeps, principal: ResolvedPrincipal): Promise<WorkspaceSummaryDTO[]> {
+  const { workspaces } = await listWorkspacesPaginated(deps, principal, { page: 1, pageSize: 200 });
+  return workspaces;
 }
 
 export async function createWorkspace(
@@ -674,14 +806,33 @@ export async function getWorkspaceDetail(deps: ControlPlaneDeps, principal: Reso
   };
 }
 
-export async function listWorkspaceMembers(
+export async function listWorkspaceMembersPaginated(
   deps: ControlPlaneDeps,
   principal: ResolvedPrincipal,
   organizationId: string,
-): Promise<{ members: WorkspaceMemberDTO[]; invitations: any[] }> {
+  opts?: { search?: string; page?: number; pageSize?: number },
+): Promise<{ members: WorkspaceMemberDTO[]; invitations: any[]; pagination: PaginationMetaDTO }> {
   if (!canReadWorkspace(principal, organizationId)) {
     throw new ControlPlaneError("Forbidden: no access to this workspace", 403, "FORBIDDEN");
   }
+  const q = (opts?.search ?? "").trim();
+  const page = Math.max(1, opts?.page ?? 1);
+  const pageSize = Math.min(200, Math.max(1, opts?.pageSize ?? 50));
+  const offset = (page - 1) * pageSize;
+
+  const conds: SQL[] = [eq(schema.member.organizationId, organizationId)];
+  if (q) {
+    conds.push(or(sqlContainsInsensitive(schema.user.email, q), sqlContainsInsensitive(schema.user.name, q))!);
+  }
+  const whereClause = and(...conds);
+
+  const [countRow] = await deps.db
+    .select({ total: sql<number>`COUNT(*)` })
+    .from(schema.member)
+    .innerJoin(schema.user, eq(schema.member.userId, schema.user.id))
+    .where(whereClause);
+  const total = Number(countRow?.total ?? 0);
+
   const rows = await deps.db
     .select({
       id: schema.member.id,
@@ -694,8 +845,10 @@ export async function listWorkspaceMembers(
     })
     .from(schema.member)
     .innerJoin(schema.user, eq(schema.member.userId, schema.user.id))
-    .where(eq(schema.member.organizationId, organizationId))
-    .orderBy(asc(schema.member.createdAt));
+    .where(whereClause)
+    .orderBy(asc(schema.member.createdAt))
+    .limit(pageSize)
+    .offset(offset);
 
   const invitations = canManageWorkspace(principal, organizationId)
     ? await deps.db
@@ -703,6 +856,7 @@ export async function listWorkspaceMembers(
         .from(schema.invitation)
         .where(and(eq(schema.invitation.organizationId, organizationId), eq(schema.invitation.status, "pending")))
         .orderBy(desc(schema.invitation.createdAt))
+        .limit(100)
     : [];
 
   return {
@@ -723,7 +877,20 @@ export async function listWorkspaceMembers(
       expiresAt: toIso(inv.expiresAt),
       createdAt: toIso(inv.createdAt),
     })),
+    pagination: buildPaginationMeta(total, page, pageSize),
   };
+}
+
+export async function listWorkspaceMembers(
+  deps: ControlPlaneDeps,
+  principal: ResolvedPrincipal,
+  organizationId: string,
+): Promise<{ members: WorkspaceMemberDTO[]; invitations: any[] }> {
+  const { members, invitations } = await listWorkspaceMembersPaginated(deps, principal, organizationId, {
+    page: 1,
+    pageSize: 200,
+  });
+  return { members, invitations };
 }
 
 const VALID_WORKSPACE_ROLES = new Set(["owner", "admin", "uploader", "member", "readonly"]);
@@ -867,43 +1034,92 @@ export async function removeWorkspaceMember(
   return { ok: true };
 }
 
+export async function listScopedAuditLogsPaginated(
+  deps: ControlPlaneDeps,
+  principal: ResolvedPrincipal,
+  params?: {
+    organizationId?: string | null;
+    status?: "ok" | "warn" | "error";
+    action?: string;
+    search?: string;
+    page?: number;
+    pageSize?: number;
+  },
+): Promise<{ logs: any[]; pagination: PaginationMetaDTO }> {
+  if (!hasPermission(principal, "audit:read")) {
+    throw new ControlPlaneError("Permission 'audit:read' required", 403, "FORBIDDEN");
+  }
+  const page = Math.max(1, params?.page ?? 1);
+  const pageSize = Math.min(200, Math.max(1, params?.pageSize ?? 50));
+  const offset = (page - 1) * pageSize;
+
+  const conds: SQL[] = [];
+  if (principal.tokenPolicy?.organizationId) {
+    conds.push(eq(schema.auditLogs.organizationId, principal.tokenPolicy.organizationId));
+  } else if (params?.organizationId) {
+    if (!canManageWorkspace(principal, params.organizationId)) {
+      throw new ControlPlaneError("Forbidden: cannot view audit logs for this workspace", 403, "FORBIDDEN");
+    }
+    conds.push(eq(schema.auditLogs.organizationId, params.organizationId));
+  } else if (!isInstanceAdmin(principal)) {
+    throw new ControlPlaneError("Instance Super Admin required for global audit logs; pass organizationId for workspace logs", 403, "FORBIDDEN");
+  }
+
+  if (params?.status) {
+    conds.push(eq(schema.auditLogs.status, params.status));
+  }
+  if (params?.action?.trim()) {
+    conds.push(sqlContainsInsensitive(schema.auditLogs.action, params.action.trim()));
+  }
+  if (params?.search?.trim()) {
+    const q = params.search.trim();
+    conds.push(
+      or(
+        sqlContainsInsensitive(schema.auditLogs.action, q),
+        sqlContainsInsensitive(schema.auditLogs.actorEmail, q),
+        sqlContainsInsensitive(schema.auditLogs.target, q),
+      )!,
+    );
+  }
+
+  const whereClause = conds.length > 0 ? and(...conds) : undefined;
+  const [countRow] = whereClause
+    ? await deps.db.select({ total: sql<number>`COUNT(*)` }).from(schema.auditLogs).where(whereClause)
+    : await deps.db.select({ total: sql<number>`COUNT(*)` }).from(schema.auditLogs);
+  const total = Number(countRow?.total ?? 0);
+
+  const logs = whereClause
+    ? await deps.db
+        .select()
+        .from(schema.auditLogs)
+        .where(whereClause)
+        .orderBy(desc(schema.auditLogs.createdAt))
+        .limit(pageSize)
+        .offset(offset)
+    : await deps.db
+        .select()
+        .from(schema.auditLogs)
+        .orderBy(desc(schema.auditLogs.createdAt))
+        .limit(pageSize)
+        .offset(offset);
+
+  return {
+    logs,
+    pagination: buildPaginationMeta(total, page, pageSize),
+  };
+}
+
 export async function listScopedAuditLogs(
   deps: ControlPlaneDeps,
   principal: ResolvedPrincipal,
   params?: { organizationId?: string | null; limit?: number },
 ) {
-  if (!hasPermission(principal, "audit:read")) {
-    throw new ControlPlaneError("Permission 'audit:read' required", 403, "FORBIDDEN");
-  }
-  const limit = Math.min(200, Math.max(1, params?.limit ?? 100));
-
-  if (principal.tokenPolicy?.organizationId) {
-    const orgId = principal.tokenPolicy.organizationId;
-    return await deps.db
-      .select()
-      .from(schema.auditLogs)
-      .where(eq(schema.auditLogs.organizationId, orgId))
-      .orderBy(desc(schema.auditLogs.createdAt))
-      .limit(limit);
-  }
-
-  if (params?.organizationId) {
-    if (!canManageWorkspace(principal, params.organizationId)) {
-      throw new ControlPlaneError("Forbidden: cannot view audit logs for this workspace", 403, "FORBIDDEN");
-    }
-    return await deps.db
-      .select()
-      .from(schema.auditLogs)
-      .where(eq(schema.auditLogs.organizationId, params.organizationId))
-      .orderBy(desc(schema.auditLogs.createdAt))
-      .limit(limit);
-  }
-
-  if (!isInstanceAdmin(principal)) {
-    throw new ControlPlaneError("Instance Super Admin required for global audit logs; pass organizationId for workspace logs", 403, "FORBIDDEN");
-  }
-
-  return await deps.db.select().from(schema.auditLogs).orderBy(desc(schema.auditLogs.createdAt)).limit(limit);
+  const { logs } = await listScopedAuditLogsPaginated(deps, principal, {
+    organizationId: params?.organizationId,
+    page: 1,
+    pageSize: Math.min(200, Math.max(1, params?.limit ?? 100)),
+  });
+  return logs;
 }
 
 // ============================================================================

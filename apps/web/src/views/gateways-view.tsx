@@ -1,5 +1,5 @@
 import * as React from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import type {
   GatewayCredentialDTO,
   GatewayProtocolAvailabilityDTO,
@@ -50,6 +50,8 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { CodeBlock } from "@/components/ui/code-block";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { DataPagination } from "@/components/ui/data-pagination";
+import { usePaginationState } from "@/hooks/use-pagination-state";
 import {
   Dialog,
   DialogContent,
@@ -270,6 +272,20 @@ export function GatewaysView({ status }: GatewaysViewProps) {
   const queryClient = useQueryClient();
   const [activeTab, setActiveTab] = React.useState<GatewayProtocolKind>("fuse");
 
+  // Independent server-side pagination states per gateway table
+  const [webdavPage, setWebdavPage] = React.useState(1);
+  const [webdavPageSize, setWebdavPageSize] = React.useState(15);
+  const [nfsPage, setNfsPage] = React.useState(1);
+  const [nfsPageSize, setNfsPageSize] = React.useState(15);
+  const [mtlsPage, setMtlsPage] = React.useState(1);
+  const [mtlsPageSize, setMtlsPageSize] = React.useState(15);
+  const [smbPage, setSmbPage] = React.useState(1);
+  const [smbPageSize, setSmbPageSize] = React.useState(15);
+  const [lunPage, setLunPage] = React.useState(1);
+  const [lunPageSize, setLunPageSize] = React.useState(15);
+  const [chapPage, setChapPage] = React.useState(1);
+  const [chapPageSize, setChapPageSize] = React.useState(15);
+
   // Queries
   const summaryQuery = useQuery({
     queryKey: ["gateways", "summary"],
@@ -277,23 +293,44 @@ export function GatewaysView({ status }: GatewaysViewProps) {
   });
 
   const bucketsQuery = useQuery({
-    queryKey: ["buckets"],
-    queryFn: () => api.listBuckets(),
+    queryKey: ["buckets", "selector"],
+    queryFn: () => api.listBuckets({ page: 1, pageSize: 200 }),
   });
 
-  const credentialsQuery = useQuery({
-    queryKey: ["gateways", "credentials"],
-    queryFn: () => api.listGatewayCredentials(),
+  const webdavCredsQuery = useQuery({
+    queryKey: ["gateways", "credentials", "webdav", webdavPage, webdavPageSize],
+    placeholderData: keepPreviousData,
+    queryFn: () => api.listGatewayCredentials({ kind: "webdav", page: webdavPage, pageSize: webdavPageSize }),
+  });
+
+  const nfsMtlsCredsQuery = useQuery({
+    queryKey: ["gateways", "credentials", "nfs_mtls", mtlsPage, mtlsPageSize],
+    placeholderData: keepPreviousData,
+    queryFn: () => api.listGatewayCredentials({ kind: "nfs_mtls", page: mtlsPage, pageSize: mtlsPageSize }),
+  });
+
+  const smbCredsQuery = useQuery({
+    queryKey: ["gateways", "credentials", "smb", smbPage, smbPageSize],
+    placeholderData: keepPreviousData,
+    queryFn: () => api.listGatewayCredentials({ kind: "smb", page: smbPage, pageSize: smbPageSize }),
+  });
+
+  const chapCredsQuery = useQuery({
+    queryKey: ["gateways", "credentials", "iscsi_chap", chapPage, chapPageSize],
+    placeholderData: keepPreviousData,
+    queryFn: () => api.listGatewayCredentials({ kind: "iscsi_chap", page: chapPage, pageSize: chapPageSize }),
   });
 
   const nfsExportsQuery = useQuery({
-    queryKey: ["gateways", "nfs-exports"],
-    queryFn: () => api.listNfsExports(),
+    queryKey: ["gateways", "nfs-exports", nfsPage, nfsPageSize],
+    placeholderData: keepPreviousData,
+    queryFn: () => api.listNfsExports({ page: nfsPage, pageSize: nfsPageSize }),
   });
 
   const iscsiLunsQuery = useQuery({
-    queryKey: ["gateways", "iscsi-luns"],
-    queryFn: () => api.listIscsiLuns(),
+    queryKey: ["gateways", "iscsi-luns", lunPage, lunPageSize],
+    placeholderData: keepPreviousData,
+    queryFn: () => api.listIscsiLuns({ page: lunPage, pageSize: lunPageSize }),
   });
 
   const buckets = React.useMemo(() => bucketsQuery.data?.buckets ?? [], [bucketsQuery.data]);
@@ -304,26 +341,19 @@ export function GatewaysView({ status }: GatewaysViewProps) {
     return map;
   }, [buckets]);
 
-  const allCredentials = React.useMemo(() => credentialsQuery.data?.credentials ?? [], [credentialsQuery.data]);
-  const webdavCreds = React.useMemo(
-    () => allCredentials.filter((c) => c.kind === "webdav"),
-    [allCredentials]
-  );
-  const nfsMtlsCreds = React.useMemo(
-    () => allCredentials.filter((c) => c.kind === "nfs_mtls"),
-    [allCredentials]
-  );
-  const smbCreds = React.useMemo(
-    () => allCredentials.filter((c) => c.kind === "smb"),
-    [allCredentials]
-  );
-  const chapCreds = React.useMemo(
-    () => allCredentials.filter((c) => c.kind === "iscsi_chap"),
-    [allCredentials]
-  );
+  const webdavCreds = React.useMemo(() => webdavCredsQuery.data?.credentials ?? [], [webdavCredsQuery.data]);
+  const webdavPagination = webdavCredsQuery.data?.pagination;
+  const nfsMtlsCreds = React.useMemo(() => nfsMtlsCredsQuery.data?.credentials ?? [], [nfsMtlsCredsQuery.data]);
+  const mtlsPagination = nfsMtlsCredsQuery.data?.pagination;
+  const smbCreds = React.useMemo(() => smbCredsQuery.data?.credentials ?? [], [smbCredsQuery.data]);
+  const smbPagination = smbCredsQuery.data?.pagination;
+  const chapCreds = React.useMemo(() => chapCredsQuery.data?.credentials ?? [], [chapCredsQuery.data]);
+  const chapPagination = chapCredsQuery.data?.pagination;
 
   const nfsExports = React.useMemo(() => nfsExportsQuery.data?.exports ?? [], [nfsExportsQuery.data]);
+  const nfsPagination = nfsExportsQuery.data?.pagination;
   const iscsiLuns = React.useMemo(() => iscsiLunsQuery.data?.luns ?? [], [iscsiLunsQuery.data]);
+  const lunsPagination = iscsiLunsQuery.data?.pagination;
 
   const endpoint = summaryQuery.data?.s3Endpoint || status.s3Endpoint || window.location.origin;
   const gatewayHost = React.useMemo(() => extractGatewayHost(endpoint), [endpoint]);
@@ -541,11 +571,20 @@ export function GatewaysView({ status }: GatewaysViewProps) {
   const [deleteSnapshotTarget, setDeleteSnapshotTarget] = React.useState<IscsiSnapshotDTO | null>(null);
   const [deletingSnapshot, setDeletingSnapshot] = React.useState(false);
 
+  const {
+    page: snapPage,
+    pageSize: snapPageSize,
+    setPage: setSnapPage,
+    setPageSize: setSnapPageSize,
+  } = usePaginationState(snapshotsLunId ?? "", 15);
+
   const snapshotsQuery = useQuery({
-    queryKey: ["gateways", "iscsi-snapshots", snapshotsLunId],
-    queryFn: () => api.listIscsiSnapshots(snapshotsLunId!),
+    queryKey: ["gateways", "iscsi-snapshots", snapshotsLunId, snapPage, snapPageSize],
+    placeholderData: keepPreviousData,
+    queryFn: () => api.listIscsiSnapshots(snapshotsLunId!, { page: snapPage, pageSize: snapPageSize }),
     enabled: Boolean(snapshotsLunId),
   });
+  const snapsPagination = snapshotsQuery.data?.pagination;
 
   // Mutual CHAP Dialog
   const [createChapOpen, setCreateChapOpen] = React.useState(false);
@@ -581,14 +620,20 @@ export function GatewaysView({ status }: GatewaysViewProps) {
   // ---------------------------------------------------------------------------
   const isRefreshing =
     summaryQuery.isFetching ||
-    credentialsQuery.isFetching ||
+    webdavCredsQuery.isFetching ||
+    nfsMtlsCredsQuery.isFetching ||
+    smbCredsQuery.isFetching ||
+    chapCredsQuery.isFetching ||
     nfsExportsQuery.isFetching ||
     iscsiLunsQuery.isFetching;
 
   const refreshAll = () => {
     void summaryQuery.refetch();
     void bucketsQuery.refetch();
-    void credentialsQuery.refetch();
+    void webdavCredsQuery.refetch();
+    void nfsMtlsCredsQuery.refetch();
+    void smbCredsQuery.refetch();
+    void chapCredsQuery.refetch();
     void nfsExportsQuery.refetch();
     void iscsiLunsQuery.refetch();
     if (snapshotsLunId) {
@@ -1044,12 +1089,14 @@ export function GatewaysView({ status }: GatewaysViewProps) {
 
             let metricPill: string | null = null;
             if (counts) {
+              const webdavTotal = webdavPagination?.total ?? webdavCreds.length;
+              const smbTotal = smbPagination?.total ?? smbCreds.length;
               if (proto.protocol === "webdav") {
-                metricPill = `${webdavCreds.length} cred${webdavCreds.length === 1 ? "" : "s"}`;
+                metricPill = `${webdavTotal} cred${webdavTotal === 1 ? "" : "s"}`;
               } else if (proto.protocol === "nfs") {
                 metricPill = `${counts.nfsExports} export${counts.nfsExports === 1 ? "" : "s"}`;
               } else if (proto.protocol === "smb") {
-                metricPill = `${smbCreds.length} share cred${smbCreds.length === 1 ? "" : "s"}`;
+                metricPill = `${smbTotal} share cred${smbTotal === 1 ? "" : "s"}`;
               } else if (proto.protocol === "iscsi") {
                 metricPill = `${counts.iscsiLuns} LUN${counts.iscsiLuns === 1 ? "" : "s"} · ${counts.iscsiSnapshots} snap${counts.iscsiSnapshots === 1 ? "" : "s"}`;
               } else {
@@ -1128,10 +1175,10 @@ export function GatewaysView({ status }: GatewaysViewProps) {
       <Tabs value={activeTab} onValueChange={(v) => setActiveTab(v as GatewayProtocolKind)}>
         <TabsList className="flex-wrap">
           <TabsTrigger value="fuse">FUSE Mount</TabsTrigger>
-          <TabsTrigger value="webdav">WebDAV (HTTPS) ({webdavCreds.length})</TabsTrigger>
-          <TabsTrigger value="nfs">NFSv3 + TLS ({nfsExports.length})</TabsTrigger>
-          <TabsTrigger value="smb">SMB 3.1.1 ({smbCreds.length})</TabsTrigger>
-          <TabsTrigger value="iscsi">iSCSI Block LUNs ({iscsiLuns.length})</TabsTrigger>
+          <TabsTrigger value="webdav">WebDAV (HTTPS) ({webdavPagination?.total ?? webdavCreds.length})</TabsTrigger>
+          <TabsTrigger value="nfs">NFSv3 + TLS ({nfsPagination?.total ?? nfsExports.length})</TabsTrigger>
+          <TabsTrigger value="smb">SMB 3.1.1 ({smbPagination?.total ?? smbCreds.length})</TabsTrigger>
+          <TabsTrigger value="iscsi">iSCSI Block LUNs ({lunsPagination?.total ?? iscsiLuns.length})</TabsTrigger>
         </TabsList>
 
         {/* ===================================================================
@@ -1287,7 +1334,7 @@ export function GatewaysView({ status }: GatewaysViewProps) {
             </Button>
           </div>
 
-          {credentialsQuery.isLoading ? (
+          {webdavCredsQuery.isLoading ? (
             <Card className="overflow-hidden py-0">
               <Table>
                 <TableHeader>
@@ -1448,6 +1495,22 @@ export function GatewaysView({ status }: GatewaysViewProps) {
                   })}
                 </TableBody>
               </Table>
+              {webdavPagination && (
+                <DataPagination
+                  page={webdavPagination.page}
+                  pageSize={webdavPagination.pageSize}
+                  total={webdavPagination.total}
+                  totalPages={webdavPagination.totalPages}
+                  pageSizeOptions={[10, 15, 25, 50]}
+                  itemLabel="WebDAV credentials"
+                  isFetching={webdavCredsQuery.isFetching}
+                  onPageChange={setWebdavPage}
+                  onPageSizeChange={(sz) => {
+                    setWebdavPageSize(sz);
+                    setWebdavPage(1);
+                  }}
+                />
+              )}
             </Card>
           )}
 
@@ -1792,6 +1855,22 @@ export function GatewaysView({ status }: GatewaysViewProps) {
                   ))}
                 </TableBody>
               </Table>
+              {nfsPagination && (
+                <DataPagination
+                  page={nfsPagination.page}
+                  pageSize={nfsPagination.pageSize}
+                  total={nfsPagination.total}
+                  totalPages={nfsPagination.totalPages}
+                  pageSizeOptions={[10, 15, 25, 50]}
+                  itemLabel="NFS exports"
+                  isFetching={nfsExportsQuery.isFetching}
+                  onPageChange={setNfsPage}
+                  onPageSizeChange={(sz) => {
+                    setNfsPageSize(sz);
+                    setNfsPage(1);
+                  }}
+                />
+              )}
             </Card>
           )}
 
@@ -1812,7 +1891,7 @@ export function GatewaysView({ status }: GatewaysViewProps) {
                   <ShieldCheckIcon className="size-4 text-emerald-500" />
                   <span>NFS mTLS Client Certificates</span>
                   <Badge variant="secondary" className="h-4.5 px-1.5 font-mono text-[10px]">
-                    {nfsMtlsCreds.length}
+                    {mtlsPagination?.total ?? nfsMtlsCreds.length}
                   </Badge>
                 </CollapsibleTrigger>
                 <Button
@@ -1829,7 +1908,7 @@ export function GatewaysView({ status }: GatewaysViewProps) {
               </div>
               <CollapsibleContent>
                 <Separator />
-                {credentialsQuery.isLoading ? (
+                {nfsMtlsCredsQuery.isLoading ? (
                   <div className="space-y-2 p-4">
                     <Skeleton className="h-8 w-full" />
                     <Skeleton className="h-8 w-full" />
@@ -1840,6 +1919,7 @@ export function GatewaysView({ status }: GatewaysViewProps) {
                     <span className="font-mono">xprtsec=mtls</span> mounts.
                   </div>
                 ) : (
+                  <>
                   <Table>
                     <TableHeader>
                       <TableRow>
@@ -1923,6 +2003,23 @@ export function GatewaysView({ status }: GatewaysViewProps) {
                       })}
                     </TableBody>
                   </Table>
+                  {mtlsPagination && (
+                    <DataPagination
+                      compact
+                      page={mtlsPagination.page}
+                      pageSize={mtlsPagination.pageSize}
+                      total={mtlsPagination.total}
+                      totalPages={mtlsPagination.totalPages}
+                      itemLabel="mTLS certificates"
+                      isFetching={nfsMtlsCredsQuery.isFetching}
+                      onPageChange={setMtlsPage}
+                      onPageSizeChange={(sz) => {
+                        setMtlsPageSize(sz);
+                        setMtlsPage(1);
+                      }}
+                    />
+                  )}
+                  </>
                 )}
               </CollapsibleContent>
             </Card>
@@ -2038,7 +2135,7 @@ export function GatewaysView({ status }: GatewaysViewProps) {
             </Button>
           </div>
 
-          {credentialsQuery.isLoading ? (
+          {smbCredsQuery.isLoading ? (
             <Card className="overflow-hidden py-0">
               <Table>
                 <TableHeader>
@@ -2168,6 +2265,22 @@ export function GatewaysView({ status }: GatewaysViewProps) {
                   ))}
                 </TableBody>
               </Table>
+              {smbPagination && (
+                <DataPagination
+                  page={smbPagination.page}
+                  pageSize={smbPagination.pageSize}
+                  total={smbPagination.total}
+                  totalPages={smbPagination.totalPages}
+                  pageSizeOptions={[10, 15, 25, 50]}
+                  itemLabel="SMB credentials"
+                  isFetching={smbCredsQuery.isFetching}
+                  onPageChange={setSmbPage}
+                  onPageSizeChange={(sz) => {
+                    setSmbPageSize(sz);
+                    setSmbPage(1);
+                  }}
+                />
+              )}
             </Card>
           )}
 
@@ -2547,6 +2660,22 @@ export function GatewaysView({ status }: GatewaysViewProps) {
                   })}
                 </TableBody>
               </Table>
+              {lunsPagination && (
+                <DataPagination
+                  page={lunsPagination.page}
+                  pageSize={lunsPagination.pageSize}
+                  total={lunsPagination.total}
+                  totalPages={lunsPagination.totalPages}
+                  pageSizeOptions={[10, 15, 25, 50]}
+                  itemLabel="iSCSI LUNs"
+                  isFetching={iscsiLunsQuery.isFetching}
+                  onPageChange={setLunPage}
+                  onPageSizeChange={(sz) => {
+                    setLunPageSize(sz);
+                    setLunPage(1);
+                  }}
+                />
+              )}
             </Card>
           )}
 
@@ -2559,7 +2688,7 @@ export function GatewaysView({ status }: GatewaysViewProps) {
                   <div className="flex items-center gap-2 text-sm font-semibold">
                     <span>iSCSI Mutual CHAP Credentials</span>
                     <Badge variant="secondary" className="h-4.5 px-1.5 font-mono text-[10px]">
-                      {chapCreds.length}
+                      {chapPagination?.total ?? chapCreds.length}
                     </Badge>
                   </div>
                   <p className="text-xs text-muted-foreground">
@@ -2581,7 +2710,7 @@ export function GatewaysView({ status }: GatewaysViewProps) {
               </Button>
             </div>
             <Separator />
-            {credentialsQuery.isLoading ? (
+            {chapCredsQuery.isLoading ? (
               <div className="space-y-2 p-4">
                 <Skeleton className="h-8 w-full" />
                 <Skeleton className="h-8 w-full" />
@@ -2591,6 +2720,7 @@ export function GatewaysView({ status }: GatewaysViewProps) {
                 No Mutual CHAP credentials minted yet. Mint a pair of distinct target &amp; initiator secrets before connecting iSCSI initiators.
               </div>
             ) : (
+              <>
               <Table>
                 <TableHeader>
                   <TableRow>
@@ -2658,6 +2788,23 @@ export function GatewaysView({ status }: GatewaysViewProps) {
                   ))}
                 </TableBody>
               </Table>
+              {chapPagination && (
+                <DataPagination
+                  page={chapPagination.page}
+                  pageSize={chapPagination.pageSize}
+                  total={chapPagination.total}
+                  totalPages={chapPagination.totalPages}
+                  pageSizeOptions={[10, 15, 25, 50]}
+                  itemLabel="CHAP credentials"
+                  isFetching={chapCredsQuery.isFetching}
+                  onPageChange={setChapPage}
+                  onPageSizeChange={(sz) => {
+                    setChapPageSize(sz);
+                    setChapPage(1);
+                  }}
+                />
+              )}
+              </>
             )}
           </Card>
         </TabsContent>
@@ -3730,6 +3877,22 @@ export function GatewaysView({ status }: GatewaysViewProps) {
                   ))}
                 </TableBody>
               </Table>
+              {snapsPagination && (
+                <DataPagination
+                  compact
+                  page={snapsPagination.page}
+                  pageSize={snapsPagination.pageSize}
+                  total={snapsPagination.total}
+                  totalPages={snapsPagination.totalPages}
+                  itemLabel="snapshots"
+                  isFetching={snapshotsQuery.isFetching}
+                  onPageChange={setSnapPage}
+                  onPageSizeChange={(sz) => {
+                    setSnapPageSize(sz);
+                    setSnapPage(1);
+                  }}
+                />
+              )}
             </div>
           )}
 

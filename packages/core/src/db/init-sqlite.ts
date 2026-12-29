@@ -469,6 +469,7 @@ export const SQLITE_INIT_STATEMENTS: string[] = [
     created_at INTEGER NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS r2_cache_lru_idx ON r2_cache_entries(pinned, last_accessed_at)`,
+  `CREATE INDEX IF NOT EXISTS r2_cache_bucket_idx ON r2_cache_entries(bucket_id)`,
   `CREATE TABLE IF NOT EXISTS audit_logs (
     id TEXT PRIMARY KEY NOT NULL,
     actor_user_id TEXT,
@@ -482,6 +483,8 @@ export const SQLITE_INIT_STATEMENTS: string[] = [
     created_at INTEGER NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS audit_created_idx ON audit_logs(created_at)`,
+  `CREATE INDEX IF NOT EXISTS audit_status_created_idx ON audit_logs(status, created_at)`,
+  `CREATE INDEX IF NOT EXISTS audit_org_created_idx ON audit_logs(organization_id, created_at)`,
   `CREATE TABLE IF NOT EXISTS background_jobs (
     id TEXT PRIMARY KEY NOT NULL,
     kind TEXT NOT NULL,
@@ -507,6 +510,7 @@ export const SQLITE_INIT_STATEMENTS: string[] = [
     pinned INTEGER NOT NULL DEFAULT 1,
     created_at INTEGER NOT NULL
   )`,
+  `CREATE INDEX IF NOT EXISTS manifest_snapshots_created_idx ON manifest_snapshots(created_at)`,
   `CREATE TABLE IF NOT EXISTS gateway_credentials (
     id TEXT PRIMARY KEY NOT NULL,
     kind TEXT NOT NULL,

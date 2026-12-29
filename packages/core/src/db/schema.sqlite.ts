@@ -643,7 +643,10 @@ export const r2CacheEntries = sqliteTable(
     expiresAt: integer("expires_at"),
     createdAt: integer("created_at").notNull(),
   },
-  (t) => [index("r2_cache_lru_idx").on(t.pinned, t.lastAccessedAt)],
+  (t) => [
+    index("r2_cache_lru_idx").on(t.pinned, t.lastAccessedAt),
+    index("r2_cache_bucket_idx").on(t.bucketId),
+  ],
 );
 
 export const auditLogs = sqliteTable(
@@ -660,7 +663,11 @@ export const auditLogs = sqliteTable(
     detailsJson: text("details_json"),
     createdAt: integer("created_at").notNull(),
   },
-  (t) => [index("audit_created_idx").on(t.createdAt)],
+  (t) => [
+    index("audit_created_idx").on(t.createdAt),
+    index("audit_status_created_idx").on(t.status, t.createdAt),
+    index("audit_org_created_idx").on(t.organizationId, t.createdAt),
+  ],
 );
 
 export const backgroundJobs = sqliteTable(
@@ -680,18 +687,22 @@ export const backgroundJobs = sqliteTable(
   (t) => [index("jobs_status_run_idx").on(t.status, t.runAfter)],
 );
 
-export const manifestSnapshots = sqliteTable("manifest_snapshots", {
-  id: text("id").primaryKey(),
-  channelId: text("channel_id").notNull(),
-  messageId: integer("message_id").notNull(),
-  botId: text("bot_id").notNull(),
-  botFileId: text("bot_file_id").notNull(),
-  sizeBytes: integer("size_bytes").notNull(),
-  objectCount: integer("object_count").notNull(),
-  checksumSha256: text("checksum_sha256").notNull(),
-  pinned: integer("pinned", { mode: "boolean" }).notNull().default(true),
-  createdAt: integer("created_at").notNull(),
-});
+export const manifestSnapshots = sqliteTable(
+  "manifest_snapshots",
+  {
+    id: text("id").primaryKey(),
+    channelId: text("channel_id").notNull(),
+    messageId: integer("message_id").notNull(),
+    botId: text("bot_id").notNull(),
+    botFileId: text("bot_file_id").notNull(),
+    sizeBytes: integer("size_bytes").notNull(),
+    objectCount: integer("object_count").notNull(),
+    checksumSha256: text("checksum_sha256").notNull(),
+    pinned: integer("pinned", { mode: "boolean" }).notNull().default(true),
+    createdAt: integer("created_at").notNull(),
+  },
+  (t) => [index("manifest_snapshots_created_idx").on(t.createdAt)],
+);
 
 // ============================================================================
 // Multi-Protocol Gateway Tables (FUSE POSIX, WebDAV, NFSv4.1, SMB3, iSCSI)

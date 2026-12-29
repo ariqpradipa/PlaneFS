@@ -3,6 +3,21 @@ import { z } from "zod";
 export * from "./permissions.js";
 export * from "./cors.js";
 
+export interface PaginationMetaDTO {
+  page: number;
+  pageSize: number;
+  total: number;
+  totalPages: number;
+  hasNext: boolean;
+  hasPrev: boolean;
+}
+
+export interface PaginationQueryParams {
+  page?: number;
+  pageSize?: number;
+  search?: string;
+}
+
 export const registrationModeSchema = z.enum(["invite_only", "closed", "open", "sso_only"]);
 export type RegistrationMode = z.infer<typeof registrationModeSchema>;
 
