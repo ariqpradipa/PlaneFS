@@ -3,7 +3,15 @@
 // (including 2025+ STREAMING-*-TRAILER + CRC32/CRC32C/CRC64NVME), Zero-Copy Multipart & Copy, Versioning, CORS,
 // Tagging, Lifecycle, Bucket Policies, Object Lock WORM, SSE-S3/SSE-C, and Telegram FloodWait -> 503 SlowDown.
 
-import type { DeploymentProfile } from "@planefs/contracts";
+import {
+  type BucketCorsRule,
+  CorsConfigError,
+  type DeploymentProfile,
+  findMatchingCorsRule,
+  normalizeCorsRules,
+  parseRequestedHeaders,
+  parseStoredCorsRules,
+} from "@planefs/contracts";
 import { and, asc, desc, eq, gt, sql } from "drizzle-orm";
 import type { Context } from "hono";
 import {
@@ -188,6 +196,43 @@ function parseSseCustomerHeaders(headers: Headers): { key: Uint8Array; md5: stri
   return { key: keyBytes, md5: keyMd5 ?? "" };
 }
 
+const DEFAULT_CORS_EXPOSE_HEADERS = [
+  "ETag",
+  "Accept-Ranges",
+  "Content-Range",
+  "Content-Length",
+  "Content-Type",
+  "Last-Modified",
+  "Cache-Control",
+  "x-amz-request-id",
+  "x-amz-id-2",
+  "x-amz-version-id",
+];
+
+function appendVary(headers: Headers, ...names: string[]) {
+  const current = (headers.get("Vary") ?? "")
+    .split(",")
+    .map((v) => v.trim())
+    .filter(Boolean);
+  for (const n of names) {
+    if (!current.some((c) => c.toLowerCase() === n.toLowerCase())) current.push(n);
+  }
+  headers.set("Vary", current.join(", "));
+}
+
+function setCorsRuleHeaders(respHeaders: Headers, origin: string, rule: BucketCorsRule, requestedHeaders?: string[]) {
+  // Same as AWS S3: a rule whose origins include "*" answers "*", otherwise the exact request origin.
+  respHeaders.set("Access-Control-Allow-Origin", rule.AllowedOrigins.includes("*") ? "*" : origin);
+  respHeaders.set("Access-Control-Allow-Methods", rule.AllowedMethods.join(", "));
+  // Echo the requested headers (all of them matched the rule). A literal "*" would not cover
+  // Authorization, which SigV4 header-signed browser uploads send.
+  if (requestedHeaders?.length) respHeaders.set("Access-Control-Allow-Headers", requestedHeaders.join(", "));
+  const expose = new Map<string, string>();
+  for (const h of [...DEFAULT_CORS_EXPOSE_HEADERS, ...(rule.ExposeHeaders ?? [])]) expose.set(h.toLowerCase(), h);
+  respHeaders.set("Access-Control-Expose-Headers", Array.from(expose.values()).join(", "));
+  if (rule.MaxAgeSeconds !== undefined) respHeaders.set("Access-Control-Max-Age", String(rule.MaxAgeSeconds));
+}
+
 function applyBucketCorsHeaders(
   respHeaders: Headers,
   req: Request,
@@ -196,55 +241,32 @@ function applyBucketCorsHeaders(
 ) {
   const origin = req.headers.get("origin");
   if (!origin) return;
-  const defaultExpose = [
-    "ETag",
-    "Accept-Ranges",
-    "Content-Range",
-    "Content-Length",
-    "Content-Type",
-    "Last-Modified",
-    "Cache-Control",
-    "x-amz-request-id",
-    "x-amz-id-2",
-    "x-amz-version-id",
-  ];
-  if (!corsJson) {
+  const rules = parseStoredCorsRules(corsJson);
+  if (!rules) {
     if (allowDefaultReadCors) {
       // Safe non-credentialed read CORS for S3 Presigned URLs & public media (<img>/<video>/<audio>/PDF.js/HLS.js)
       respHeaders.set("Access-Control-Allow-Origin", "*");
       respHeaders.set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
-      respHeaders.set("Access-Control-Expose-Headers", defaultExpose.join(", "));
+      respHeaders.set("Access-Control-Expose-Headers", DEFAULT_CORS_EXPOSE_HEADERS.join(", "));
     }
     return;
   }
-  try {
-    const rules = JSON.parse(corsJson) as Array<{
-      AllowedOrigins?: string[];
-      AllowedMethods?: string[];
-      AllowedHeaders?: string[];
-      ExposeHeaders?: string[];
-      MaxAgeSeconds?: number;
-    }>;
-    for (const rule of rules) {
-      const origins = rule.AllowedOrigins ?? [];
-      const matchOrigin = origins.some((o) => o === "*" || o === origin);
-      if (!matchOrigin) continue;
-      respHeaders.set("Access-Control-Allow-Origin", origins.includes("*") ? "*" : origin);
-      if (rule.AllowedMethods?.length) {
-        respHeaders.set("Access-Control-Allow-Methods", rule.AllowedMethods.join(", "));
-      }
-      if (rule.AllowedHeaders?.length) {
-        respHeaders.set("Access-Control-Allow-Headers", rule.AllowedHeaders.join(", "));
-      }
-      const expose = new Set([...defaultExpose, ...(rule.ExposeHeaders ?? [])]);
-      respHeaders.set("Access-Control-Expose-Headers", Array.from(expose).join(", "));
-      if (rule.MaxAgeSeconds) respHeaders.set("Access-Control-Max-Age", String(rule.MaxAgeSeconds));
-      respHeaders.set("Vary", "Origin");
-      break;
-    }
-  } catch {
-    // ignore invalid CORS JSON
-  }
+  appendVary(respHeaders, "Origin");
+  const rule = findMatchingCorsRule(rules, { origin, method: req.method });
+  if (rule) setCorsRuleHeaders(respHeaders, origin, rule);
+}
+
+/** Evaluates a CORS preflight against the bucket rules. Returns false when no rule allows it. */
+function applyBucketCorsPreflight(respHeaders: Headers, req: Request, rules: BucketCorsRule[]): boolean {
+  appendVary(respHeaders, "Origin", "Access-Control-Request-Method", "Access-Control-Request-Headers");
+  const origin = req.headers.get("origin");
+  const method = req.headers.get("access-control-request-method");
+  if (!origin || !method) return false;
+  const requestHeaders = parseRequestedHeaders(req.headers.get("access-control-request-headers"));
+  const rule = findMatchingCorsRule(rules, { origin, method, requestHeaders });
+  if (!rule) return false;
+  setCorsRuleHeaders(respHeaders, origin, rule, requestHeaders);
+  return true;
 }
 
 export function createS3Handler(opts: S3GatewayOptions) {
@@ -320,8 +342,16 @@ export function createS3Handler(opts: S3GatewayOptions) {
       if (method === "OPTIONS" && bucketName) {
         const [bucket] = await db.select().from(schema.buckets).where(eq(schema.buckets.name, bucketName)).limit(1);
         const h = baseHeaders();
-        if (bucket?.corsJson) {
-          applyBucketCorsHeaders(h, req, bucket.corsJson);
+        const rules = parseStoredCorsRules(bucket?.corsJson);
+        if (rules) {
+          if (!applyBucketCorsPreflight(h, req, rules)) {
+            return errorResp(
+              "AccessForbidden",
+              "CORSResponse: This CORS request is not allowed. The Origin, Access-Control-Request-Method or Access-Control-Request-Headers are not allowed by this bucket's CORS rules.",
+              403,
+              { bucket: bucketName },
+            );
+          }
         } else {
           h.set("Access-Control-Allow-Origin", req.headers.get("origin") || "*");
           h.set("Access-Control-Allow-Methods", "GET, PUT, POST, DELETE, HEAD, OPTIONS");
@@ -631,12 +661,12 @@ export function createS3Handler(opts: S3GatewayOptions) {
         if (sp.has("cors")) {
           if (method === "GET") {
             if (!authorizeBucket(bucket, "read", "s3:GetBucketCORS")) return errorResp("AccessDenied", "Access Denied", 403);
-            if (!bucket.corsJson) return errorResp("NoSuchCORSConfiguration", "The CORS configuration does not exist", 404);
-            const rules = JSON.parse(bucket.corsJson) as Array<any>;
+            const rules = parseStoredCorsRules(bucket.corsJson);
+            if (!rules?.length) return errorResp("NoSuchCORSConfiguration", "The CORS configuration does not exist", 404);
             const xmlRules = rules
               .map(
                 (r) =>
-                  `<CORSRule>${(r.AllowedOrigins ?? []).map((o: string) => `<AllowedOrigin>${xmlEscape(o)}</AllowedOrigin>`).join("")}${(r.AllowedMethods ?? []).map((m: string) => `<AllowedMethod>${xmlEscape(m)}</AllowedMethod>`).join("")}${(r.AllowedHeaders ?? []).map((hd: string) => `<AllowedHeader>${xmlEscape(hd)}</AllowedHeader>`).join("")}${(r.ExposeHeaders ?? []).map((hd: string) => `<ExposeHeader>${xmlEscape(hd)}</ExposeHeader>`).join("")}${r.MaxAgeSeconds ? `<MaxAgeSeconds>${r.MaxAgeSeconds}</MaxAgeSeconds>` : ""}</CORSRule>`,
+                  `<CORSRule>${r.ID ? `<ID>${xmlEscape(r.ID)}</ID>` : ""}${r.AllowedOrigins.map((o) => `<AllowedOrigin>${xmlEscape(o)}</AllowedOrigin>`).join("")}${r.AllowedMethods.map((m) => `<AllowedMethod>${xmlEscape(m)}</AllowedMethod>`).join("")}${(r.AllowedHeaders ?? []).map((hd) => `<AllowedHeader>${xmlEscape(hd)}</AllowedHeader>`).join("")}${(r.ExposeHeaders ?? []).map((hd) => `<ExposeHeader>${xmlEscape(hd)}</ExposeHeader>`).join("")}${r.MaxAgeSeconds !== undefined ? `<MaxAgeSeconds>${r.MaxAgeSeconds}</MaxAgeSeconds>` : ""}</CORSRule>`,
               )
               .join("");
             return xmlResp(`<?xml version="1.0" encoding="UTF-8"?><CORSConfiguration xmlns="${S3_XMLNS}">${xmlRules}</CORSConfiguration>`);
@@ -647,13 +677,22 @@ export function createS3Handler(opts: S3GatewayOptions) {
             const parsed = parseS3Xml(new TextDecoder().decode(body));
             const rawRules = parsed?.CORSConfiguration?.CORSRule;
             const list = Array.isArray(rawRules) ? rawRules : rawRules ? [rawRules] : [];
-            const normalized = list.map((r: any) => ({
-              AllowedOrigins: Array.isArray(r.AllowedOrigin) ? r.AllowedOrigin : r.AllowedOrigin ? [r.AllowedOrigin] : [],
-              AllowedMethods: Array.isArray(r.AllowedMethod) ? r.AllowedMethod : r.AllowedMethod ? [r.AllowedMethod] : [],
-              AllowedHeaders: Array.isArray(r.AllowedHeader) ? r.AllowedHeader : r.AllowedHeader ? [r.AllowedHeader] : [],
-              ExposeHeaders: Array.isArray(r.ExposeHeader) ? r.ExposeHeader : r.ExposeHeader ? [r.ExposeHeader] : [],
-              MaxAgeSeconds: r.MaxAgeSeconds ? Number(r.MaxAgeSeconds) : undefined,
-            }));
+            let normalized: BucketCorsRule[];
+            try {
+              normalized = normalizeCorsRules(
+                list.map((r: any) => ({
+                  ...(r?.ID != null ? { ID: String(r.ID) } : {}),
+                  AllowedOrigins: r?.AllowedOrigin,
+                  AllowedMethods: r?.AllowedMethod,
+                  ...(r?.AllowedHeader != null ? { AllowedHeaders: r.AllowedHeader } : {}),
+                  ...(r?.ExposeHeader != null ? { ExposeHeaders: r.ExposeHeader } : {}),
+                  ...(r?.MaxAgeSeconds != null ? { MaxAgeSeconds: String(r.MaxAgeSeconds) } : {}),
+                })),
+              );
+            } catch (err) {
+              if (err instanceof CorsConfigError) return errorResp("InvalidRequest", err.message, 400);
+              return errorResp("MalformedXML", "The XML you provided was not well-formed", 400);
+            }
             await db.update(schema.buckets).set({ corsJson: JSON.stringify(normalized) }).where(eq(schema.buckets.id, bucket.id));
             return new Response(null, { status: 200, headers: baseHeaders() });
           }
