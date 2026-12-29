@@ -161,15 +161,31 @@ export class InMemoryBotPoolCoordinator implements BotPoolCoordinator {
         throw new TelegramFloodWaitError(waitSec, undefined, `All ${bots.length} bots in FloodWait for ${waitSec}s`);
       }
 
-      // Least-loaded with weighted round-robin tie-breaker
-      healthy.sort((a, b) => {
-        const loadA = (this.activeStreams.get(a.id) ?? 0) / Math.max(1, a.weight);
-        const loadB = (this.activeStreams.get(b.id) ?? 0) / Math.max(1, b.weight);
-        if (loadA !== loadB) return loadA - loadB;
-        return this.pruneAndCountMinute(a.id, now) - this.pruneAndCountMinute(b.id, now);
+      // Prefer bots below their maxConcurrency cap; fall back to all healthy bots if saturated
+      const underCap = healthy.filter((b) => (this.activeStreams.get(b.id) ?? 0) < Math.max(1, b.maxConcurrency || 4));
+      const pool = underCap.length > 0 ? underCap : healthy;
+
+      // Smooth weighted least-load + weighted 1-minute request rate + full-pool round-robin tie-breaker.
+      // Works evenly across any bot count (1..N) and honors proportional weights for both sequential & parallel traffic!
+      const score = (b: DecryptedBot) => {
+        const w = Math.max(1, b.weight || 1);
+        const activeLoad = (this.activeStreams.get(b.id) ?? 0) / w;
+        const rateLoad = this.pruneAndCountMinute(b.id, now) / w;
+        return { activeLoad, rateLoad };
+      };
+
+      const scored = pool.map((bot) => ({ bot, ...score(bot) }));
+      scored.sort((a, b) => {
+        if (Math.abs(a.activeLoad - b.activeLoad) > 1e-9) return a.activeLoad - b.activeLoad;
+        if (Math.abs(a.rateLoad - b.rateLoad) > 1e-9) return a.rateLoad - b.rateLoad;
+        return 0;
       });
-      chosen = healthy[this.rrCursor % Math.min(healthy.length, 2)] ?? healthy[0]!;
-      this.rrCursor = (this.rrCursor + 1) % 10_000;
+      const best = scored[0]!;
+      const tied = scored.filter(
+        (s) => Math.abs(s.activeLoad - best.activeLoad) <= 1e-9 && Math.abs(s.rateLoad - best.rateLoad) <= 1e-9,
+      );
+      chosen = tied[this.rrCursor % tied.length]!.bot;
+      this.rrCursor = (this.rrCursor + 1) % 1_000_000;
     }
 
     const bot = chosen;

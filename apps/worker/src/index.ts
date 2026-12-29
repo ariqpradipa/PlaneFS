@@ -75,9 +75,15 @@ export class BotCoordinatorDO implements DurableObject {
         flood_wait_until INTEGER NOT NULL DEFAULT 0,
         active_streams INTEGER NOT NULL DEFAULT 0,
         req_count_window INTEGER NOT NULL DEFAULT 0,
-        window_start INTEGER NOT NULL DEFAULT 0
+        window_start INTEGER NOT NULL DEFAULT 0,
+        last_used_at INTEGER NOT NULL DEFAULT 0
       );
     `);
+    try {
+      this.sql.exec("ALTER TABLE bot_state ADD COLUMN last_used_at INTEGER NOT NULL DEFAULT 0");
+    } catch {
+      // Column already exists on newer Durable Objects
+    }
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -93,7 +99,7 @@ export class BotCoordinatorDO implements DurableObject {
 
     if (url.pathname === "/acquire" && request.method === "POST") {
       const { bots, preferredBotId } = (await request.json()) as {
-        bots: Array<{ id: string; weight: number; floodWaitUntil: number }>;
+        bots: Array<{ id: string; weight: number; maxConcurrency?: number; floodWaitUntil: number }>;
         preferredBotId?: string;
       };
       const now = Date.now();
@@ -103,6 +109,7 @@ export class BotCoordinatorDO implements DurableObject {
         active_streams: number;
         req_count_window: number;
         window_start: number;
+        last_used_at?: number;
       }>;
       const stateMap = new Map(rows.map((r) => [r.bot_id, r]));
 
@@ -121,12 +128,28 @@ export class BotCoordinatorDO implements DurableObject {
           const retryAfter = Math.max(1, Math.ceil((soonest - now) / 1000));
           return Response.json({ ok: false, retryAfter }, { status: 429 });
         }
-        healthy.sort((a, b) => {
+        const underCap = healthy.filter((b) => {
+          const st = stateMap.get(b.id);
+          return Number(st?.active_streams || 0) < Math.max(1, b.maxConcurrency || 4);
+        });
+        const pool = underCap.length > 0 ? underCap : healthy;
+        const effectiveReqs = (botId: string) => {
+          const st = stateMap.get(botId);
+          if (!st || now - Number(st.window_start || 0) > 60_000) return 0;
+          return Number(st.req_count_window || 0);
+        };
+        pool.sort((a, b) => {
+          const wa = Math.max(1, a.weight || 1);
+          const wb = Math.max(1, b.weight || 1);
           const sa = stateMap.get(a.id);
           const sb = stateMap.get(b.id);
-          return Number(sa?.active_streams || 0) / Math.max(1, a.weight) - Number(sb?.active_streams || 0) / Math.max(1, b.weight);
+          const activeDiff = Number(sa?.active_streams || 0) / wa - Number(sb?.active_streams || 0) / wb;
+          if (Math.abs(activeDiff) > 1e-9) return activeDiff;
+          const rateDiff = effectiveReqs(a.id) / wa - effectiveReqs(b.id) / wb;
+          if (Math.abs(rateDiff) > 1e-9) return rateDiff;
+          return Number(sa?.last_used_at || 0) - Number(sb?.last_used_at || 0);
         });
-        chosen = healthy[0]!;
+        chosen = pool[0]!;
       }
 
       const st = stateMap.get(chosen.id);
@@ -135,17 +158,20 @@ export class BotCoordinatorDO implements DurableObject {
       const nextWindowStart = resetWindow ? now : Number(st.window_start);
 
       this.sql.exec(
-        `INSERT INTO bot_state (bot_id, flood_wait_until, active_streams, req_count_window, window_start)
-         VALUES (?, 0, 1, ?, ?)
+        `INSERT INTO bot_state (bot_id, flood_wait_until, active_streams, req_count_window, window_start, last_used_at)
+         VALUES (?, 0, 1, ?, ?, ?)
          ON CONFLICT(bot_id) DO UPDATE SET
            active_streams = active_streams + 1,
            req_count_window = ?,
-           window_start = ?`,
+           window_start = ?,
+           last_used_at = ?`,
         chosen.id,
         nextCount,
         nextWindowStart,
+        now,
         nextCount,
         nextWindowStart,
+        now,
       );
 
       return Response.json({ ok: true, botId: chosen.id });
@@ -204,7 +230,12 @@ class DurableObjectBotCoordinator implements BotPoolCoordinator {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
-        bots: bots.map((b) => ({ id: b.id, weight: b.weight, floodWaitUntil: b.floodWaitUntil })),
+        bots: bots.map((b) => ({
+          id: b.id,
+          weight: b.weight,
+          maxConcurrency: b.maxConcurrency,
+          floodWaitUntil: b.floodWaitUntil,
+        })),
         preferredBotId,
       }),
     });

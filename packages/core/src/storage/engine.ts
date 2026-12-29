@@ -55,6 +55,7 @@ import {
 import { RustEngineTransport } from "../telegram/engine-client.js";
 import { MemoryTelegramTransport } from "../telegram/mock-transport.js";
 import {
+  type BotLease,
   type BotPoolCoordinator,
   type DecryptedBot,
   InMemoryBotPoolCoordinator,
@@ -671,28 +672,49 @@ export class PlanefsStorageEngine {
       throw new S3DomainError("ServiceUnavailable", "No primary Telegram channel configured in storage pool", 503);
     }
 
-    // Consistent channel selection across primary channels
-    const targetPrimary = primaryChannels[params.chunkIndex % primaryChannels.length]!;
-    const targetChannels: StorageChannelInfo[] = [targetPrimary];
-    if (params.bucket.replicationFactor > 1 && replicaChannels.length > 0) {
-      const needed = Math.min(params.bucket.replicationFactor - 1, replicaChannels.length);
-      for (let r = 0; r < needed; r++) {
-        targetChannels.push(replicaChannels[(params.chunkIndex + r) % replicaChannels.length]!);
-      }
-    }
+    // Uniform deterministic placement from SHA-256 chunkHash so ALL uploads (small files,
+    // multi-chunk objects, and S3/rclone multipart parts) balance evenly across 1..N primary
+    // channels and 1..M replica channels instead of hot-spotting primary[0] on chunkIndex=0!
+    const hashSlot = parseInt(chunkHash.slice(0, 8), 16) >>> 0;
+    const rotateList = <T,>(items: T[], startOffset: number): T[] => {
+      if (items.length <= 1) return [...items];
+      const start = ((startOffset % items.length) + items.length) % items.length;
+      return [...items.slice(start), ...items.slice(0, start)];
+    };
 
-    // Upload to Telegram FIRST before mutating DB so failed uploads NEVER leave orphan zero-replica chunks!
-    const uploadedReceipts: Array<{ channel: StorageChannelInfo; receipt: UploadedChunkReceipt }> = [];
-    const maxAttempts = Math.min(3, Math.max(1, bots.length));
+    const orderedPrimaries = rotateList(primaryChannels, hashSlot);
+    const orderedReplicas = rotateList(replicaChannels, hashSlot);
 
-    for (const channel of targetChannels) {
-      let uploaded = false;
-      let lastErr: unknown;
+    // Helper: upload a copy to a specific channel with multi-bot failover, preferring bots
+    // not already holding another replica of this exact chunk (cross-bot failure-domain isolation!).
+    const uploadCopyToChannel = async (
+      channel: StorageChannelInfo,
+      excludePreferredBotIds: Set<string>,
+    ): Promise<UploadedChunkReceipt> => {
+      const preferredBots = bots.filter((b) => !excludePreferredBotIds.has(b.id));
+      const botOrderPool = preferredBots.length > 0 ? preferredBots : bots;
+      const maxAttempts = Math.min(6, Math.max(1, bots.length));
       const triedBotIds = new Set<string>();
+      let lastErr: unknown;
+
       for (let attempt = 0; attempt < maxAttempts; attempt++) {
-        const remainingBots = bots.filter((b) => !triedBotIds.has(b.id));
-        const candidateBots = remainingBots.length > 0 ? remainingBots : bots;
-        const lease = await this.coordinator.acquireBot(candidateBots);
+        const untriedPreferred = botOrderPool.filter((b) => !triedBotIds.has(b.id));
+        const untriedAny = bots.filter((b) => !triedBotIds.has(b.id));
+        const candidateBots = untriedPreferred.length > 0 ? untriedPreferred : untriedAny;
+        if (candidateBots.length === 0) break;
+
+        let lease: BotLease;
+        try {
+          lease = await this.coordinator.acquireBot(candidateBots);
+        } catch (err) {
+          lastErr = err;
+          // If preferred distinct bots are all in FloodWait, widen to remaining healthy bots in pool
+          if (candidateBots !== untriedAny && untriedAny.length > 0) {
+            for (const b of candidateBots) triedBotIds.add(b.id);
+            continue;
+          }
+          break;
+        }
         triedBotIds.add(lease.bot.id);
         try {
           const receipt = await transport.uploadChunk({
@@ -702,9 +724,7 @@ export class PlanefsStorageEngine {
             obfuscatedFilename: `${randomHex(16)}.bin`,
           });
           lease.release(payloadToStore.length);
-          uploadedReceipts.push({ channel, receipt });
-          uploaded = true;
-          break;
+          return receipt;
         } catch (err) {
           lease.release(0);
           lastErr = err;
@@ -713,18 +733,75 @@ export class PlanefsStorageEngine {
             this.onMetricsEvent?.({ kind: "floodwait", bytes: 0, bucket: params.bucket.name });
             continue;
           }
-          // Fail over to another bot in the pool on transient errors when multiple bots exist
           if (attempt + 1 < maxAttempts) {
             continue;
           }
           throw err;
         }
       }
-      if (!uploaded) {
-        if (lastErr instanceof TelegramFloodWaitError) {
-          throw new S3DomainError("SlowDown", lastErr.message, 503, undefined, lastErr.retryAfterSeconds);
+      if (lastErr instanceof TelegramFloodWaitError) {
+        throw new S3DomainError("SlowDown", lastErr.message, 503, undefined, lastErr.retryAfterSeconds);
+      }
+      throw lastErr ?? new Error("Chunk upload failed");
+    };
+
+    // Upload to Telegram FIRST before mutating DB so failed uploads NEVER leave orphan zero-replica chunks!
+    const uploadedReceipts: Array<{ channel: StorageChannelInfo; receipt: UploadedChunkReceipt }> = [];
+    const usedChannelIds = new Set<string>();
+    const usedReplicaBotIds = new Set<string>();
+
+    // 1. Primary placement with automatic failover across all configured primary channels (1..N)
+    let primaryErr: unknown;
+    for (const primaryChannel of orderedPrimaries) {
+      try {
+        const receipt = await uploadCopyToChannel(primaryChannel, usedReplicaBotIds);
+        uploadedReceipts.push({ channel: primaryChannel, receipt });
+        usedChannelIds.add(primaryChannel.id);
+        usedReplicaBotIds.add(receipt.botId);
+        primaryErr = undefined;
+        break;
+      } catch (err) {
+        primaryErr = err;
+      }
+    }
+    if (uploadedReceipts.length === 0) {
+      throw primaryErr ?? new Error("Primary chunk upload failed across all primary channels");
+    }
+
+    // 2. Replica placement when bucket.replicationFactor > 1:
+    //    Prefers dedicated `replica` channels first; if fewer replica channels exist than requested,
+    //    spills safely onto remaining unused `primary` channels so multi-primary pools still achieve
+    //    cross-channel + cross-bot redundancy!
+    const desiredTotalCopies = Math.max(
+      1,
+      Math.min(params.bucket.replicationFactor, primaryChannels.length + replicaChannels.length),
+    );
+    const neededReplicas = desiredTotalCopies - 1;
+    if (neededReplicas > 0) {
+      const candidateReplicaChannels: StorageChannelInfo[] = [
+        ...orderedReplicas.filter((c) => !usedChannelIds.has(c.id)),
+        ...orderedPrimaries.filter((c) => !usedChannelIds.has(c.id)),
+      ];
+      let lastReplicaErr: unknown;
+      let writtenReplicas = 0;
+      for (const repChannel of candidateReplicaChannels) {
+        if (writtenReplicas >= neededReplicas) break;
+        try {
+          const receipt = await uploadCopyToChannel(repChannel, usedReplicaBotIds);
+          uploadedReceipts.push({ channel: repChannel, receipt });
+          usedChannelIds.add(repChannel.id);
+          usedReplicaBotIds.add(receipt.botId);
+          writtenReplicas++;
+        } catch (err) {
+          lastReplicaErr = err;
         }
-        throw lastErr ?? new Error("Chunk upload failed");
+      }
+      if (writtenReplicas < neededReplicas && lastReplicaErr) {
+        // Primary copy succeeded; if strict replication failed across every candidate replica channel,
+        // surface the error only when zero replicas could be written for a required replicationFactor > 1.
+        if (writtenReplicas === 0 && candidateReplicaChannels.length > 0) {
+          throw lastReplicaErr;
+        }
       }
     }
 
@@ -848,6 +925,33 @@ export class PlanefsStorageEngine {
 
       const { bots, channels, transport } = await this.resolvePoolContext(params.bucket);
       const chanMap = new Map(channels.map((c) => [c.id, c]));
+      const botMap = new Map(bots.map((b) => [b.id, b]));
+      const nowMs = Date.now();
+
+      // Prioritize replicas whose uploader bot is enabled and NOT currently in FloodWait.
+      // On Bot API (!supportsCrossBotRead), Telegram strictly scopes file_id to the uploading bot,
+      // so trying healthy replicas first avoids wasted calls and guarantees clean cross-bot failover!
+      const replicaPriority = (rep: (typeof replicas)[number]) => {
+        if (transport.supportsCrossBotRead) return 0;
+        const uploader = botMap.get(rep.uploaderBotId);
+        if (!uploader) return 2;
+        const fw = Math.max(uploader.floodWaitUntil ?? 0, this.coordinator.getBotStats(uploader.id).floodWaitUntil ?? 0);
+        return fw <= nowMs ? 0 : 1;
+      };
+      const orderedReplicas = [...replicas].sort((a, b) => replicaPriority(a) - replicaPriority(b));
+
+      const acquireBotForReplica = async (rep: (typeof replicas)[number]): Promise<BotLease | null> => {
+        if (transport.supportsCrossBotRead) {
+          return await this.coordinator.acquireBot(bots);
+        }
+        const uploader = botMap.get(rep.uploaderBotId);
+        if (!uploader) {
+          return null;
+        }
+        // Pass ONLY [uploader] so Bot API never sends a botFileId to the wrong bot token!
+        return await this.coordinator.acquireBot([uploader], uploader.id);
+      };
+
       let lastErr: unknown;
 
       // Partial-frame seek fast path for range-capable transports (Rust planefs-engine / MTProto):
@@ -867,11 +971,17 @@ export class PlanefsStorageEngine {
           params.chunk.plaintextSize,
           frameSize,
         );
-        for (const rep of replicas) {
+        for (const rep of orderedReplicas) {
           const channel = chanMap.get(rep.channelId);
           if (!channel) continue;
-          const preferredBotId = transport.supportsCrossBotRead ? undefined : rep.uploaderBotId;
-          const lease = await this.coordinator.acquireBot(bots, preferredBotId);
+          let lease: BotLease | null;
+          try {
+            lease = await acquireBotForReplica(rep);
+          } catch (err) {
+            lastErr = err;
+            continue;
+          }
+          if (!lease) continue;
           try {
             const [header32, partialFrames] = await Promise.all([
               transport.downloadChunk({
@@ -921,11 +1031,17 @@ export class PlanefsStorageEngine {
         }
       }
 
-      for (const rep of replicas) {
+      for (const rep of orderedReplicas) {
         const channel = chanMap.get(rep.channelId);
         if (!channel) continue;
-        const preferredBotId = transport.supportsCrossBotRead ? undefined : rep.uploaderBotId;
-        const lease = await this.coordinator.acquireBot(bots, preferredBotId);
+        let lease: BotLease | null;
+        try {
+          lease = await acquireBotForReplica(rep);
+        } catch (err) {
+          lastErr = err;
+          continue;
+        }
+        if (!lease) continue;
         try {
           ciphertext = await transport.downloadChunk({
             bot: lease.bot,
@@ -3460,6 +3576,17 @@ export class PlanefsStorageEngine {
       channelRows.map((c: any) => [c.id, { id: c.id, poolId: c.poolId, chatId: c.chatId, title: c.title, role: c.role }]),
     );
 
+    const { transport: activeTransport } = await this.resolveActiveTransport();
+    const enabledBotsByPool = new Map<string, DecryptedBot[]>();
+    for (const b of botRows) {
+      if (!b.enabled) continue;
+      const dec = botMap.get(b.id);
+      if (!dec) continue;
+      const list = enabledBotsByPool.get(dec.poolId) ?? [];
+      list.push(dec);
+      enabledBotsByPool.set(dec.poolId, list);
+    }
+
     for (const ch of candidates) {
       if (ch.refCount > 0) continue;
       const replicas = await this.db
@@ -3468,14 +3595,22 @@ export class PlanefsStorageEngine {
         .where(eq(schema.chunkReplicas.chunkHash, ch.chunkHash));
 
       for (const rep of replicas) {
-        const bot = botMap.get(rep.uploaderBotId);
         const channel = chanMap.get(rep.channelId);
-        if (bot && channel) {
+        if (!channel) continue;
+        // Prefer the original uploader bot; if it was retired/disabled or fails, fall back to
+        // another enabled admin bot in the same pool (deleteMessage works for any channel admin bot!).
+        const primaryBot = botMap.get(rep.uploaderBotId);
+        const poolFallbacks = (enabledBotsByPool.get(channel.poolId) ?? []).filter((b) => b.id !== rep.uploaderBotId);
+        const deleteCandidates = primaryBot ? [primaryBot, ...poolFallbacks] : poolFallbacks;
+        for (const bot of deleteCandidates.slice(0, 3)) {
           try {
-            const ok = await this.defaultTransport.deleteMessage({ bot, channel, messageId: rep.messageId });
-            if (ok) deletedMessages++;
+            const ok = await activeTransport.deleteMessage({ bot, channel, messageId: rep.messageId });
+            if (ok) {
+              deletedMessages++;
+              break;
+            }
           } catch {
-            // Leave best-effort; retry next sweep or ignore already-deleted messages
+            // Try fallback bot or leave best-effort for next sweep
           }
         }
       }
@@ -3666,54 +3801,76 @@ export class PlanefsStorageEngine {
   }
 
   async createAndPinTelegramManifestSnapshot() {
-    const manifestChannels = await this.db
-      .select()
-      .from(schema.telegramChannels)
-      .where(eq(schema.telegramChannels.role, "manifest"))
-      .limit(1);
-    const fallbackChannels =
+    const allChannels = await this.db.select().from(schema.telegramChannels);
+    const manifestChannels = allChannels.filter((c: any) => c.role === "manifest");
+    const primaryFallback = allChannels.filter((c: any) => c.role === "primary");
+    const targetChannelRows =
       manifestChannels.length > 0
         ? manifestChannels
-        : await this.db.select().from(schema.telegramChannels).limit(1);
-    if (fallbackChannels.length === 0) {
+        : primaryFallback.length > 0
+          ? [primaryFallback[0]!]
+          : allChannels.length > 0
+            ? [allChannels[0]!]
+            : [];
+    if (targetChannelRows.length === 0) {
       throw new Error("No Telegram channel configured to store manifest snapshot");
-    }
-    const channelRow = fallbackChannels[0]!;
-    const botRows = await this.db
-      .select()
-      .from(schema.telegramBots)
-      .where(and(eq(schema.telegramBots.poolId, channelRow.poolId), eq(schema.telegramBots.enabled, true)));
-    if (botRows.length === 0) {
-      throw new Error("No enabled Telegram bot found for manifest channel pool");
     }
 
     const masterKey = await this.getMasterKey();
-    const bots: DecryptedBot[] = [];
-    for (const b of botRows) {
-      bots.push({
-        id: b.id,
-        poolId: b.poolId,
-        label: b.label,
-        username: b.username,
-        token: await decryptSecretString(masterKey, b.encToken),
-        weight: b.weight,
-        maxConcurrency: b.maxConcurrency,
-        floodWaitUntil: b.floodWaitUntil,
-      });
-    }
-
+    const poolRows = await this.db.select().from(schema.storagePools);
+    const poolMap = new Map<string, any>(poolRows.map((p: any) => [p.id, p]));
     const exported = await this.exportPortableMetadata();
     const plainBytes = new TextEncoder().encode(JSON.stringify(exported));
+    const snapTs = Date.now();
     const enc = await encryptChunkPfenc1(masterKey, plainBytes, {
       tenantId: "system",
       bucketId: "manifest",
-      objectId: `snap_${Date.now()}`,
+      objectId: `snap_${snapTs}`,
       chunkIndex: 0,
     });
     const checksumSha256 = await sha256Hex(enc.ciphertext);
 
-    const lease = await this.coordinator.acquireBot(bots);
-    try {
+    const createdSnapshots: Array<{
+      id: string;
+      channelId: string;
+      messageId: number;
+      sizeBytes: number;
+      objectCount: number;
+      pinned: boolean;
+      checksumSha256: string;
+      createdAt: number;
+    }> = [];
+    const usedManifestBotIds = new Set<string>();
+    let lastErr: unknown;
+
+    // Replicate & pin the encrypted DR manifest to EVERY configured `manifest` channel (1..K),
+    // using the active transport and distinct bots with full multi-bot FloodWait failover!
+    for (const channelRow of targetChannelRows) {
+      const botRows = await this.db
+        .select()
+        .from(schema.telegramBots)
+        .where(and(eq(schema.telegramBots.poolId, channelRow.poolId), eq(schema.telegramBots.enabled, true)));
+      if (botRows.length === 0) {
+        lastErr = new Error(`No enabled Telegram bot found for manifest channel pool '${channelRow.poolId}'`);
+        continue;
+      }
+
+      const bots: DecryptedBot[] = [];
+      for (const b of botRows) {
+        bots.push({
+          id: b.id,
+          poolId: b.poolId,
+          label: b.label,
+          username: b.username,
+          token: await decryptSecretString(masterKey, b.encToken),
+          weight: b.weight,
+          maxConcurrency: b.maxConcurrency,
+          floodWaitUntil: b.floodWaitUntil,
+        });
+      }
+
+      const pool = poolMap.get(channelRow.poolId);
+      const { transport } = await this.resolveActiveTransport(pool?.transportMode);
       const channelInfo: StorageChannelInfo = {
         id: channelRow.id,
         poolId: channelRow.poolId,
@@ -3721,39 +3878,89 @@ export class PlanefsStorageEngine {
         title: channelRow.title,
         role: channelRow.role as any,
       };
-      const receipt = await this.defaultTransport.uploadChunk({
-        bot: lease.bot,
-        channel: channelInfo,
-        data: enc.ciphertext,
-        obfuscatedFilename: `planefs_manifest_${Date.now()}.pfe1`,
-      });
-      let pinned = false;
-      if (this.defaultTransport.pinMessage) {
-        pinned = await this.defaultTransport.pinMessage({
-          bot: lease.bot,
-          channel: channelInfo,
-          messageId: receipt.messageId,
-        });
+
+      const maxAttempts = Math.min(6, Math.max(1, bots.length));
+      const triedBotIds = new Set<string>();
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        const distinctUnused = bots.filter((b) => !triedBotIds.has(b.id) && !usedManifestBotIds.has(b.id));
+        const anyUntried = bots.filter((b) => !triedBotIds.has(b.id));
+        const candidateBots = distinctUnused.length > 0 ? distinctUnused : anyUntried;
+        if (candidateBots.length === 0) break;
+
+        let lease: BotLease;
+        try {
+          lease = await this.coordinator.acquireBot(candidateBots);
+        } catch (err) {
+          lastErr = err;
+          if (candidateBots !== anyUntried && anyUntried.length > 0) {
+            for (const b of candidateBots) triedBotIds.add(b.id);
+            continue;
+          }
+          break;
+        }
+        triedBotIds.add(lease.bot.id);
+        try {
+          const receipt = await transport.uploadChunk({
+            bot: lease.bot,
+            channel: channelInfo,
+            data: enc.ciphertext,
+            obfuscatedFilename: `planefs_manifest_${snapTs}.pfe1`,
+          });
+          let pinned = false;
+          if (transport.pinMessage) {
+            pinned = await transport.pinMessage({
+              bot: lease.bot,
+              channel: channelInfo,
+              messageId: receipt.messageId,
+            });
+          }
+          const id = `snap_${randomHex(8)}`;
+          const now = Date.now();
+          await this.db.insert(schema.manifestSnapshots).values({
+            id,
+            channelId: channelRow.id,
+            messageId: receipt.messageId,
+            botId: receipt.botId,
+            botFileId: receipt.botFileId,
+            sizeBytes: enc.ciphertext.length,
+            objectCount: exported.objectVersions.length,
+            checksumSha256,
+            pinned,
+            createdAt: now,
+          });
+          lease.release(enc.ciphertext.length);
+          usedManifestBotIds.add(receipt.botId);
+          createdSnapshots.push({
+            id,
+            channelId: channelRow.id,
+            messageId: receipt.messageId,
+            sizeBytes: enc.ciphertext.length,
+            objectCount: exported.objectVersions.length,
+            pinned,
+            checksumSha256,
+            createdAt: now,
+          });
+          break;
+        } catch (err) {
+          lease.release(0);
+          lastErr = err;
+          if (err instanceof TelegramFloodWaitError) {
+            await lease.reportFloodWait(err.retryAfterSeconds);
+            this.onMetricsEvent?.({ kind: "floodwait", bytes: 0, bucket: "manifest" });
+            continue;
+          }
+        }
       }
-      const id = `snap_${randomHex(8)}`;
-      const now = Date.now();
-      await this.db.insert(schema.manifestSnapshots).values({
-        id,
-        channelId: channelRow.id,
-        messageId: receipt.messageId,
-        botId: receipt.botId,
-        botFileId: receipt.botFileId,
-        sizeBytes: enc.ciphertext.length,
-        objectCount: exported.objectVersions.length,
-        checksumSha256,
-        pinned,
-        createdAt: now,
-      });
-      lease.release(enc.ciphertext.length);
-      return { id, messageId: receipt.messageId, sizeBytes: enc.ciphertext.length, objectCount: exported.objectVersions.length, pinned, checksumSha256, createdAt: now };
-    } catch (err) {
-      lease.release(0);
-      throw err;
     }
+
+    if (createdSnapshots.length === 0) {
+      throw lastErr ?? new Error("Failed to upload manifest snapshot to any configured Telegram channel");
+    }
+    const primarySnap = createdSnapshots[0]!;
+    return {
+      ...primarySnap,
+      replicatedCount: createdSnapshots.length,
+      snapshots: createdSnapshots,
+    };
   }
 }
