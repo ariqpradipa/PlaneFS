@@ -7,7 +7,10 @@ import {
   applySqliteSchemaSync,
   createPlanefsApp,
   createS3AccessKeyRecord,
+  deriveSigV4SigningKey,
+  hmacSha256Hex,
   MemoryTelegramTransport,
+  sha256Hex,
   sqliteSchema,
 } from "@planefs/core";
 import { eq } from "drizzle-orm";
@@ -23,6 +26,8 @@ describe("Bucket CORS rules via the console API and the S3 gateway", () => {
   let baseURL = "";
   let cookie = "";
   let s3: S3Client;
+  let s3AccessKey = "";
+  let s3SecretKey = "";
 
   const mgmt = (path: string, init?: RequestInit) =>
     fetch(`${baseURL}/_planefs/api/v1${path}`, {
@@ -100,6 +105,8 @@ describe("Bucket CORS rules via the console API and the S3 gateway", () => {
       label: "CORS test key",
       scopes: [{ bucket: "*", prefix: "*", actions: ["read", "write", "delete", "list", "admin"] }],
     });
+    s3AccessKey = key.accessKeyId;
+    s3SecretKey = key.secretAccessKey;
     s3 = new S3Client({
       region: "us-east-1",
       endpoint: baseURL,
@@ -193,6 +200,8 @@ describe("Bucket CORS rules via the console API and the S3 gateway", () => {
       const denied = await preflight("photo.jpg", origin, method);
       expect(denied.status).toBe(403);
       expect(denied.headers.get("access-control-allow-origin")).toBeNull();
+      expect(denied.headers.get("vary")).toContain("Origin");
+      expect(denied.headers.get("vary")).toContain("Access-Control-Request-Method");
     }
   });
 
@@ -225,13 +234,108 @@ describe("Bucket CORS rules via the console API and the S3 gateway", () => {
     // Previous rules are untouched
     const still = (await (await mgmt(`/buckets/${BUCKET}/cors`)).json()) as { rules: unknown[] };
     expect(still.rules).toHaveLength(2);
+
+    // Malformed / XXE XML returns 400 MalformedXML instead of 500 InternalError
+    const signedPutCors = async (rawXml: string) => {
+      const targetUrl = new URL(`${baseURL}/${BUCKET}?cors`);
+      const now = new Date();
+      const pad = (n: number) => String(n).padStart(2, "0");
+      const dateStamp = `${now.getUTCFullYear()}${pad(now.getUTCMonth() + 1)}${pad(now.getUTCDate())}`;
+      const amzDate = `${dateStamp}T${pad(now.getUTCHours())}${pad(now.getUTCMinutes())}${pad(now.getUTCSeconds())}Z`;
+      const payloadHash = await sha256Hex(new TextEncoder().encode(rawXml));
+      const scope = `${dateStamp}/us-east-1/s3/aws4_request`;
+      const canonicalHeaders = `host:${targetUrl.host}\nx-amz-content-sha256:${payloadHash}\nx-amz-date:${amzDate}\n`;
+      const signedHeaders = "host;x-amz-content-sha256;x-amz-date";
+      const canonicalReq = `PUT\n/${BUCKET}\ncors=\n${canonicalHeaders}\n${signedHeaders}\n${payloadHash}`;
+      const sts = `AWS4-HMAC-SHA256\n${amzDate}\n${scope}\n${await sha256Hex(canonicalReq)}`;
+      const signingKey = await deriveSigV4SigningKey(s3SecretKey, dateStamp, "us-east-1", "s3");
+      const signature = await hmacSha256Hex(signingKey, sts);
+      return fetch(targetUrl.toString(), {
+        method: "PUT",
+        headers: {
+          "content-type": "application/xml",
+          "x-amz-content-sha256": payloadHash,
+          "x-amz-date": amzDate,
+          authorization: `AWS4-HMAC-SHA256 Credential=${s3AccessKey}/${scope}, SignedHeaders=${signedHeaders}, Signature=${signature}`,
+        },
+        body: rawXml,
+      });
+    };
+
+    const xxeRes = await signedPutCors(
+      `<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><CORSConfiguration/>`,
+    );
+    expect(xxeRes.status).toBe(400);
+    expect(await xxeRes.text()).toContain("<Code>MalformedXML</Code>");
+
+    // Missing <CORSConfiguration> root also returns 400 MalformedXML
+    const badRootRes = await signedPutCors(`<?xml version="1.0"?><WrongRoot/>`);
+    expect(badRootRes.status).toBe(400);
+    expect(await badRootRes.text()).toContain("<Code>MalformedXML</Code>");
   });
 
-  it("removes rules from the console", async () => {
+  it("removes rules from the console and treats empty legacy [] consistently as unconfigured", async () => {
     const del = await mgmt(`/buckets/${BUCKET}/cors`, { method: "DELETE" });
     expect(del.status).toBe(200);
     expect(((await del.json()) as { configured: boolean }).configured).toBe(false);
     const after = (await (await mgmt(`/buckets/${BUCKET}/cors`)).json()) as { configured: boolean; rules: unknown[] };
     expect(after).toEqual({ bucket: BUCKET, configured: false, rules: [] });
+
+    // Legacy empty "[]" row behaves identically to unconfigured (permissive fallback with Vary: Origin)
+    sqlite.query("UPDATE buckets SET cors_json = '[]' WHERE name = ?").run(BUCKET);
+    const fallbackPreflight = await preflight("photo.jpg", "https://any.example.test", "PUT", "content-type");
+    expect(fallbackPreflight.status).toBe(204);
+    expect(fallbackPreflight.headers.get("access-control-allow-origin")).toBe("https://any.example.test");
+    expect(fallbackPreflight.headers.get("vary")).toContain("Origin");
+    sqlite.query("UPDATE buckets SET cors_json = NULL WHERE name = ?").run(BUCKET);
+  });
+
+  it("validates corsJson in MCP planefs_update_bucket for both JSON string and object payloads", async () => {
+    const tokenRes = await mgmt("/tokens", {
+      method: "POST",
+      body: JSON.stringify({ name: "CORS MCP", kind: "mcp", tier: "instance_admin" }),
+    });
+    expect(tokenRes.status).toBe(201);
+    const mcpToken = ((await tokenRes.json()) as { secret: string }).secret;
+
+    const callMcp = (corsJson: unknown) =>
+      fetch(`${baseURL}/_planefs/mcp`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${mcpToken}`,
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "planefs_update_bucket", arguments: { bucket: BUCKET, corsJson } },
+        }),
+      });
+
+    // Rejects invalid wildcard via MCP
+    const bad = await callMcp(JSON.stringify([{ AllowedOrigins: ["https://*.com"], AllowedMethods: ["GET"] }]));
+    const badJson = (await bad.json()) as { result?: { isError?: boolean }; error?: { message?: string } };
+    expect(badJson.error || badJson.result?.isError).toBeTruthy();
+
+    // Accepts structured object/array as well as JSON string
+    const okObj = await callMcp([{ AllowedOrigins: ["https://Photos.Example.com"], AllowedMethods: ["get"] }]);
+    expect(okObj.status).toBe(200);
+    const okObjJson = (await okObj.json()) as { result?: { isError?: boolean } };
+    expect(okObjJson.result?.isError).toBeFalsy();
+
+    const stored = (await (await mgmt(`/buckets/${BUCKET}/cors`)).json()) as {
+      configured: boolean;
+      rules: Array<{ AllowedOrigins: string[]; AllowedMethods: string[] }>;
+    };
+    expect(stored.configured).toBe(true);
+    expect(stored.rules[0]!.AllowedOrigins).toEqual(["https://photos.example.com"]);
+    expect(stored.rules[0]!.AllowedMethods).toEqual(["GET"]);
+
+    // Clears via null
+    const cleared = await callMcp(null);
+    expect(cleared.status).toBe(200);
+    expect(((await (await mgmt(`/buckets/${BUCKET}/cors`)).json()) as { configured: boolean }).configured).toBe(false);
   });
 });

@@ -67,7 +67,9 @@ function parseOrigin(value: string, allowWildcards: boolean): ParsedOrigin | str
     hostPart = portMatch[1]!;
     port = portMatch[2]!;
     if (port === "*" && !allowWildcards) return "has an invalid port";
-    if (port !== "*" && (Number(port) < 1 || Number(port) > 65535)) return `has an invalid port "${port}"`;
+    if (port !== "*" && (!/^[1-9][0-9]{0,4}$/.test(port) || Number(port) > 65535)) {
+      return `has an invalid port "${port}"`;
+    }
   }
   hostPart = hostPart.toLowerCase();
   let wildcardHost = false;
@@ -109,6 +111,27 @@ export function corsOriginError(raw: string): string | null {
   } catch (err) {
     return err instanceof Error ? err.message : String(err);
   }
+}
+
+/** Validation message for a concrete browser Origin header (no wildcards), or null when valid. */
+export function corsRequestOriginError(raw: string): string | null {
+  const value = raw.trim();
+  if (!value) return "cannot be empty";
+  if (value === "*") {
+    return 'enter a concrete browser origin like "https://app.example.com" (browsers never send Origin: *)';
+  }
+  if (value.toLowerCase() === "null") {
+    return 'the "null" origin is not allowed';
+  }
+  if (value.length > 512) return "is too long (max 512 characters)";
+  const parsed = parseOrigin(value, false);
+  if (typeof parsed === "string") {
+    if (value.includes("*")) {
+      return 'enter a concrete browser origin like "https://app.example.com" (wildcards belong in the rule, not the test request)';
+    }
+    return `"${value}" ${parsed}`;
+  }
+  return null;
 }
 
 function normalizeHeader(raw: string, path: string, allowWildcard: boolean): string {
@@ -245,16 +268,30 @@ export function parseStoredCorsRules(json: string | null | undefined): BucketCor
     if (!list) return null;
     return list
       .filter((r: unknown): r is Record<string, unknown> => typeof r === "object" && r !== null)
-      .map((r: Record<string, any>) => ({
-        ...(typeof r.ID === "string" && r.ID ? { ID: r.ID } : {}),
-        AllowedOrigins: Array.isArray(r.AllowedOrigins) ? r.AllowedOrigins.filter((o: unknown) => typeof o === "string") : [],
-        AllowedMethods: Array.isArray(r.AllowedMethods)
-          ? r.AllowedMethods.filter((m: unknown) => typeof m === "string").map((m: string) => m.toUpperCase())
-          : [],
-        ...(Array.isArray(r.AllowedHeaders) && r.AllowedHeaders.length ? { AllowedHeaders: r.AllowedHeaders } : {}),
-        ...(Array.isArray(r.ExposeHeaders) && r.ExposeHeaders.length ? { ExposeHeaders: r.ExposeHeaders } : {}),
-        ...(typeof r.MaxAgeSeconds === "number" && Number.isFinite(r.MaxAgeSeconds) ? { MaxAgeSeconds: r.MaxAgeSeconds } : {}),
-      }));
+      .map((r: Record<string, any>) => {
+        const allowedHeaders = Array.isArray(r.AllowedHeaders)
+          ? r.AllowedHeaders.filter((h: unknown): h is string => typeof h === "string")
+          : [];
+        const exposeHeaders = Array.isArray(r.ExposeHeaders)
+          ? r.ExposeHeaders.filter((h: unknown): h is string => typeof h === "string")
+          : [];
+        return {
+          ...(typeof r.ID === "string" && r.ID ? { ID: r.ID } : {}),
+          AllowedOrigins: Array.isArray(r.AllowedOrigins)
+            ? r.AllowedOrigins.filter((o: unknown): o is string => typeof o === "string")
+            : [],
+          AllowedMethods: Array.isArray(r.AllowedMethods)
+            ? r.AllowedMethods.filter((m: unknown): m is string => typeof m === "string").map(
+                (m: string) => m.toUpperCase() as CorsMethod,
+              )
+            : [],
+          ...(allowedHeaders.length ? { AllowedHeaders: allowedHeaders } : {}),
+          ...(exposeHeaders.length ? { ExposeHeaders: exposeHeaders } : {}),
+          ...(typeof r.MaxAgeSeconds === "number" && Number.isFinite(r.MaxAgeSeconds)
+            ? { MaxAgeSeconds: r.MaxAgeSeconds }
+            : {}),
+        };
+      });
   } catch {
     return null;
   }
@@ -281,7 +318,7 @@ export function corsOriginMatches(pattern: string, origin: string): boolean {
 export function corsHeaderMatches(pattern: string, header: string): boolean {
   const p = pattern.toLowerCase();
   const h = header.trim().toLowerCase();
-  if (!h) return false;
+  if (!h || !HEADER_TOKEN_RE.test(h)) return false;
   if (p === "*") return true;
   const star = p.indexOf("*");
   if (star < 0) return p === h;

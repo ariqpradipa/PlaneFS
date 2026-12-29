@@ -242,7 +242,7 @@ function applyBucketCorsHeaders(
   const origin = req.headers.get("origin");
   if (!origin) return;
   const rules = parseStoredCorsRules(corsJson);
-  if (!rules) {
+  if (!rules?.length) {
     if (allowDefaultReadCors) {
       // Safe non-credentialed read CORS for S3 Presigned URLs & public media (<img>/<video>/<audio>/PDF.js/HLS.js)
       respHeaders.set("Access-Control-Allow-Origin", "*");
@@ -343,17 +343,24 @@ export function createS3Handler(opts: S3GatewayOptions) {
         const [bucket] = await db.select().from(schema.buckets).where(eq(schema.buckets.name, bucketName)).limit(1);
         const h = baseHeaders();
         const rules = parseStoredCorsRules(bucket?.corsJson);
-        if (rules) {
+        if (rules?.length) {
           if (!applyBucketCorsPreflight(h, req, rules)) {
             return errorResp(
               "AccessForbidden",
               "CORSResponse: This CORS request is not allowed. The Origin, Access-Control-Request-Method or Access-Control-Request-Headers are not allowed by this bucket's CORS rules.",
               403,
-              { bucket: bucketName },
+              {
+                bucket: bucketName,
+                extraHeaders: {
+                  Vary: h.get("Vary") || "Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
+                },
+              },
             );
           }
         } else {
-          h.set("Access-Control-Allow-Origin", req.headers.get("origin") || "*");
+          const reqOrigin = req.headers.get("origin");
+          h.set("Access-Control-Allow-Origin", reqOrigin || "*");
+          if (reqOrigin) appendVary(h, "Origin");
           h.set("Access-Control-Allow-Methods", "GET, PUT, POST, DELETE, HEAD, OPTIONS");
           h.set("Access-Control-Allow-Headers", req.headers.get("access-control-request-headers") || "*");
           h.set("Access-Control-Expose-Headers", "ETag, Accept-Ranges, Content-Range, Content-Length, Content-Type, x-amz-request-id, x-amz-version-id");
@@ -674,11 +681,14 @@ export function createS3Handler(opts: S3GatewayOptions) {
           if (method === "PUT") {
             if (!authorizeBucket(bucket, "admin", "s3:PutBucketCORS")) return errorResp("AccessDenied", "Access Denied", 403);
             const { body } = await readDecodedBody();
-            const parsed = parseS3Xml(new TextDecoder().decode(body));
-            const rawRules = parsed?.CORSConfiguration?.CORSRule;
-            const list = Array.isArray(rawRules) ? rawRules : rawRules ? [rawRules] : [];
             let normalized: BucketCorsRule[];
             try {
+              const parsed = parseS3Xml(new TextDecoder().decode(body));
+              if (!parsed || typeof parsed !== "object" || !parsed.CORSConfiguration) {
+                return errorResp("MalformedXML", "The XML you provided was not well-formed", 400);
+              }
+              const rawRules = parsed.CORSConfiguration.CORSRule;
+              const list = Array.isArray(rawRules) ? rawRules : rawRules ? [rawRules] : [];
               normalized = normalizeCorsRules(
                 list.map((r: any) => ({
                   ...(r?.ID != null ? { ID: String(r.ID) } : {}),

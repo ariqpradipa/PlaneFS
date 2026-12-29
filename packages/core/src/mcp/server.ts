@@ -995,7 +995,8 @@ export function createPlanefsMcpRouter(deps: McpServerDeps) {
             updates.corsJson = null;
           } else {
             try {
-              updates.corsJson = JSON.stringify(normalizeCorsRules(JSON.parse(String(args.corsJson))));
+              const raw = typeof args.corsJson === "string" ? JSON.parse(args.corsJson) : args.corsJson;
+              updates.corsJson = JSON.stringify(normalizeCorsRules(raw));
             } catch (err) {
               throw new ControlPlaneError(
                 err instanceof CorsConfigError ? err.message : "corsJson must be valid CORS rules JSON",

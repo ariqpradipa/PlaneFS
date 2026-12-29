@@ -74,6 +74,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import type { SystemStatusDTO } from "@planefs/contracts";
+import { parseStoredCorsRules } from "@planefs/contracts/cors";
 import { BucketCorsSheet } from "@/components/bucket-cors-sheet";
 import { api, type BucketSummaryDTO } from "@/lib/api";
 import { cacheTierLabels, formatBytes, formatDate, validateBucketName } from "@/lib/format";
@@ -363,7 +364,7 @@ export function BucketsView({ status }: { status: SystemStatusDTO }) {
                           dedup
                         </Badge>
                       )}
-                      {b.corsJson && (
+                      {Boolean(parseStoredCorsRules(b.corsJson)?.length) && (
                         <Badge variant="outline" className="gap-1 text-[10px]">
                           <GlobeIcon className="size-2.5 text-sky-500" />
                           CORS
@@ -581,7 +582,7 @@ export function BucketsView({ status }: { status: SystemStatusDTO }) {
                 <div>
                   <div className="text-sm font-medium">CORS Rules</div>
                   <div className="text-xs text-muted-foreground">
-                    {editBucket?.corsJson ? "Configured for browser apps" : "Not configured"}
+                    {parseStoredCorsRules(editBucket?.corsJson)?.length ? "Configured for browser apps" : "Not configured"}
                   </div>
                 </div>
                 <Button
