@@ -122,9 +122,23 @@ export interface StorageMigrationActor {
   organizationId?: string | null;
 }
 
+export interface LocalDiskReclaimResult {
+  freedBytes: number;
+  /** Available free bytes on the filesystem hosting PlaneFS data/cache, or null on serverless runtimes. */
+  freeDiskBytes: number | null;
+}
+
 export interface StorageMigrationManagerOptions {
   /** Called immediately after a job is created, resumed, or retried with pending work so background runners kick off right away. */
   onJobQueued?: (jobId: string) => void;
+  /**
+   * Optional self-hosted disk hygiene callback invoked before each object and periodically during
+   * multi-GB file streaming to prune `telegram-bot-api --local` transient media/temp files and
+   * measure free disk headroom so 100 GB+ re-chunks stay O(1) disk on 20–30 GB VPS hosts.
+   */
+  reclaimLocalDisk?: (opts?: { aggressive?: boolean }) => Promise<LocalDiskReclaimResult>;
+  /** Minimum free disk bytes required to continue streaming migration work (default: 512 MiB). */
+  minFreeDiskBytes?: number;
 }
 
 export interface StepJobResult {
@@ -202,7 +216,7 @@ export function serializeMigrationJob(row: typeof schema.storageMigrationJobs.$i
     verifyAfterWrite: Boolean(row.verifyAfterWrite),
     switchBucketPoolOnComplete: Boolean(row.switchBucketPoolOnComplete),
     gcMode: (row.gcMode === "immediate" ? "immediate" : "deferred"),
-    concurrency: Number(row.concurrency ?? 2),
+    concurrency: Number(row.concurrency ?? 1),
     totalObjects: total,
     processedObjects: processed,
     migratedObjects: Number(row.migratedObjects ?? 0),
@@ -258,6 +272,8 @@ export class StorageMigrationManager {
   private readonly engine: PlanefsStorageEngine;
   private readonly runningJobIds = new Set<string>();
   private onJobQueued?: (jobId: string) => void;
+  private reclaimLocalDisk?: StorageMigrationManagerOptions["reclaimLocalDisk"];
+  private minFreeDiskBytes: number;
   private drainLoopActive = false;
   private drainStopRequested = false;
 
@@ -265,11 +281,74 @@ export class StorageMigrationManager {
     this.engine = engine;
     this.db = engine.db;
     this.onJobQueued = options?.onJobQueued;
+    this.reclaimLocalDisk = options?.reclaimLocalDisk;
+    this.minFreeDiskBytes = Math.max(
+      0,
+      Math.floor(options?.minFreeDiskBytes ?? 512 * 1024 * 1024),
+    );
   }
 
   /** Registers or updates a callback invoked whenever a migration job has newly queued work. */
   setOnJobQueued(cb: ((jobId: string) => void) | undefined): void {
     this.onJobQueued = cb;
+  }
+
+  /**
+   * Reclaims transient local Bot API media/temp files and verifies free disk headroom.
+   * Returns `true` if safe to continue, or auto-pauses the job cleanly and returns `false` if free
+   * disk stays strictly beneath `minFreeDiskBytes` even after an aggressive cache prune.
+   */
+  private async ensureLocalDiskHeadroom(jobId: string): Promise<boolean> {
+    if (!this.reclaimLocalDisk) return true;
+    try {
+      let res = await this.reclaimLocalDisk({ aggressive: false });
+      if (
+        this.minFreeDiskBytes > 0 &&
+        res.freeDiskBytes !== null &&
+        Number.isFinite(res.freeDiskBytes) &&
+        res.freeDiskBytes < this.minFreeDiskBytes
+      ) {
+        res = await this.reclaimLocalDisk({ aggressive: true });
+      }
+      if (
+        this.minFreeDiskBytes > 0 &&
+        res.freeDiskBytes !== null &&
+        Number.isFinite(res.freeDiskBytes) &&
+        res.freeDiskBytes < this.minFreeDiskBytes
+      ) {
+        const freeMb = Math.round(res.freeDiskBytes / (1024 * 1024));
+        const floorMb = Math.round(this.minFreeDiskBytes / (1024 * 1024));
+        const [row] = await this.db
+          .select({
+            status: schema.storageMigrationJobs.status,
+            activeDurationMs: schema.storageMigrationJobs.activeDurationMs,
+            lastResumedAt: schema.storageMigrationJobs.lastResumedAt,
+          })
+          .from(schema.storageMigrationJobs)
+          .where(eq(schema.storageMigrationJobs.id, jobId))
+          .limit(1);
+        const now = Date.now();
+        const addedMs =
+          row?.status === "running" && row?.lastResumedAt
+            ? Math.max(0, now - Number(row.lastResumedAt))
+            : 0;
+        await this.db
+          .update(schema.storageMigrationJobs)
+          .set({
+            status: "paused",
+            activeDurationMs: Math.max(0, Number(row?.activeDurationMs ?? 0)) + addedMs,
+            lastResumedAt: null,
+            currentItemKey: null,
+            lastError: `Paused automatically: low local disk space (${freeMb} MiB free < ${floorMb} MiB safety floor). Free local disk space and click Resume.`,
+            updatedAt: now,
+          })
+          .where(eq(schema.storageMigrationJobs.id, jobId));
+        return false;
+      }
+    } catch {
+      // Best-effort disk reclaim should never fail a migration on transient stat/FS errors
+    }
+    return true;
   }
 
   /**
@@ -799,7 +878,7 @@ export class StorageMigrationManager {
       verifyAfterWrite: Boolean(input.verifyAfterWrite),
       switchBucketPoolOnComplete: Boolean(input.switchBucketPoolOnComplete),
       gcMode: input.gcMode ?? "deferred",
-      concurrency: input.concurrency ?? 2,
+      concurrency: input.concurrency ?? 1,
       totalObjects: eligibleInspections.length,
       processedObjects: 0,
       migratedObjects: 0,
@@ -1342,11 +1421,12 @@ export class StorageMigrationManager {
         .limit(limit);
 
       let processedInStep = 0;
-      const concurrency = Math.max(1, Math.min(4, Number(initialRow.concurrency ?? 2)));
+      const concurrency = Math.max(1, Math.min(4, Number(initialRow.concurrency ?? 1)));
 
-      // Process claimed batch with bounded concurrency while respecting pause/cancel checks
+      // Process claimed batch with bounded concurrency while respecting pause/cancel & disk-space checks
       for (let i = 0; i < batch.length; i += concurrency) {
         if (await this.isJobStopped(jobId)) break;
+        if (!(await this.ensureLocalDiskHeadroom(jobId))) break;
         const slice = batch.slice(i, i + concurrency);
         await Promise.all(
           slice.map(async (item: typeof schema.storageMigrationItems.$inferSelect) => {
@@ -1367,8 +1447,16 @@ export class StorageMigrationManager {
       if (!stopped && counters.pendingCount === 0 && counters.runningCount === 0) {
         const finalStatus: StorageMigrationStatus =
           counters.failedCount > 0 ? "completed_with_errors" : "completed";
-        let gcDeletedChunks = Number(initialRow.gcDeletedChunks ?? 0);
-        let gcDeletedMessages = Number(initialRow.gcDeletedMessages ?? 0);
+        const [latestJobRow] = await this.db
+          .select({
+            gcDeletedChunks: schema.storageMigrationJobs.gcDeletedChunks,
+            gcDeletedMessages: schema.storageMigrationJobs.gcDeletedMessages,
+          })
+          .from(schema.storageMigrationJobs)
+          .where(eq(schema.storageMigrationJobs.id, jobId))
+          .limit(1);
+        let gcDeletedChunks = Number(latestJobRow?.gcDeletedChunks ?? initialRow.gcDeletedChunks ?? 0);
+        let gcDeletedMessages = Number(latestJobRow?.gcDeletedMessages ?? initialRow.gcDeletedMessages ?? 0);
 
         // Atomically switch bucket default pool & replication ONLY when zero errors occurred!
         if (finalStatus === "completed" && initialRow.switchBucketPoolOnComplete) {
@@ -1530,12 +1618,19 @@ export class StorageMigrationManager {
     item: typeof schema.storageMigrationItems.$inferSelect,
   ): Promise<void> {
     const expectedSingleEtag = version.etag.includes("-") ? null : version.etag;
-    const { stream } = await this.engine.readObjectStream({ bucket, version });
+    const { stream } = await this.engine.readObjectStream({
+      bucket,
+      version,
+      bypassCache: true,
+      ephemeralLocalRead: true,
+      prefetchChunks: 1,
+    });
     const reader = stream.getReader();
     const hasher = new StreamingHasher(Boolean(expectedSingleEtag));
     const itemStartedAt = Date.now();
     let lastReportAt = itemStartedAt;
     let lastReportedBytes = 0;
+    let lastReclaimBytes = 0;
     let bytesRead = 0;
 
     try {
@@ -1545,6 +1640,10 @@ export class StorageMigrationManager {
         if (!value || value.length === 0) continue;
         bytesRead += value.length;
         await hasher.update(value);
+        if (bytesRead - lastReclaimBytes >= 64 * 1024 * 1024) {
+          lastReclaimBytes = bytesRead;
+          await this.reclaimLocalDisk?.({ aggressive: false }).catch(() => {});
+        }
         // Report intra-object scrub progress every >= 8 MiB so multi-GB scrubs stream % & ETA smoothly
         if (bytesRead - lastReportedBytes >= 8 * 1024 * 1024) {
           const now = Date.now();
@@ -1645,7 +1744,9 @@ export class StorageMigrationManager {
       let chunkBytesMoved = 0;
 
       if (targetReplicas.length < desiredCopies) {
-        const { ciphertext } = await this.engine.downloadRawChunkCiphertext(chunkHash);
+        const { ciphertext } = await this.engine.downloadRawChunkCiphertext(chunkHash, {
+          ephemeralLocalRead: true,
+        });
         const needed = desiredCopies - targetReplicas.length;
         for (let n = 0; n < needed; n++) {
           const added = await this.engine.addChunkReplicaInPool({
@@ -1670,7 +1771,7 @@ export class StorageMigrationManager {
           .where(eq(schema.chunkReplicas.chunkHash, chunkHash));
         if (refreshed.length > desiredCopies) {
           // Verify readability before pruning any excess copy
-          await this.engine.downloadRawChunkCiphertext(chunkHash);
+          await this.engine.downloadRawChunkCiphertext(chunkHash, { ephemeralLocalRead: true });
           // Keep target-pool primary replicas first, then target-pool replica channels, then others
           const sorted = [...refreshed].sort((a: any, b: any) => {
             const rank = (r: any) =>
@@ -1777,16 +1878,30 @@ export class StorageMigrationManager {
     let pausedMidObject = false;
 
     try {
-      // Phase 1: Stream-read & decrypt source object in O(1) memory windows of `targetChunkBytes`
-      const { stream } = await this.engine.readObjectStream({ bucket, version });
+      // Phase 1+2 (Streaming O(1) RAM & O(1) Disk):
+      // - bypassCache: never pollute local disk micro-cache (LOCAL_CACHE_DIR / microR2) with cold bulk reads.
+      // - ephemeralLocalRead: immediately delete each `telegram-bot-api --local` downloaded file at 0ms!
+      // - prefetchChunks: 1 keeps at most 1 source chunk in flight so peak local disk stays ~1 chunk (~64 MiB).
+      // - Inline chunk-by-chunk cryptographic verify: verifies & deletes each uploaded chunk immediately,
+      //   so even a single 100 GB file never accumulates temporary verification files on a 30 GB VPS!
+      const { stream } = await this.engine.readObjectStream({
+        bucket,
+        version,
+        bypassCache: true,
+        ephemeralLocalRead: true,
+        prefetchChunks: 1,
+      });
       const reader = stream.getReader();
       const sourceHasher = new StreamingHasher(false);
+      const verifyHasher = job.verifyAfterWrite ? new StreamingHasher(false) : null;
+      let verifiedBytes = 0;
 
       const pendingSlices: Uint8Array[] = [];
       let pendingLen = 0;
       let logicalOffset = 0;
       let chunkIndex = 0;
       let maxNewChunkBytes = 0;
+      let bytesSinceReclaim = 0;
 
       const drainExact = (n: number): Uint8Array => {
         const out = new Uint8Array(n);
@@ -1814,8 +1929,19 @@ export class StorageMigrationManager {
           pausedMidObject = true;
           throw new Error("__MIGRATION_STOPPED__");
         }
+        // Periodically reclaim local-bot-api tmp/media files & check disk headroom during multi-GB objects
+        if (bytesSinceReclaim >= 64 * 1024 * 1024) {
+          bytesSinceReclaim = 0;
+          if (!(await this.ensureLocalDiskHeadroom(job.id))) {
+            pausedMidObject = true;
+            throw new Error("__MIGRATION_STOPPED__");
+          }
+        }
+
         const chunkStartedAt = Date.now();
         await sourceHasher.update(slice);
+        const expectedSliceSha = verifyHasher ? await sha256Hex(slice) : null;
+
         const uploaded = await this.engine.uploadChunkForMigration({
           bucket,
           objectId: migrationObjectSalt,
@@ -1828,7 +1954,7 @@ export class StorageMigrationManager {
           targetReplicationFactor,
         });
         if (slice.length > maxNewChunkBytes) maxNewChunkBytes = slice.length;
-        newLinks.push({
+        const link = {
           versionId: version.versionId,
           partNumber: 1,
           chunkIndex,
@@ -1840,8 +1966,46 @@ export class StorageMigrationManager {
           chunkDek: uploaded.chunkDek ?? newWrappedDek,
           chunkSalt: uploaded.chunkSalt ?? migrationObjectSalt,
           cipherSpec: uploaded.cipherSpec,
-        });
+        };
+        newLinks.push(link);
+
+        // Inline pre-swap cryptographic verification (fail-fast + 0ms ephemeral local-file cleanup!)
+        if (verifyHasher) {
+          const { ciphertext } = await this.engine.downloadRawChunkCiphertext(link.chunkHash, {
+            ephemeralLocalRead: true,
+          });
+          let plain: Uint8Array;
+          if (link.cipherSpec === "PFENC1-AES256GCM") {
+            const cDek = link.chunkDek ? await unwrapKeyBytes(tkek, link.chunkDek) : newDekBytes;
+            const isDedupChunk = Boolean(link.chunkSalt && link.chunkSalt.startsWith("dedup:"));
+            const aadObjId = link.chunkSalt ?? migrationObjectSalt;
+            const aadIdx = isDedupChunk ? 0 : link.chunkIndex;
+            plain = await decryptChunkRangePfenc1(
+              cDek,
+              ciphertext,
+              {
+                tenantId,
+                bucketId: bucket.id,
+                objectId: aadObjId,
+                chunkIndex: aadIdx,
+              },
+              link.chunkSliceOffset,
+              link.chunkSliceOffset + link.chunkSliceLength - 1,
+            );
+          } else {
+            plain = ciphertext.subarray(link.chunkSliceOffset, link.chunkSliceOffset + link.chunkSliceLength);
+          }
+          if (plain.length !== slice.length || (expectedSliceSha && (await sha256Hex(plain)) !== expectedSliceSha)) {
+            throw new Error(
+              `Post-write cryptographic verification failed on chunk #${link.chunkIndex} (bytes ${plain.length}/${slice.length}, sha256 mismatch)`,
+            );
+          }
+          verifiedBytes += plain.length;
+          await verifyHasher.update(plain);
+        }
+
         logicalOffset += slice.length;
+        bytesSinceReclaim += slice.length;
         chunkIndex++;
 
         // Persist live chunk-by-chunk progress & EMA throughput so multi-GB re-chunks stream accurate % & ETA!
@@ -1891,38 +2055,8 @@ export class StorageMigrationManager {
       }
       const { sha256: sourceSha256 } = await sourceHasher.finalize();
 
-      // Phase 2: Pre-swap cryptographic verification gate (re-read newly written chunks & verify SHA-256!)
-      if (job.verifyAfterWrite) {
-        const verifyHasher = new StreamingHasher(false);
-        let verifiedBytes = 0;
-
-        for (const link of newLinks) {
-          const { ciphertext } = await this.engine.downloadRawChunkCiphertext(link.chunkHash);
-          let plain: Uint8Array;
-          if (link.cipherSpec === "PFENC1-AES256GCM") {
-            const cDek = link.chunkDek ? await unwrapKeyBytes(tkek, link.chunkDek) : newDekBytes;
-            const isDedupChunk = Boolean(link.chunkSalt && link.chunkSalt.startsWith("dedup:"));
-            const aadObjId = link.chunkSalt ?? migrationObjectSalt;
-            const aadIdx = isDedupChunk ? 0 : link.chunkIndex;
-            plain = await decryptChunkRangePfenc1(
-              cDek,
-              ciphertext,
-              {
-                tenantId,
-                bucketId: bucket.id,
-                objectId: aadObjId,
-                chunkIndex: aadIdx,
-              },
-              link.chunkSliceOffset,
-              link.chunkSliceOffset + link.chunkSliceLength - 1,
-            );
-          } else {
-            plain = ciphertext.subarray(link.chunkSliceOffset, link.chunkSliceOffset + link.chunkSliceLength);
-          }
-          verifiedBytes += plain.length;
-          await verifyHasher.update(plain);
-        }
-
+      // Full-object end-to-end cryptographic verification gate prior to atomic metadata swap
+      if (verifyHasher) {
         const { sha256: verifiedSha256 } = await verifyHasher.finalize();
         if (verifiedBytes !== logicalOffset || verifiedSha256 !== sourceSha256) {
           throw new Error(
@@ -1989,7 +2123,36 @@ export class StorageMigrationManager {
       const oldToRelease = oldChunkHashes.filter(Boolean);
       if (oldToRelease.length > 0) {
         await this.engine.releaseChunkReferences(oldToRelease);
+        // When gcMode === "immediate", progressively sweep replaced Telegram chunks right after each object
+        // instead of waiting for all 100 GB+ to finish (also frees any cached old chunk entries continuously!).
+        if (job.gcMode === "immediate") {
+          let incChunks = 0;
+          let incMsgs = 0;
+          for (let sweep = 0; sweep < 3; sweep++) {
+            try {
+              const res = await this.engine.runGcSweep(true);
+              incChunks += res.deletedChunks;
+              incMsgs += res.deletedMessages;
+              if (res.scanned === 0 || res.deletedChunks === 0) break;
+            } catch {
+              break;
+            }
+          }
+          if (incChunks > 0 || incMsgs > 0) {
+            await this.db
+              .update(schema.storageMigrationJobs)
+              .set({
+                gcDeletedChunks: sql`${schema.storageMigrationJobs.gcDeletedChunks} + ${incChunks}`,
+                gcDeletedMessages: sql`${schema.storageMigrationJobs.gcDeletedMessages} + ${incMsgs}`,
+                updatedAt: Date.now(),
+              })
+              .where(eq(schema.storageMigrationJobs.id, job.id));
+          }
+        }
       }
+
+      // Immediately reclaim any transient local-bot-api upload/download files left over from this object
+      await this.reclaimLocalDisk?.({ aggressive: false }).catch(() => {});
 
       await this.db
         .update(schema.storageMigrationItems)

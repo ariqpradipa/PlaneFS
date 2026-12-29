@@ -849,8 +849,8 @@ export const createStorageMigrationSchema = z.object({
   switchBucketPoolOnComplete: z.boolean().default(false),
   /** "deferred" marks replaced chunks pending_gc (15m grace window); "immediate" triggers GC deleteMessage sweep on completion */
   gcMode: storageMigrationGcModeSchema.default("deferred"),
-  /** Concurrent objects processed per step (1–8) */
-  concurrency: z.number().int().min(1).max(8).default(2),
+  /** Concurrent objects processed per step (1–8; default 1 keeps RAM & VPS local disk O(1)) */
+  concurrency: z.number().int().min(1).max(8).default(1),
 });
 export type CreateStorageMigrationInput = z.infer<typeof createStorageMigrationSchema>;
 

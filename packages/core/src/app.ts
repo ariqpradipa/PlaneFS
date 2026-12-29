@@ -18,8 +18,8 @@ import {
   resolvePublicRequestOrigin,
 } from "./security/hardening.js";
 import { type EdgeCacheAdapter, type MicroR2Adapter, PlanefsStorageEngine } from "./storage/engine.js";
-import { StorageMigrationManager } from "./storage/migrations.js";
-import { type LocalTelegramFileReader } from "./telegram/bot-api.js";
+import { StorageMigrationManager, type StorageMigrationManagerOptions } from "./storage/migrations.js";
+import { type LocalTelegramFileDeleter, type LocalTelegramFileReader } from "./telegram/bot-api.js";
 import { RustEngineTransport } from "./telegram/engine-client.js";
 import type { BotPoolCoordinator, TelegramTransport } from "./telegram/types.js";
 import { createWebDavRouter, DAV_MOUNT_PREFIX } from "./webdav/router.js";
@@ -55,6 +55,12 @@ export interface PlanefsAppOptions {
   allowInsecureWebDavHttp?: boolean;
   /** Optional safe local-disk reader for `telegram-bot-api --local` absolute `file_path` downloads (self-hosted only) */
   readLocalTelegramFile?: LocalTelegramFileReader;
+  /** Optional safe local-disk deleter for immediate post-read ephemeral cleanup during migrations/scrubs */
+  deleteLocalTelegramFile?: LocalTelegramFileDeleter;
+  /** Optional local-disk reclaim & headroom guard hook for self-hosted background storage migrations */
+  reclaimLocalDisk?: StorageMigrationManagerOptions["reclaimLocalDisk"];
+  /** Minimum free disk bytes before background migrations auto-pause to prevent ENOSPC (default: 512 MiB) */
+  minFreeDiskBytes?: number;
   /** When true, untouched 16 MiB default pools auto-scale up to transport.maxChunkBytes (e.g. Local Bot API / PLANEFS_MAX_CHUNK_BYTES) */
   preferTransportChunkSize?: boolean;
   /** Optional hook invoked immediately when a storage migration job is created, resumed, or retried with pending work */
@@ -178,11 +184,14 @@ export function createPlanefsApp(opts: PlanefsAppOptions) {
     edgeCache: opts.edgeCache,
     getEngineJwt,
     readLocalTelegramFile: opts.readLocalTelegramFile,
+    deleteLocalTelegramFile: opts.deleteLocalTelegramFile,
     preferTransportChunkSize: opts.preferTransportChunkSize,
     onMetricsEvent: (ev) => telemetry.recordEngineEvent(ev),
   });
   const migrations = new StorageMigrationManager(engine, {
     onJobQueued: opts.onMigrationQueued,
+    reclaimLocalDisk: opts.reclaimLocalDisk,
+    minFreeDiskBytes: opts.minFreeDiskBytes,
   });
 
   const s3BaseDomains = opts.s3BaseDomains ?? [];

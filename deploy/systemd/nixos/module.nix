@@ -243,12 +243,12 @@ in
     };
 
     systemd.services.planefs-local-bot-api-gc = lib.mkIf cfg.enableLocalBotApi {
-      description = "PlaneFS Local Telegram Bot API Cache Pruner (> 6h)";
+      description = "PlaneFS Local Telegram Bot API Cache Pruner (> 15m)";
       serviceConfig = {
         Type = "oneshot";
         User = "planefs";
         Group = "planefs";
-        ExecStart = "${pkgs.findutils}/bin/find ${cfg.dataDir}/telegram-bot-api -mindepth 3 -type f -mmin +360 -delete";
+        ExecStart = "${pkgs.bash}/bin/bash -c '${pkgs.findutils}/bin/find ${cfg.dataDir}/telegram-bot-api -mindepth 3 -type f -mmin +15 -delete || true; test -d ${cfg.dataDir}/telegram-bot-api/tmp && ${pkgs.findutils}/bin/find ${cfg.dataDir}/telegram-bot-api/tmp -type f -mmin +15 -delete || true'";
         NoNewPrivileges = true;
         ProtectSystem = "strict";
         ProtectHome = true;
@@ -257,11 +257,11 @@ in
     };
 
     systemd.timers.planefs-local-bot-api-gc = lib.mkIf cfg.enableLocalBotApi {
-      description = "Hourly PlaneFS Local Telegram Bot API Cache Pruner";
+      description = "Periodic PlaneFS Local Telegram Bot API Cache Pruner (every 10m)";
       wantedBy = [ "timers.target" ];
       timerConfig = {
-        OnCalendar = "hourly";
-        RandomizedDelaySec = "5m";
+        OnCalendar = "*:0/10";
+        RandomizedDelaySec = "1m";
         Persistent = true;
       };
     };

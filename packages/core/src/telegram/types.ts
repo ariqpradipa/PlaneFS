@@ -51,7 +51,14 @@ export interface DownloadChunkParams {
   filePathExpiresAt?: number | null;
   /** Optional ciphertext byte range (used by MTProto / Rust engine for 1 KiB precise seeking!) */
   byteRange?: { start: number; endInclusive: number };
+  /**
+   * When true (used by bulk re-chunking, migrations, and cryptographic scrubs), any local disk copy
+   * created by `telegram-bot-api --local` is deleted immediately after reading so peak VPS disk usage
+   * stays O(1 chunk) even when processing 100 GB+ buckets on a 30 GB VPS.
+   */
+  ephemeralLocalRead?: boolean;
   onFilePathRefreshed?: (filePath: string, expiresAt: number) => Promise<void>;
+  onFilePathCleared?: () => Promise<void>;
 }
 
 export interface BotProbeResult {

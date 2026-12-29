@@ -80,12 +80,17 @@ export type LocalTelegramFileReader = (
   byteRange?: { start: number; endInclusive: number },
 ) => Promise<Uint8Array | null>;
 
+/** Safely unlinks an ephemeral local media file written by `telegram-bot-api --local` after reading. */
+export type LocalTelegramFileDeleter = (absFilePath: string) => Promise<boolean>;
+
 export interface BotApiTransportOptions {
   apiBaseUrl?: string;
   isLocalBotApi?: boolean;
   maxChunkBytes?: number;
   /** Optional safe local-disk reader for `telegram-bot-api --local` absolute `file_path` downloads (self-hosted only). */
   readLocalFile?: LocalTelegramFileReader;
+  /** Optional safe local-disk deleter for immediate post-read ephemeral cleanup during migrations/scrubs. */
+  deleteLocalFile?: LocalTelegramFileDeleter;
 }
 
 interface TgApiResponse<T> {
@@ -143,6 +148,7 @@ export class BotApiTransport implements TelegramTransport {
   readonly supportsCrossBotRead = false;
   private readonly apiBaseUrl: string;
   private readonly readLocalFile?: LocalTelegramFileReader;
+  private readonly deleteLocalFile?: LocalTelegramFileDeleter;
 
   constructor(options?: BotApiTransportOptions) {
     this.apiBaseUrl = (options?.apiBaseUrl?.trim() || "https://api.telegram.org").replace(/\/$/, "");
@@ -152,6 +158,7 @@ export class BotApiTransport implements TelegramTransport {
         : !isPublicTelegramApiBase(this.apiBaseUrl);
     this.kind = isLocal ? "local_bot_api" : "bot_api";
     this.readLocalFile = isLocal ? options?.readLocalFile : undefined;
+    this.deleteLocalFile = isLocal ? options?.deleteLocalFile : undefined;
     // Enable partial range-seeking when a local-disk reader is attached to a Local Bot API Server
     this.supportsRangeSeek = Boolean(this.readLocalFile);
     this.maxChunkBytes = resolveTelegramMaxChunkBytes({
@@ -265,7 +272,18 @@ export class BotApiTransport implements TelegramTransport {
       if (this.kind !== "local_bot_api" || !this.readLocalFile || !fp.startsWith("/")) {
         return null;
       }
-      return await this.readLocalFile(fp, params.byteRange);
+      const bytes = await this.readLocalFile(fp, params.byteRange);
+      if (bytes !== null && params.ephemeralLocalRead && this.deleteLocalFile) {
+        try {
+          const removed = await this.deleteLocalFile(fp);
+          if (removed) {
+            await params.onFilePathCleared?.();
+          }
+        } catch {
+          // Non-fatal: periodic/GC pruner will reclaim the file if unlink is restricted (e.g. :ro mount)
+        }
+      }
+      return bytes;
     };
 
     const fetchWithPath = async (fp: string): Promise<Response> => {
@@ -280,7 +298,9 @@ export class BotApiTransport implements TelegramTransport {
     if (!filePath) {
       const resolved = await this.resolveFilePath(params.bot, params.botFileId);
       filePath = resolved.filePath;
-      await params.onFilePathRefreshed?.(resolved.filePath, resolved.expiresAt);
+      if (!params.ephemeralLocalRead) {
+        await params.onFilePathRefreshed?.(resolved.filePath, resolved.expiresAt);
+      }
     }
 
     // Native `telegram-bot-api --local` fast path: read absolute path straight from shared local disk (0 HTTP overhead!)
@@ -293,7 +313,9 @@ export class BotApiTransport implements TelegramTransport {
     if (this.kind === "local_bot_api" && filePath.startsWith("/") && params.cachedFilePath) {
       const resolved = await this.resolveFilePath(params.bot, params.botFileId);
       filePath = resolved.filePath;
-      await params.onFilePathRefreshed?.(resolved.filePath, resolved.expiresAt);
+      if (!params.ephemeralLocalRead) {
+        await params.onFilePathRefreshed?.(resolved.filePath, resolved.expiresAt);
+      }
       const retriedLocal = await tryReadLocalDisk(filePath);
       if (retriedLocal !== null) {
         return retriedLocal;
@@ -305,7 +327,9 @@ export class BotApiTransport implements TelegramTransport {
     if (!fileResp.ok && (fileResp.status === 404 || fileResp.status === 400) && params.cachedFilePath) {
       const resolved = await this.resolveFilePath(params.bot, params.botFileId);
       filePath = resolved.filePath;
-      await params.onFilePathRefreshed?.(resolved.filePath, resolved.expiresAt);
+      if (!params.ephemeralLocalRead) {
+        await params.onFilePathRefreshed?.(resolved.filePath, resolved.expiresAt);
+      }
       const refreshedLocal = await tryReadLocalDisk(filePath);
       if (refreshedLocal !== null) {
         return refreshedLocal;

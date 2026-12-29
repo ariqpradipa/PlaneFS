@@ -41,6 +41,9 @@ services:
       PLANEFS_MAX_CHUNK_BYTES: "${PLANEFS_MAX_CHUNK_BYTES:-}"
       PLANEFS_MAX_BODY_BYTES: "${PLANEFS_MAX_BODY_BYTES:-536870912}"
       TELEGRAM_LOCAL_FILES_DIR: "${TELEGRAM_LOCAL_FILES_DIR:-/var/lib/telegram-bot-api}"
+      TELEGRAM_LOCAL_CACHE_MAX_BYTES: "${TELEGRAM_LOCAL_CACHE_MAX_BYTES:-536870912}"
+      TELEGRAM_LOCAL_CACHE_MAX_AGE_SECS: "${TELEGRAM_LOCAL_CACHE_MAX_AGE_SECS:-900}"
+      PLANEFS_MIN_FREE_DISK_BYTES: "${PLANEFS_MIN_FREE_DISK_BYTES:-536870912}"
       PLANEFS_PASSWORD_ALGO: "${PLANEFS_PASSWORD_ALGO:-pbkdf2}"
     group_add:
       - "101" # Read-only access to shared local-bot-api (--local) volume files
@@ -76,6 +79,8 @@ services:
       PLANEFS_MAX_CHUNK_BYTES: "${PLANEFS_MAX_CHUNK_BYTES:-}"
       PLANEFS_MAX_BODY_BYTES: "${PLANEFS_MAX_BODY_BYTES:-536870912}"
       TELEGRAM_LOCAL_FILES_DIR: "${TELEGRAM_LOCAL_FILES_DIR:-/var/lib/telegram-bot-api}"
+      TELEGRAM_LOCAL_CACHE_MAX_BYTES: "${TELEGRAM_LOCAL_CACHE_MAX_BYTES:-536870912}"
+      TELEGRAM_LOCAL_CACHE_MAX_AGE_SECS: "${TELEGRAM_LOCAL_CACHE_MAX_AGE_SECS:-900}"
       RUST_LOG: "${RUST_LOG:-planefs_engine=info,tower_http=info}"
     group_add:
       - "101" # Read-only access to shared local-bot-api (--local) volume files
@@ -153,6 +158,24 @@ services:
       timeout: 5s
       retries: 3
       start_period: 10s
+    networks:
+      - planefs_net
+
+  # Tiny companion disk-hygiene pruner for local-bot-api (--local) in Docker (runs as UID 101, ~2 MB RAM).
+  # Prunes downloaded media cache files (>15m) & tmp files every 5m while preserving TDLib session DBs!
+  local-bot-api-gc:
+    image: alpine:3.21
+    profiles: ["local-bot-api"]
+    restart: unless-stopped
+    user: "101:101"
+    command:
+      - /bin/sh
+      - -c
+      - "while true; do find /var/lib/telegram-bot-api -mindepth 3 -type f -mmin +15 -delete 2>/dev/null || true; test -d /var/lib/telegram-bot-api/tmp && find /var/lib/telegram-bot-api/tmp -type f -mmin +15 -delete 2>/dev/null || true; sleep 300; done"
+    volumes:
+      - bot_api_data:/var/lib/telegram-bot-api
+    security_opt:
+      - no-new-privileges:true
     networks:
       - planefs_net
 

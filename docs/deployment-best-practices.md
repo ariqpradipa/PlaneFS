@@ -40,7 +40,9 @@ When running **SMB 3.1.1 (`planefs-mount`)** or **NFSv3 (`planefs-gateway`)**, P
     PLANEFS_WRITEBACK_DELAY_MS=1500       # 1.5s post-close settle delay
     ```
 - **Keep 1–2 GB swap** on 1–2 GB RAM edge VPSs as safety headroom for OS page cache and Local Bot API bursts.
-- **Local Bot API Disk Hygiene:** When using `--local-bot-api`, `install.sh` automatically enables `planefs-local-bot-api-gc.timer` to prune cached `--local` download files older than 6 hours every hour so streaming large libraries never fills `/var/lib/planefs/telegram-bot-api`.
+- **Local Bot API Disk Hygiene & 100 GB+ Re-Chunking on Small VPSs:** When using `--local-bot-api`, PlaneFS enforces a bounded local footprint automatically:
+  - Background re-chunking, pool migrations, and integrity scrubs bypass `LOCAL_CACHE_DIR`, stream 1 chunk at a time (`concurrency=1` default), and unlink each downloaded `telegram-bot-api --local` file at **0 ms** right after reading/verifying it — keeping peak VPS disk usage around **~80–160 MiB** even on a **100 GB+** bucket!
+  - Both `planefs-server` and `planefs-engine` enforce a continuous 2-minute LRU cap (`TELEGRAM_LOCAL_CACHE_MAX_BYTES=536870912`, 512 MiB default, strictly preserving TDLib `td.binlog`/DBs), `planefs-local-bot-api-gc.timer` sweeps every 10 minutes (`> 15m`), and migrations automatically pause before hitting `ENOSPC` if free disk falls below `PLANEFS_MIN_FREE_DISK_BYTES` (`512 MiB` default).
 
 ---
 

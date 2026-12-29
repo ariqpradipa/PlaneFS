@@ -115,7 +115,10 @@ How `install.sh --local-bot-api` provisions `telegram-bot-api` automatically per
 1. **Debian / Ubuntu / Arch / Fedora / RHEL / openSUSE (Default Pre-Built Release):** Downloads **`planefs-telegram-bot-api-<tag>-linux-<arch>.tar.gz`** (`x86_64` & `aarch64`, 100% statically linked musl ELF binary with zero shared-library dependencies) from GitHub Releases, verifies its SHA-256 against `SHA256SUMS.txt`, installs `/usr/local/bin/telegram-bot-api`, and runs hardened native `planefs-local-bot-api.service` (`User=planefs`, bound strictly to `127.0.0.1:8081`).
 2. **Alpine Linux (OpenRC):** Installs the official native `apk add telegram-bot-api` package + `/etc/init.d/planefs-local-bot-api`.
 3. **Opt-In Local Source Build / Older Release Fallback:** Pass **`--build-local-bot-api`** if you prefer compiling `tdlib/telegram-bot-api` locally via CMake, or if pinning an older pre-static release tag, `install.sh` gracefully falls back to an existing `/usr/local/bin/telegram-bot-api` binary or a Podman/Docker loopback container unit (`aiogram/telegram-bot-api:latest`). *(Full Docker Compose `--profile local-bot-api` deployments remain 100% supported as well.)*
-4. **Automatic Disk Cache Pruning:** `install.sh` automatically enables `planefs-local-bot-api-gc.timer` (hourly prune of downloaded `--local` media cache files older than 6 hours so streaming multi-hundred-GB libraries never fills your VPS disk).
+4. **Automatic Zero-Bloat Disk Hygiene:** PlaneFS enforces a strict O(1) disk footprint automatically across three layers:
+   - **Instant 0 ms ephemeral cleanup:** During background re-chunking, pool migrations, and integrity scrubs, both `planefs-server` and `planefs-engine` unlink each downloaded `telegram-bot-api --local` chunk file immediately after reading/verifying it (and bypass `LOCAL_CACHE_DIR` completely), keeping peak local disk usage to ~1 chunk (`~64–128 MiB`) even when re-chunking **100 GB–1 TB+** buckets on a **20–30 GB VPS**.
+   - **Continuous size-capped LRU pruner:** Both `planefs-server` and `planefs-engine` automatically cap ephemeral `--local` media/temp files to `TELEGRAM_LOCAL_CACHE_MAX_BYTES` (default `512 MiB` / `15 min`, strictly preserving TDLib `td.binlog` & session DBs) and auto-pause migrations cleanly if free disk drops below `PLANEFS_MIN_FREE_DISK_BYTES` (default `512 MiB`).
+   - **Periodic safety timer:** `install.sh` enables `planefs-local-bot-api-gc.timer` (every 10 minutes, pruning media/temp files older than 15 minutes), and Docker Compose `--profile local-bot-api` ships a ~2 MB `local-bot-api-gc` companion container.
 
 #### Declarative NixOS (`deploy/systemd/nixos/module.nix`)
 
@@ -174,7 +177,8 @@ When you **do** want to re-shard existing objects (for example, coalescing `16 M
 # Preview exact object counts, chunk splits, and transport compatibility (dry run)
 planefs migrate plan --bucket my-bucket --kind rechunk --target-chunk-mb 16 --target-pool <poolId>
 
-# Execute with pre-swap SHA-256 verification and automatic Telegram deleteMessage GC cleanup
+# Execute with pre-swap SHA-256 verification and progressive Telegram deleteMessage GC cleanup
+# (streams 1 chunk at a time with instant local-bot-api temp-file cleanup so 100 GB+ fits on a 30 GB VPS!)
 planefs migrate start --bucket my-bucket --kind rechunk --target-chunk-mb 16 --target-pool <poolId> \
   --switch-bucket-pool --immediate-gc --watch
 ```

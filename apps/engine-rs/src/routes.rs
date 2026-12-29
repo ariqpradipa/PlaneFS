@@ -27,7 +27,10 @@ use crate::crypto::{
     PfencContext, PFENC1_FRAME_SIZE,
 };
 use crate::erasure::{encode_stripe, reconstruct_stripe};
-use crate::telegram::{EngineMode, TelegramEngine, TelegramError};
+use crate::telegram::{
+    EngineMode, TelegramEngine, TelegramError, DEFAULT_LOCAL_MEDIA_CACHE_MAX_AGE_SECS,
+    DEFAULT_LOCAL_MEDIA_CACHE_MAX_BYTES,
+};
 use std::collections::VecDeque;
 
 pub struct AppState {
@@ -77,6 +80,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/erasure/encode", post(erasure_encode))
         .route("/v1/erasure/reconstruct", post(erasure_reconstruct))
         .route("/v1/thumbnails", post(generate_thumbnail))
+        .route("/v1/maintenance/prune-local-cache", post(prune_local_cache))
         .layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
     Router::new()
@@ -159,10 +163,20 @@ async fn download_chunk(
     let bot_token = header_str(&headers, "x-planefs-bot-token").unwrap_or_default();
     let file_id = header_str(&headers, "x-planefs-file-id");
     let range_header = header_str(&headers, "range");
+    let ephemeral_read = header_str(&headers, "x-planefs-ephemeral-read")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
 
     match state
         .telegram
-        .download_chunk(bot_token, &chat_id, message_id, file_id, range_header)
+        .download_chunk_with_options(
+            bot_token,
+            &chat_id,
+            message_id,
+            file_id,
+            range_header,
+            ephemeral_read,
+        )
         .await
     {
         Ok(chunk) => {
@@ -630,6 +644,46 @@ struct StreamChunkSpec {
 #[derive(Debug, Deserialize)]
 struct StreamObjectRequest {
     chunks: Vec<StreamChunkSpec>,
+    #[serde(default)]
+    ephemeral_read: bool,
+    #[serde(default)]
+    prefetch_concurrency: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct PruneLocalCacheRequest {
+    max_bytes: Option<u64>,
+    min_age_secs: Option<u64>,
+}
+
+async fn prune_local_cache(
+    State(state): State<Arc<AppState>>,
+    body: Bytes,
+) -> impl IntoResponse {
+    let req: PruneLocalCacheRequest = if body.is_empty() {
+        PruneLocalCacheRequest::default()
+    } else {
+        serde_json::from_slice(&body).unwrap_or_default()
+    };
+    let max_bytes = req.max_bytes.unwrap_or(DEFAULT_LOCAL_MEDIA_CACHE_MAX_BYTES);
+    let max_age_secs = req
+        .min_age_secs
+        .unwrap_or(DEFAULT_LOCAL_MEDIA_CACHE_MAX_AGE_SECS);
+    // Keep a short 10s protection window so active in-flight telegram-bot-api writes are never disturbed
+    let min_protect_secs = max_age_secs.min(10);
+    let report = state
+        .telegram
+        .prune_local_media_cache(max_bytes, max_age_secs, min_protect_secs)
+        .await;
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "deleted_files": report.deleted_files,
+            "freed_bytes": report.freed_bytes,
+            "remaining_bytes": report.remaining_bytes,
+        })),
+    )
 }
 
 struct MpscByteStream {
@@ -650,6 +704,7 @@ impl Stream for MpscByteStream {
 async fn fetch_and_decrypt_stream_chunk(
     telegram: Arc<TelegramEngine>,
     chunk: StreamChunkSpec,
+    ephemeral_read: bool,
 ) -> Result<Bytes, std::io::Error> {
     if chunk.slice_end_inclusive < chunk.slice_start {
         return Ok(Bytes::new());
@@ -682,7 +737,7 @@ async fn fetch_and_decrypt_stream_chunk(
     };
 
     // Partial-frame range seek fast path: downloads ONLY 32B header + exact 64 KiB encrypted frames!
-    if use_partial_seek {
+    if use_partial_seek && !ephemeral_read {
         if let Some(plaintext_total) = chunk.plaintext_size {
             let plan = plan_pfenc1_cipher_range(
                 chunk.slice_start,
@@ -731,12 +786,13 @@ async fn fetch_and_decrypt_stream_chunk(
     let mut last_err: Option<String> = None;
     for rep in &chunk.replicas {
         match telegram
-            .download_chunk(
+            .download_chunk_with_options(
                 &rep.bot_token,
                 &rep.chat_id,
                 rep.message_id,
                 rep.file_id.as_deref(),
                 None,
+                ephemeral_read,
             )
             .await
         {
@@ -778,8 +834,18 @@ async fn fetch_and_decrypt_stream_chunk(
 /// and bounded O(1) memory backpressure!
 async fn stream_object(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(req): Json<StreamObjectRequest>,
 ) -> Response {
+    let ephemeral_read = req.ephemeral_read
+        || header_str(&headers, "x-planefs-ephemeral-read")
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+    let prefetch_concurrency = req
+        .prefetch_concurrency
+        .unwrap_or(if ephemeral_read { 1 } else { 3 })
+        .clamp(1, 3);
+    let channel_cap = if ephemeral_read { 1 } else { 2 };
     let total_len: usize = req
         .chunks
         .iter()
@@ -818,26 +884,33 @@ async fn stream_object(
         }
     }
 
-    const PREFETCH_CONCURRENCY: usize = 3;
-    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(2);
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(channel_cap);
     let telegram = state.telegram.clone();
 
     tokio::spawn(async move {
         let mut iter = req.chunks.into_iter();
         let mut inflight: VecDeque<tokio::task::JoinHandle<Result<Bytes, std::io::Error>>> =
-            VecDeque::with_capacity(PREFETCH_CONCURRENCY);
+            VecDeque::with_capacity(prefetch_concurrency);
 
-        for _ in 0..PREFETCH_CONCURRENCY {
+        for _ in 0..prefetch_concurrency {
             if let Some(chunk) = iter.next() {
                 let tg = telegram.clone();
-                inflight.push_back(tokio::spawn(fetch_and_decrypt_stream_chunk(tg, chunk)));
+                inflight.push_back(tokio::spawn(fetch_and_decrypt_stream_chunk(
+                    tg,
+                    chunk,
+                    ephemeral_read,
+                )));
             }
         }
 
         while let Some(handle) = inflight.pop_front() {
             if let Some(next_chunk) = iter.next() {
                 let tg = telegram.clone();
-                inflight.push_back(tokio::spawn(fetch_and_decrypt_stream_chunk(tg, next_chunk)));
+                inflight.push_back(tokio::spawn(fetch_and_decrypt_stream_chunk(
+                    tg,
+                    next_chunk,
+                    ephemeral_read,
+                )));
             }
 
             let res = match handle.await {

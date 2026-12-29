@@ -12,7 +12,6 @@ import {
   BotApiTransport,
   createPlanefsApp,
   isPublicTelegramApiBase,
-  type LocalTelegramFileReader,
   MemoryTelegramTransport,
   type MicroR2Adapter,
   resolveTelegramMaxChunkBytes,
@@ -21,12 +20,40 @@ import {
   type TelegramTransport,
 } from "@planefs/core";
 import { drizzle as drizzleBunSqlite } from "drizzle-orm/bun-sqlite";
+import {
+  createLocalTelegramFileDeleter,
+  createLocalTelegramFileReader,
+  DEFAULT_MIN_FREE_DISK_BYTES,
+  DEFAULT_TELEGRAM_LOCAL_CACHE_MAX_AGE_MS,
+  DEFAULT_TELEGRAM_LOCAL_CACHE_MAX_BYTES,
+  getAvailableDiskBytes,
+  pruneDirectoryToMaxBytes,
+  pruneLocalTelegramMediaCache,
+} from "./local-disk.js";
 
 const PORT = Number(process.env.PORT || "9000");
 const HOST = process.env.HOST || "0.0.0.0";
 const BETTER_AUTH_URL = (process.env.BETTER_AUTH_URL || `http://localhost:${PORT}`).replace(/\/$/, "");
 const SQLITE_PATH = process.env.SQLITE_PATH || path.resolve(process.cwd(), "data/planefs.db");
 const LOCAL_CACHE_DIR = process.env.LOCAL_CACHE_DIR || path.resolve(process.cwd(), "data/cache");
+const LOCAL_CACHE_MAX_BYTES = Math.max(
+  16 * 1024 * 1024,
+  Number(process.env.LOCAL_CACHE_MAX_BYTES || String(1024 * 1024 * 1024)) || 1024 * 1024 * 1024,
+);
+const TELEGRAM_LOCAL_CACHE_MAX_BYTES = Math.max(
+  64 * 1024 * 1024,
+  Number(process.env.TELEGRAM_LOCAL_CACHE_MAX_BYTES || String(DEFAULT_TELEGRAM_LOCAL_CACHE_MAX_BYTES)) ||
+    DEFAULT_TELEGRAM_LOCAL_CACHE_MAX_BYTES,
+);
+const TELEGRAM_LOCAL_CACHE_MAX_AGE_MS = Math.max(
+  60_000,
+  (Number(process.env.TELEGRAM_LOCAL_CACHE_MAX_AGE_SECS || "900") || 900) * 1000,
+);
+const MIN_FREE_DISK_BYTES = Math.max(
+  0,
+  Number(process.env.PLANEFS_MIN_FREE_DISK_BYTES ?? String(DEFAULT_MIN_FREE_DISK_BYTES)) ||
+    DEFAULT_MIN_FREE_DISK_BYTES,
+);
 const WEB_DIST_DIR =
   process.env.PLANEFS_WEB_DIST || path.resolve(import.meta.dir, "../../web/dist");
 const TRANSPORT_MODE = (process.env.PLANEFS_TRANSPORT_MODE || "telegram").toLowerCase();
@@ -57,66 +84,8 @@ const TELEGRAM_LOCAL_FILES_DIRS = (
   .map((s) => s.trim())
   .filter(Boolean);
 
-/**
- * Hardened local-disk reader for `telegram-bot-api --local` absolute `file_path` downloads.
- * Strictly canonicalizes and verifies the file resides inside an allowlisted directory before reading.
- */
-function createLocalTelegramFileReader(allowedRoots: string[]): LocalTelegramFileReader {
-  return async (absPath, byteRange) => {
-    if (!absPath.startsWith("/")) return null;
-    let canonFile: string;
-    try {
-      canonFile = fs.realpathSync(absPath);
-    } catch {
-      return null;
-    }
-
-    let allowed = false;
-    for (const root of allowedRoots) {
-      try {
-        const canonRoot = fs.realpathSync(root);
-        if (canonFile === canonRoot || canonFile.startsWith(`${canonRoot}${path.sep}`)) {
-          allowed = true;
-          break;
-        }
-      } catch {
-        // root dir may not exist on this host
-      }
-    }
-    if (!allowed) return null;
-
-    let stat: fs.Stats;
-    try {
-      stat = fs.statSync(canonFile);
-      if (!stat.isFile()) return null;
-    } catch {
-      return null;
-    }
-
-    if (byteRange) {
-      const start = Math.max(0, byteRange.start);
-      const end = Math.min(stat.size - 1, byteRange.endInclusive);
-      if (start > end || stat.size === 0) return new Uint8Array(0);
-      const len = end - start + 1;
-      const buf = Buffer.allocUnsafe(len);
-      const fd = fs.openSync(canonFile, "r");
-      try {
-        let totalRead = 0;
-        while (totalRead < len) {
-          const n = fs.readSync(fd, buf, totalRead, len - totalRead, start + totalRead);
-          if (n <= 0) break;
-          totalRead += n;
-        }
-        return new Uint8Array(buf.buffer, buf.byteOffset, totalRead);
-      } finally {
-        fs.closeSync(fd);
-      }
-    }
-
-    return new Uint8Array(fs.readFileSync(canonFile));
-  };
-}
 const readLocalTelegramFile = createLocalTelegramFileReader(TELEGRAM_LOCAL_FILES_DIRS);
+const deleteLocalTelegramFile = createLocalTelegramFileDeleter(TELEGRAM_LOCAL_FILES_DIRS);
 
 function resolveSelfHostedDeploymentProfile(): "docker" | "systemd" {
   const explicit = (process.env.PLANEFS_DEPLOYMENT_PROFILE || "").trim().toLowerCase();
@@ -212,8 +181,9 @@ try {
 
 const db = drizzleBunSqlite(sqlite, { schema: sqliteSchema.fullSchemaSqlite });
 
-// Bounded local-disk micro-cache (exact drop-in for MicroR2Adapter on Self-Hosted Docker!)
-function createLocalDiskCacheAdapter(baseDir: string): MicroR2Adapter {
+// Bounded local-disk micro-cache (exact drop-in for MicroR2Adapter on Self-Hosted Docker/Systemd!)
+function createLocalDiskCacheAdapter(baseDir: string, maxBytes: number): MicroR2Adapter {
+  let writesSinceSweep = 0;
   const safePath = (key: string) => {
     const clean = key.replace(/[^a-zA-Z0-9/_.-]/g, "_").replace(/\.\./g, "_");
     return path.join(baseDir, clean);
@@ -228,6 +198,11 @@ function createLocalDiskCacheAdapter(baseDir: string): MicroR2Adapter {
       const p = safePath(key);
       fs.mkdirSync(path.dirname(p), { recursive: true });
       fs.writeFileSync(p, value);
+      writesSinceSweep++;
+      if (writesSinceSweep >= 8) {
+        writesSinceSweep = 0;
+        pruneDirectoryToMaxBytes(baseDir, maxBytes);
+      }
     },
     async delete(keys) {
       const list = Array.isArray(keys) ? keys : [keys];
@@ -259,7 +234,42 @@ if (TRANSPORT_MODE === "memory") {
     isLocalBotApi: IS_LOCAL_BOT_API,
     maxChunkBytes: SAFE_MAX_CHUNK_BYTES,
     readLocalFile: readLocalTelegramFile,
+    deleteLocalFile: deleteLocalTelegramFile,
   });
+}
+
+async function reclaimLocalDisk(opts?: { aggressive?: boolean }): Promise<{
+  freedBytes: number;
+  freeDiskBytes: number | null;
+}> {
+  const aggressive = Boolean(opts?.aggressive);
+  const localReport = pruneLocalTelegramMediaCache(TELEGRAM_LOCAL_FILES_DIRS, {
+    maxBytes: aggressive ? 128 * 1024 * 1024 : TELEGRAM_LOCAL_CACHE_MAX_BYTES,
+    maxAgeMs: aggressive ? 10_000 : 60_000,
+    minProtectAgeMs: aggressive ? 5_000 : 15_000,
+  });
+  let freedBytes = localReport.freedBytes;
+
+  if (transport instanceof RustEngineTransport) {
+    const engReport = await transport.pruneLocalCache({
+      maxBytes: aggressive ? 128 * 1024 * 1024 : TELEGRAM_LOCAL_CACHE_MAX_BYTES,
+      minAgeSecs: aggressive ? 10 : 60,
+    });
+    freedBytes += engReport.freedBytes;
+  }
+
+  if (aggressive) {
+    const cacheReport = pruneDirectoryToMaxBytes(
+      LOCAL_CACHE_DIR,
+      Math.min(LOCAL_CACHE_MAX_BYTES, 128 * 1024 * 1024),
+    );
+    freedBytes += cacheReport.freedBytes;
+  }
+
+  return {
+    freedBytes,
+    freeDiskBytes: getAvailableDiskBytes(SQLITE_PATH),
+  };
 }
 
 const MIME_MAP: Record<string, string> = {
@@ -339,8 +349,11 @@ const { app, engine, migrations } = createPlanefsApp({
   },
   transport,
   readLocalTelegramFile,
+  deleteLocalTelegramFile,
+  reclaimLocalDisk,
+  minFreeDiskBytes: MIN_FREE_DISK_BYTES,
   preferTransportChunkSize: IS_LOCAL_BOT_API || Boolean(REQUESTED_MAX_CHUNK_BYTES),
-  microR2: createLocalDiskCacheAdapter(LOCAL_CACHE_DIR),
+  microR2: createLocalDiskCacheAdapter(LOCAL_CACHE_DIR, LOCAL_CACHE_MAX_BYTES),
   passwordAlgorithm: process.env.PLANEFS_PASSWORD_ALGO === "argon2id" ? "argon2id" : "pbkdf2",
   turnstileSecretKey: process.env.TURNSTILE_SECRET_KEY,
   telegramOidc:
@@ -362,6 +375,26 @@ const { app, engine, migrations } = createPlanefsApp({
 const gcInterval = setInterval(() => {
   void engine.runGcSweep(false).catch((err) => console.error("[PlaneFS GC Error]", err));
 }, 10 * 60 * 1000);
+
+// Periodic local-bot-api & disk micro-cache hygiene (every 2 minutes) so heavy streaming or
+// 100 GB+ re-chunking jobs never fill small 20–30 GB VPS filesystems!
+const localDiskHygieneInterval = setInterval(() => {
+  try {
+    const report = pruneLocalTelegramMediaCache(TELEGRAM_LOCAL_FILES_DIRS, {
+      maxBytes: TELEGRAM_LOCAL_CACHE_MAX_BYTES,
+      maxAgeMs: TELEGRAM_LOCAL_CACHE_MAX_AGE_MS || DEFAULT_TELEGRAM_LOCAL_CACHE_MAX_AGE_MS,
+      minProtectAgeMs: 30_000,
+    });
+    if (report.deletedFiles > 0) {
+      console.log(
+        `[PlaneFS Disk Hygiene] Pruned ${report.deletedFiles} local telegram-bot-api file(s), freed ${Math.round(report.freedBytes / (1024 * 1024))} MiB`,
+      );
+    }
+    pruneDirectoryToMaxBytes(LOCAL_CACHE_DIR, LOCAL_CACHE_MAX_BYTES);
+  } catch (err) {
+    console.error("[PlaneFS Disk Hygiene Error]", err);
+  }
+}, 2 * 60 * 1000);
 
 // Wire immediate background kick when jobs are created/resumed/retried + auto-recover interrupted jobs on startup
 migrations.setOnJobQueued(() => {
@@ -415,6 +448,7 @@ console.log(`[PlaneFS] Mode:        ${TRANSPORT_MODE}${ENGINE_URL ? ` + engine($
 
 const shutdown = () => {
   clearInterval(gcInterval);
+  clearInterval(localDiskHygieneInterval);
   clearInterval(migrationInterval);
   migrations.stopBackgroundDrain();
   server.stop();

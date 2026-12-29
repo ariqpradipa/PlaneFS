@@ -134,6 +134,9 @@ export class RustEngineTransport implements TelegramTransport {
     if (params.byteRange) {
       extra["range"] = `bytes=${params.byteRange.start}-${params.byteRange.endInclusive}`;
     }
+    if (params.ephemeralLocalRead) {
+      extra["x-planefs-ephemeral-read"] = "1";
+    }
     const headers = await this.buildHeaders(extra);
     const resp = await this.fetcher(
       `${this.baseUrl}/v1/chunks/${encodeURIComponent(params.channel.chatId)}/${params.messageId}`,
@@ -155,25 +158,37 @@ export class RustEngineTransport implements TelegramTransport {
    * subrequest to `planefs-engine` with bounded O(1) memory and on-the-fly PFENC1 decryption.
    * Critical for Cloudflare Free + External VPS Processor deployments (1 Worker subrequest!).
    */
-  async streamObject(chunks: Array<{
-    replicas: Array<{ bot_token: string; chat_id: string; message_id: number; file_id?: string }>;
-    cipher_spec: string;
-    dek_b64?: string;
-    tenant_id: string;
-    bucket_id: string;
-    object_id: string;
-    chunk_index: number;
-    plaintext_size?: number;
-    slice_start: number;
-    slice_end_inclusive: number;
-  }>): Promise<ReadableStream<Uint8Array>> {
-    const headers = await this.buildHeaders({
+  async streamObject(
+    chunks: Array<{
+      replicas: Array<{ bot_token: string; chat_id: string; message_id: number; file_id?: string }>;
+      cipher_spec: string;
+      dek_b64?: string;
+      tenant_id: string;
+      bucket_id: string;
+      object_id: string;
+      chunk_index: number;
+      plaintext_size?: number;
+      slice_start: number;
+      slice_end_inclusive: number;
+    }>,
+    options?: { ephemeralLocalRead?: boolean; prefetchConcurrency?: number },
+  ): Promise<ReadableStream<Uint8Array>> {
+    const extraHeaders: Record<string, string> = {
       "content-type": "application/json",
-    });
+    };
+    if (options?.ephemeralLocalRead) {
+      extraHeaders["x-planefs-ephemeral-read"] = "1";
+    }
+    const headers = await this.buildHeaders(extraHeaders);
+    const bodyPayload: Record<string, unknown> = { chunks };
+    if (options?.ephemeralLocalRead) bodyPayload.ephemeral_read = true;
+    if (typeof options?.prefetchConcurrency === "number" && Number.isFinite(options.prefetchConcurrency)) {
+      bodyPayload.prefetch_concurrency = Math.max(1, Math.min(3, Math.floor(options.prefetchConcurrency)));
+    }
     const resp = await this.fetcher(`${this.baseUrl}/v1/stream-object`, {
       method: "POST",
       headers,
-      body: JSON.stringify({ chunks }),
+      body: JSON.stringify(bodyPayload),
     });
     if (resp.status === 429) {
       const retryAfter = Number(resp.headers.get("retry-after") || "5");
@@ -183,6 +198,44 @@ export class RustEngineTransport implements TelegramTransport {
       throw new Error(`planefs-engine stream-object failed (${resp.status}): ${await resp.text()}`);
     }
     return resp.body as ReadableStream<Uint8Array>;
+  }
+
+  /**
+   * Triggers a safe, size-capped media/temp cache prune on `planefs-engine` for `telegram-bot-api --local`.
+   * Best-effort: returns zeros on older engines that do not yet expose `/v1/maintenance/prune-local-cache`.
+   */
+  async pruneLocalCache(opts?: {
+    maxBytes?: number;
+    minAgeSecs?: number;
+  }): Promise<{ ok: boolean; deletedFiles: number; freedBytes: number; remainingBytes: number }> {
+    try {
+      const headers = await this.buildHeaders({ "content-type": "application/json" });
+      const resp = await this.fetcher(`${this.baseUrl}/v1/maintenance/prune-local-cache`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          ...(typeof opts?.maxBytes === "number" ? { max_bytes: Math.max(0, Math.floor(opts.maxBytes)) } : {}),
+          ...(typeof opts?.minAgeSecs === "number" ? { min_age_secs: Math.max(0, Math.floor(opts.minAgeSecs)) } : {}),
+        }),
+      });
+      if (!resp.ok) {
+        return { ok: false, deletedFiles: 0, freedBytes: 0, remainingBytes: 0 };
+      }
+      const data = (await resp.json()) as {
+        ok?: boolean;
+        deleted_files?: number;
+        freed_bytes?: number;
+        remaining_bytes?: number;
+      };
+      return {
+        ok: Boolean(data.ok),
+        deletedFiles: Number(data.deleted_files ?? 0),
+        freedBytes: Number(data.freed_bytes ?? 0),
+        remainingBytes: Number(data.remaining_bytes ?? 0),
+      };
+    } catch {
+      return { ok: false, deletedFiles: 0, freedBytes: 0, remainingBytes: 0 };
+    }
   }
 
   async generateThumbnail(params: {

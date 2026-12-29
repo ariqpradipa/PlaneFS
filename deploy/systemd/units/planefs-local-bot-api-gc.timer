@@ -1,10 +1,10 @@
 [Unit]
-Description=Hourly PlaneFS Local Telegram Bot API Disk Cache Pruner
+Description=Periodic PlaneFS Local Telegram Bot API Disk Cache Pruner (every 10m)
 Documentation=https://github.com/ariqpradipa/PlaneFS/blob/main/docs/local-bot-api.md
 
 [Timer]
-OnCalendar=hourly
-RandomizedDelaySec=5m
+OnCalendar=*:0/10
+RandomizedDelaySec=1m
 Persistent=true
 
 [Install]

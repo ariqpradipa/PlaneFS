@@ -146,7 +146,14 @@ const REPLICATION_ITEMS = [
 
 const GC_MODE_ITEMS = [
   { value: "deferred", label: "Deferred (15 min grace window)" },
-  { value: "immediate", label: "Immediate (delete old Telegram messages right away)" },
+  { value: "immediate", label: "Immediate (delete old Telegram messages progressively)" },
+];
+
+const CONCURRENCY_ITEMS = [
+  { value: "1", label: "1 object at a time (Lowest RAM & disk — recommended for 20–30 GB VPS)" },
+  { value: "2", label: "2 objects in parallel (Balanced)" },
+  { value: "3", label: "3 objects in parallel (Fast)" },
+  { value: "4", label: "4 objects in parallel (Max throughput, 4+ GB RAM)" },
 ];
 
 const ITEM_STATUS_ITEMS = [
@@ -254,6 +261,7 @@ export function StorageMigrationsPanel({ isAdmin, pools }: StorageMigrationsPane
   const [verifyAfterWrite, setVerifyAfterWrite] = React.useState(true);
   const [switchBucketPool, setSwitchBucketPool] = React.useState(false);
   const [gcMode, setGcMode] = React.useState<"deferred" | "immediate">("deferred");
+  const [concurrencyVal, setConcurrencyVal] = React.useState("1");
   const [plan, setPlan] = React.useState<StorageMigrationPlanDTO | null>(null);
   const [planning, setPlanning] = React.useState(false);
   const [creating, setCreating] = React.useState(false);
@@ -329,6 +337,7 @@ export function StorageMigrationsPanel({ isAdmin, pools }: StorageMigrationsPane
       verifyAfterWrite,
       switchBucketPoolOnComplete: switchBucketPool,
       gcMode,
+      concurrency: Math.max(1, Math.min(4, Number(concurrencyVal) || 1)),
     };
   };
 
@@ -679,7 +688,19 @@ export function StorageMigrationsPanel({ isAdmin, pools }: StorageMigrationsPane
                         {job.failedObjects > 0 && (
                           <div className="text-[11px] text-destructive">
                             {job.failedObjects} failed
-                            {job.lastError ? ` · ${job.lastError.slice(0, 60)}` : ""}
+                            {job.lastError ? ` · ${job.lastError.slice(0, 80)}` : ""}
+                          </div>
+                        )}
+                        {job.failedObjects === 0 && job.lastError && (
+                          <div
+                            className={
+                              job.status === "paused"
+                                ? "max-w-[280px] truncate text-[11px] text-amber-500"
+                                : "max-w-[280px] truncate text-[11px] text-destructive"
+                            }
+                            title={job.lastError}
+                          >
+                            {job.lastError}
                           </div>
                         )}
                       </div>
@@ -1097,6 +1118,33 @@ export function StorageMigrationsPanel({ isAdmin, pools }: StorageMigrationsPane
                 </Field>
               </div>
             )}
+
+            <Field>
+              <FieldLabel>Parallelism (Local RAM &amp; Disk Footprint)</FieldLabel>
+              <Select
+                items={CONCURRENCY_ITEMS}
+                value={concurrencyVal}
+                onValueChange={(v) => {
+                  if (v) setConcurrencyVal(v);
+                }}
+              >
+                <SelectTrigger className="w-full">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {CONCURRENCY_ITEMS.map((c) => (
+                    <SelectItem key={c.value} value={c.value}>
+                      {c.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <FieldDescription>
+                Streams 1 chunk at a time, bypasses the local disk micro-cache, unlinks ephemeral Local Bot API files
+                immediately after each chunk, and auto-pauses cleanly if free disk drops below the safety floor — so
+                100 GB+ buckets re-chunk safely on a 20–30 GB VPS.
+              </FieldDescription>
+            </Field>
 
             <div className="grid gap-2.5 rounded-lg border bg-muted/20 p-3 sm:grid-cols-2">
               {kind !== "verify_scrub" && kind !== "replicate_repair" && (

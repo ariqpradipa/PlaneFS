@@ -6,9 +6,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::SeekFrom;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::RwLock;
 
@@ -16,6 +16,55 @@ const FILE_PATH_CACHE_TTL: Duration = Duration::from_secs(45 * 60);
 pub const PUBLIC_BOT_API_MAX_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 pub const PUBLIC_BOT_API_DOWNLOAD_HARD_LIMIT: usize = 20 * 1024 * 1024;
 pub const DEFAULT_LOCAL_BOT_API_CHUNK_BYTES: usize = 64 * 1024 * 1024;
+pub const DEFAULT_LOCAL_MEDIA_CACHE_MAX_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB cap keeps 30 GB VPS safe
+pub const DEFAULT_LOCAL_MEDIA_CACHE_MAX_AGE_SECS: u64 = 15 * 60; // 15 minutes
+
+const SAFE_BOT_MEDIA_SUBDIRS: &[&str] = &[
+    "documents",
+    "temp",
+    "videos",
+    "photos",
+    "audio",
+    "voice",
+    "animations",
+    "stickers",
+    "video_notes",
+    "thumbnails",
+];
+
+const SAFE_ROOT_TEMP_SUBDIRS: &[&str] = &["tmp", "temp"];
+
+/// Returns `true` ONLY when `canon_file` is an ephemeral media/temp file strictly inside `canon_root`:
+///   - `<root>/tmp/<file...>` or `<root>/temp/<file...>` (depth >= 2), OR
+///   - `<root>/<bot_dir>/<safe_media_subdir>/<file...>` (depth >= 3).
+///
+/// NEVER matches TDLib session databases (`td.binlog`, `db.sqlite*`) directly under `<root>/<bot_dir>/`.
+pub fn is_safe_ephemeral_telegram_media_path(canon_root: &Path, canon_file: &Path) -> bool {
+    let Ok(rel) = canon_file.strip_prefix(canon_root) else {
+        return false;
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(os) => parts.push(os.to_string_lossy().to_ascii_lowercase()),
+            _ => return false,
+        }
+    }
+    if parts.len() >= 2 && SAFE_ROOT_TEMP_SUBDIRS.contains(&parts[0].as_str()) {
+        return true;
+    }
+    if parts.len() >= 3 && SAFE_BOT_MEDIA_SUBDIRS.contains(&parts[1].as_str()) {
+        return true;
+    }
+    false
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LocalCachePruneReport {
+    pub deleted_files: usize,
+    pub freed_bytes: u64,
+    pub remaining_bytes: u64,
+}
 
 /// Returns true when `api_base` points at Telegram's public Cloud Bot API (`api.telegram.org`).
 pub fn is_public_telegram_api_base(api_base: &str) -> bool {
@@ -349,6 +398,26 @@ impl TelegramEngine {
         file_id_header: Option<&str>,
         range_header: Option<&str>,
     ) -> Result<DownloadedChunk, TelegramError> {
+        self.download_chunk_with_options(
+            bot_token,
+            chat_id,
+            message_id,
+            file_id_header,
+            range_header,
+            false,
+        )
+        .await
+    }
+
+    pub async fn download_chunk_with_options(
+        &self,
+        bot_token: &str,
+        chat_id: &str,
+        message_id: i64,
+        file_id_header: Option<&str>,
+        range_header: Option<&str>,
+        ephemeral_local_read: bool,
+    ) -> Result<DownloadedChunk, TelegramError> {
         if self.mode == EngineMode::Memory {
             let store = self.mem_store.read().await;
             let rec = store
@@ -385,18 +454,30 @@ impl TelegramEngine {
             }
         };
 
-        let mut file_path = self.resolve_file_path(bot_token, &file_id, false).await?;
+        let mut file_path = self
+            .resolve_file_path_opts(bot_token, &file_id, false, !ephemeral_local_read)
+            .await?;
 
         // Fast O(1)-RAM local disk path for `telegram-bot-api --local` (returns absolute file_path on disk!)
         if self.is_local_bot_api && file_path.starts_with('/') {
             if let Some(local_chunk) = self.try_read_local_file(&file_path, range_header).await? {
+                if ephemeral_local_read {
+                    let _ = self.delete_ephemeral_local_file(&file_path).await;
+                    self.invalidate_cached_file_path(bot_token, &file_id).await;
+                }
                 return Ok(local_chunk);
             }
             // Cached path may have been pruned; force a fresh getFile once so TDLib downloads it to disk
-            let fresh_path = self.resolve_file_path(bot_token, &file_id, true).await?;
+            let fresh_path = self
+                .resolve_file_path_opts(bot_token, &file_id, true, !ephemeral_local_read)
+                .await?;
             file_path = fresh_path;
             if file_path.starts_with('/') {
                 if let Some(local_chunk) = self.try_read_local_file(&file_path, range_header).await? {
+                    if ephemeral_local_read {
+                        let _ = self.delete_ephemeral_local_file(&file_path).await;
+                        self.invalidate_cached_file_path(bot_token, &file_id).await;
+                    }
                     return Ok(local_chunk);
                 }
             }
@@ -406,10 +487,16 @@ impl TelegramEngine {
 
         // Refresh file_path once if cached path expired early
         if matches!(resp.status().as_u16(), 400 | 404) {
-            let fresh_path = self.resolve_file_path(bot_token, &file_id, true).await?;
+            let fresh_path = self
+                .resolve_file_path_opts(bot_token, &file_id, true, !ephemeral_local_read)
+                .await?;
             file_path = fresh_path;
             if self.is_local_bot_api && file_path.starts_with('/') {
                 if let Some(local_chunk) = self.try_read_local_file(&file_path, range_header).await? {
+                    if ephemeral_local_read {
+                        let _ = self.delete_ephemeral_local_file(&file_path).await;
+                        self.invalidate_cached_file_path(bot_token, &file_id).await;
+                    }
                     return Ok(local_chunk);
                 }
             }
@@ -626,11 +713,18 @@ impl TelegramEngine {
         }
     }
 
-    async fn resolve_file_path(
+    async fn invalidate_cached_file_path(&self, bot_token: &str, file_id: &str) {
+        let token_key = hex::encode(Sha256::digest(bot_token.as_bytes()));
+        let mut guard = self.file_path_cache.write().await;
+        guard.remove(&(token_key, file_id.to_string()));
+    }
+
+    async fn resolve_file_path_opts(
         &self,
         bot_token: &str,
         file_id: &str,
         force_refresh: bool,
+        cache_result: bool,
     ) -> Result<String, TelegramError> {
         let token_key = hex::encode(Sha256::digest(bot_token.as_bytes()));
         let cache_key = (token_key, file_id.to_string());
@@ -673,15 +767,63 @@ impl TelegramEngine {
             .and_then(|r| r.file_path)
             .ok_or_else(|| TelegramError::Upstream("getFile did not return file_path".to_string()))?;
 
-        let mut guard = self.file_path_cache.write().await;
-        guard.insert(
-            cache_key,
-            CachedFilePath {
-                file_path: file_path.clone(),
-                expires_at: Instant::now() + FILE_PATH_CACHE_TTL,
-            },
-        );
+        if cache_result {
+            let mut guard = self.file_path_cache.write().await;
+            guard.insert(
+                cache_key,
+                CachedFilePath {
+                    file_path: file_path.clone(),
+                    expires_at: Instant::now() + FILE_PATH_CACHE_TTL,
+                },
+            );
+        }
         Ok(file_path)
+    }
+
+    /// Safely unlinks a single ephemeral local media/temp file written by `telegram-bot-api --local`
+    /// right after reading it, strictly preserving TDLib session databases (`td.binlog`, `*.sqlite*`).
+    pub async fn delete_ephemeral_local_file(&self, abs_path: &str) -> bool {
+        if !self.is_local_bot_api || !abs_path.starts_with('/') {
+            return false;
+        }
+        let Ok(canon_file) = tokio::fs::canonicalize(Path::new(abs_path)).await else {
+            return false;
+        };
+        let mut safe = false;
+        for root in &self.local_files_dirs {
+            if let Ok(canon_root) = tokio::fs::canonicalize(root).await {
+                if is_safe_ephemeral_telegram_media_path(&canon_root, &canon_file) {
+                    safe = true;
+                    break;
+                }
+            }
+        }
+        if !safe {
+            return false;
+        }
+        match tokio::fs::metadata(&canon_file).await {
+            Ok(m) if m.is_file() => tokio::fs::remove_file(&canon_file).await.is_ok(),
+            _ => false,
+        }
+    }
+
+    /// Enforces a strict disk-size LRU cap + max age on ephemeral `telegram-bot-api --local` media/temp
+    /// files across `local_files_dirs`, NEVER touching TDLib session files (`td.binlog` / `*.sqlite*`).
+    pub async fn prune_local_media_cache(
+        &self,
+        max_bytes: u64,
+        max_age_secs: u64,
+        min_protect_age_secs: u64,
+    ) -> LocalCachePruneReport {
+        if !self.is_local_bot_api {
+            return LocalCachePruneReport::default();
+        }
+        let roots = self.local_files_dirs.clone();
+        tokio::task::spawn_blocking(move || {
+            prune_local_media_cache_sync(&roots, max_bytes, max_age_secs, min_protect_age_secs)
+        })
+        .await
+        .unwrap_or_default()
     }
 
     /// Safely reads a local file written by `telegram-bot-api --local` if and only if its canonical
@@ -897,6 +1039,112 @@ fn parse_content_range(val: &str) -> Option<(usize, usize, usize)> {
     ))
 }
 
+fn collect_safe_ephemeral_files(
+    canon_root: &Path,
+    dir: &Path,
+    out: &mut Vec<(PathBuf, u64, SystemTime)>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if ft.is_dir() {
+            collect_safe_ephemeral_files(canon_root, &path, out);
+        } else if ft.is_file() {
+            if let Ok(canon_file) = std::fs::canonicalize(&path) {
+                if is_safe_ephemeral_telegram_media_path(canon_root, &canon_file) {
+                    if let Ok(meta) = entry.metadata() {
+                        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                        out.push((canon_file, meta.len(), mtime));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn prune_local_media_cache_sync(
+    roots: &[PathBuf],
+    max_bytes: u64,
+    max_age_secs: u64,
+    min_protect_age_secs: u64,
+) -> LocalCachePruneReport {
+    let now = SystemTime::now();
+    let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    let mut seen_roots: Vec<PathBuf> = Vec::new();
+
+    for root in roots {
+        let Ok(canon_root) = std::fs::canonicalize(root) else {
+            continue;
+        };
+        if seen_roots.contains(&canon_root) {
+            continue;
+        }
+        seen_roots.push(canon_root.clone());
+        collect_safe_ephemeral_files(&canon_root, &canon_root, &mut files);
+    }
+
+    // Oldest files first so both age pruning and size-cap LRU eviction drop stalest data first
+    files.sort_by_key(|(_, _, mtime)| *mtime);
+
+    let mut deleted_files = 0usize;
+    let mut freed_bytes = 0u64;
+    let mut kept: Vec<(PathBuf, u64, SystemTime)> = Vec::with_capacity(files.len());
+    let mut total_kept_bytes = 0u64;
+
+    // Pass 1: Delete files older than `max_age_secs` (never touching files modified within `min_protect_age_secs`)
+    for (path, size, mtime) in files {
+        let age_secs = now
+            .duration_since(mtime)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if age_secs >= min_protect_age_secs
+            && age_secs >= max_age_secs
+            && std::fs::remove_file(&path).is_ok()
+        {
+            deleted_files += 1;
+            freed_bytes += size;
+            continue;
+        }
+        total_kept_bytes += size;
+        kept.push((path, size, mtime));
+    }
+
+    // Pass 2: Enforce `max_bytes` LRU cap on remaining media files (still skipping active in-flight transfers)
+    if total_kept_bytes > max_bytes {
+        for (path, size, mtime) in kept {
+            if total_kept_bytes <= max_bytes {
+                break;
+            }
+            let age_secs = now
+                .duration_since(mtime)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if age_secs < min_protect_age_secs {
+                continue;
+            }
+            if std::fs::remove_file(&path).is_ok() {
+                deleted_files += 1;
+                freed_bytes += size;
+                total_kept_bytes = total_kept_bytes.saturating_sub(size);
+            }
+        }
+    }
+
+    LocalCachePruneReport {
+        deleted_files,
+        freed_bytes,
+        remaining_bytes: total_kept_bytes,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -997,5 +1245,58 @@ mod tests {
             outside_file.file_name().unwrap().to_str().unwrap()
         );
         assert!(eng.try_read_local_file(&traversal, None).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn ephemeral_deleter_and_pruner_protect_tdlib_session_files() {
+        let root_dir = tempfile::tempdir().expect("tg root dir");
+        let outside_dir = tempfile::tempdir().expect("outside dir");
+
+        let bot_dir = root_dir.path().join("123456:BOT_SECRET");
+        let docs_dir = bot_dir.join("documents");
+        let tmp_dir = root_dir.path().join("tmp");
+        tokio::fs::create_dir_all(&docs_dir).await.unwrap();
+        tokio::fs::create_dir_all(&tmp_dir).await.unwrap();
+
+        let td_binlog = bot_dir.join("td.binlog");
+        let db_sqlite = bot_dir.join("db.sqlite");
+        let doc_a = docs_dir.join("chunk_a.bin");
+        let doc_b = docs_dir.join("chunk_b.bin");
+        let doc_c = docs_dir.join("chunk_c.bin");
+        let tmp_file = tmp_dir.join("multipart_1.tmp");
+        let outside_file = outside_dir.path().join("keep.txt");
+
+        tokio::fs::write(&td_binlog, b"TDLIB_SESSION").await.unwrap();
+        tokio::fs::write(&db_sqlite, b"SQLITE_DB").await.unwrap();
+        tokio::fs::write(&doc_a, vec![0xAAu8; 4096]).await.unwrap();
+        tokio::fs::write(&doc_b, vec![0xBBu8; 4096]).await.unwrap();
+        tokio::fs::write(&doc_c, vec![0xCCu8; 4096]).await.unwrap();
+        tokio::fs::write(&tmp_file, vec![0xDDu8; 2048]).await.unwrap();
+        tokio::fs::write(&outside_file, b"OUTSIDE").await.unwrap();
+
+        let eng = TelegramEngine::new(EngineMode::Telegram, "http://127.0.0.1:8081".to_string())
+            .with_local_files_dirs(vec![root_dir.path().to_path_buf()]);
+
+        // Ephemeral deleter removes media/temp files cleanly
+        assert!(eng.delete_ephemeral_local_file(doc_a.to_str().unwrap()).await);
+        assert!(!doc_a.exists());
+        assert!(eng.delete_ephemeral_local_file(tmp_file.to_str().unwrap()).await);
+        assert!(!tmp_file.exists());
+
+        // Ephemeral deleter strictly refuses TDLib session files & outside files
+        assert!(!eng.delete_ephemeral_local_file(td_binlog.to_str().unwrap()).await);
+        assert!(!eng.delete_ephemeral_local_file(db_sqlite.to_str().unwrap()).await);
+        assert!(!eng.delete_ephemeral_local_file(outside_file.to_str().unwrap()).await);
+        assert!(td_binlog.exists());
+        assert!(db_sqlite.exists());
+        assert!(outside_file.exists());
+
+        // Size-capped pruner enforces max_bytes while preserving TDLib session DBs
+        let report = eng.prune_local_media_cache(4096, 3600, 0).await;
+        assert_eq!(report.deleted_files, 1);
+        assert_eq!(report.freed_bytes, 4096);
+        assert_eq!(report.remaining_bytes, 4096);
+        assert!(td_binlog.exists());
+        assert!(db_sqlite.exists());
     }
 }

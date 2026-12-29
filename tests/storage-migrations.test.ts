@@ -2,10 +2,15 @@
 // Replication Repair, Cryptographic Integrity Scrub, REST API & Scoped MCP RBAC Tests
 import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import {
   applySqliteSchemaSync,
+  BotApiTransport,
   createPlanefsApp,
   encryptSecretString,
+  isSafeEphemeralTelegramMediaPath,
   MemoryTelegramTransport,
   normalizeMasterKey,
   PlanefsStorageEngine,
@@ -13,6 +18,12 @@ import {
   sqliteSchema,
   StorageMigrationManager,
 } from "@planefs/core";
+import {
+  createLocalTelegramFileDeleter,
+  createLocalTelegramFileReader,
+  pruneDirectoryToMaxBytes,
+  pruneLocalTelegramMediaCache,
+} from "../apps/server/src/local-disk.js";
 import { eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/bun-sqlite";
 
@@ -945,5 +956,223 @@ describe("Storage Migrations REST API & Scoped MCP RBAC", () => {
       cookie: adminCookie,
     });
     expect(delEmptyCh.status).toBe(200);
+  });
+
+  it("enforces zero local-disk bloat: safe ephemeral media deleter, LRU pruner, cache bypass, progressive GC, and low-disk auto-pause", async () => {
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "planefs-disk-hygiene-"));
+    const tgRoot = path.join(tmpBase, "telegram-bot-api");
+    const outsideDir = path.join(tmpBase, "outside");
+    const cacheDir = path.join(tmpBase, "micro-cache");
+    const botDir = path.join(tgRoot, "123456:TEST_BOT_TOKEN");
+    const docsDir = path.join(botDir, "documents");
+    const tgTmpDir = path.join(tgRoot, "tmp");
+
+    try {
+      fs.mkdirSync(docsDir, { recursive: true });
+      fs.mkdirSync(tgTmpDir, { recursive: true });
+      fs.mkdirSync(outsideDir, { recursive: true });
+      fs.mkdirSync(cacheDir, { recursive: true });
+
+      const binlog = path.join(botDir, "td.binlog");
+      const sqliteDb = path.join(botDir, "db.sqlite");
+      const doc1 = path.join(docsDir, "file_001.bin");
+      const doc2 = path.join(docsDir, "file_002.bin");
+      const doc3 = path.join(docsDir, "file_003.bin");
+      const tmpUpload = path.join(tgTmpDir, "upload_part.tmp");
+      const secretOutside = path.join(outsideDir, "secret.txt");
+
+      fs.writeFileSync(binlog, "TDLIB_SESSION_DATA");
+      fs.writeFileSync(sqliteDb, "SQLITE_SESSION");
+      fs.writeFileSync(doc1, Buffer.alloc(4096, 0xaa));
+      fs.writeFileSync(doc2, Buffer.alloc(4096, 0xbb));
+      fs.writeFileSync(doc3, Buffer.alloc(4096, 0xcc));
+      fs.writeFileSync(tmpUpload, Buffer.alloc(2048, 0xdd));
+      fs.writeFileSync(secretOutside, "DO_NOT_DELETE");
+
+      // 1. Path guard classification & safe deleter never touch TDLib DBs or outside paths
+      const canonRoot = fs.realpathSync(tgRoot);
+      expect(isSafeEphemeralTelegramMediaPath(canonRoot, fs.realpathSync(doc1))).toBe(true);
+      expect(isSafeEphemeralTelegramMediaPath(canonRoot, fs.realpathSync(tmpUpload))).toBe(true);
+      expect(isSafeEphemeralTelegramMediaPath(canonRoot, fs.realpathSync(binlog))).toBe(false);
+      expect(isSafeEphemeralTelegramMediaPath(canonRoot, fs.realpathSync(sqliteDb))).toBe(false);
+      expect(isSafeEphemeralTelegramMediaPath(canonRoot, fs.realpathSync(secretOutside))).toBe(false);
+
+      const reader = createLocalTelegramFileReader([tgRoot]);
+      const deleter = createLocalTelegramFileDeleter([tgRoot]);
+      expect(await deleter(binlog)).toBe(false);
+      expect(await deleter(sqliteDb)).toBe(false);
+      expect(await deleter(secretOutside)).toBe(false);
+      expect(fs.existsSync(binlog)).toBe(true);
+      expect(fs.existsSync(sqliteDb)).toBe(true);
+      expect(fs.existsSync(secretOutside)).toBe(true);
+
+      // 2. BotApiTransport deletes local file immediately when ephemeralLocalRead=true (and leaves intact when false)
+      const localTransport = new BotApiTransport({
+        apiBaseUrl: "http://127.0.0.1:8081",
+        isLocalBotApi: true,
+        readLocalFile: reader,
+        deleteLocalFile: deleter,
+      });
+      const fakeBot = {
+        id: "bot_local",
+        poolId: "pool_1",
+        label: "local",
+        username: "local_bot",
+        token: "123456:TEST_BOT_TOKEN",
+        weight: 10,
+        maxConcurrency: 4,
+        floodWaitUntil: 0,
+      };
+      const fakeChannel = {
+        id: "ch_1",
+        poolId: "pool_1",
+        chatId: "-1001",
+        title: "Primary",
+        role: "primary" as const,
+      };
+
+      const normalRead = await localTransport.downloadChunk({
+        bot: fakeBot,
+        channel: fakeChannel,
+        messageId: 1,
+        botFileId: "fid_1",
+        cachedFilePath: doc1,
+        filePathExpiresAt: Date.now() + 60_000,
+        ephemeralLocalRead: false,
+      });
+      expect(normalRead.length).toBe(4096);
+      expect(fs.existsSync(doc1)).toBe(true);
+
+      let pathClearedCount = 0;
+      const ephemeralRead = await localTransport.downloadChunk({
+        bot: fakeBot,
+        channel: fakeChannel,
+        messageId: 1,
+        botFileId: "fid_1",
+        cachedFilePath: doc1,
+        filePathExpiresAt: Date.now() + 60_000,
+        ephemeralLocalRead: true,
+        onFilePathCleared: async () => {
+          pathClearedCount++;
+        },
+      });
+      expect(ephemeralRead.length).toBe(4096);
+      expect(fs.existsSync(doc1)).toBe(false);
+      expect(pathClearedCount).toBe(1);
+
+      // 3. Size-capped LRU pruner caps media/temp files while preserving TDLib session DBs
+      const pruneRes = pruneLocalTelegramMediaCache([tgRoot], {
+        maxBytes: 4096,
+        maxAgeMs: 60 * 60 * 1000,
+        minProtectAgeMs: 0,
+      });
+      expect(pruneRes.deletedFiles).toBeGreaterThanOrEqual(2);
+      expect(pruneRes.remainingBytes).toBeLessThanOrEqual(4096);
+      expect(fs.existsSync(binlog)).toBe(true);
+      expect(fs.existsSync(sqliteDb)).toBe(true);
+
+      // 4. LOCAL_CACHE_DIR cap pruner evicts oldest files down to maxBytes
+      fs.writeFileSync(path.join(cacheDir, "c1.bin"), Buffer.alloc(3000, 1));
+      fs.writeFileSync(path.join(cacheDir, "c2.bin"), Buffer.alloc(3000, 2));
+      fs.writeFileSync(path.join(cacheDir, "c3.bin"), Buffer.alloc(3000, 3));
+      const cachePrune = pruneDirectoryToMaxBytes(cacheDir, 4000);
+      expect(cachePrune.deletedFiles).toBe(2);
+      expect(cachePrune.remainingBytes).toBe(3000);
+
+      // 5. Migration bypasses microR2 & edgeCache, sets ephemeralLocalRead=true, runs progressive immediate GC,
+      //    and auto-pauses cleanly when free disk drops below minFreeDiskBytes!
+      const { db, bucket } = await seedDualPoolEngine();
+      await db.update(sqliteSchema.systemSettings).set({ r2CacheEnabled: true, r2CacheCapBytes: 64 * 1024 * 1024 });
+
+      let edgePutCount = 0;
+      let microPutCount = 0;
+      let ephemeralDownloadCalls = 0;
+      let totalDownloadCalls = 0;
+
+      class SpyMemoryTransport extends MemoryTelegramTransport {
+        override async downloadChunk(p: Parameters<MemoryTelegramTransport["downloadChunk"]>[0]) {
+          totalDownloadCalls++;
+          if (p.ephemeralLocalRead) ephemeralDownloadCalls++;
+          return await super.downloadChunk(p);
+        }
+      }
+      const spyTransport = new SpyMemoryTransport({ maxChunkBytes: 64 * 1024 * 1024 });
+
+      const trackedEngine = new PlanefsStorageEngine({
+        db,
+        masterEncryptionKey: MASTER_KEY,
+        defaultTransport: spyTransport,
+        edgeCache: {
+          get: async () => null,
+          put: async () => {
+            edgePutCount++;
+          },
+          delete: async () => {},
+        },
+        microR2: {
+          get: async () => null,
+          put: async () => {
+            microPutCount++;
+          },
+          delete: async () => {},
+        },
+      });
+
+      const f1 = makeDeterministicPayload(300 * 1024, 91);
+      const f2 = makeDeterministicPayload(300 * 1024, 92);
+      await trackedEngine.putObject({ bucket, key: "big/ep1.bin", body: f1 });
+      await trackedEngine.putObject({ bucket, key: "big/ep2.bin", body: f2 });
+
+      let simulatedFreeBytes = 200 * 1024 * 1024; // 200 MiB (below 512 MiB floor!)
+      let aggressiveCalls = 0;
+      const guardedMigrations = new StorageMigrationManager(trackedEngine, {
+        minFreeDiskBytes: 512 * 1024 * 1024,
+        reclaimLocalDisk: async (opts) => {
+          if (opts?.aggressive) aggressiveCalls++;
+          return { freedBytes: 0, freeDiskBytes: simulatedFreeBytes };
+        },
+      });
+
+      const created = await guardedMigrations.createJob({
+        kind: "rechunk",
+        bucket: bucket.name,
+        prefix: "big/",
+        targetPoolId: "pool_cf_direct",
+        targetChunkBytes: 64 * 1024,
+        pruneExcessReplicas: false,
+        includeNonLatestVersions: false,
+        verifyAfterWrite: true,
+        switchBucketPoolOnComplete: false,
+        gcMode: "immediate",
+        concurrency: 1,
+      });
+
+      // Step 1 under low disk -> must trigger aggressive reclaim and auto-pause cleanly!
+      const lowDiskStep = await guardedMigrations.stepJob(created.job.id, 1);
+      expect(lowDiskStep.job.status).toBe("paused");
+      expect(aggressiveCalls).toBeGreaterThanOrEqual(1);
+      expect(lowDiskStep.job.lastError).toContain("low local disk space");
+      expect(lowDiskStep.job.processedObjects).toBe(0);
+
+      // Free disk recovers -> resume and step 1 object; progressive immediate GC must already delete old messages!
+      simulatedFreeBytes = 10 * 1024 * 1024 * 1024;
+      await guardedMigrations.resumeJob(created.job.id);
+      const stepOne = await guardedMigrations.stepJob(created.job.id, 1);
+      expect(stepOne.job.migratedObjects).toBe(1);
+      expect(stepOne.job.gcDeletedMessages).toBeGreaterThan(0);
+
+      // Finish second object
+      const stepTwo = await guardedMigrations.stepJob(created.job.id, 5);
+      expect(stepTwo.job.status).toBe("completed");
+      expect(stepTwo.job.migratedObjects).toBe(2);
+      // Zero cache pollution on both L1 edgeCache and L2 microR2!
+      expect(edgePutCount).toBe(0);
+      expect(microPutCount).toBe(0);
+      // Every single migration read + post-write verification read set ephemeralLocalRead=true!
+      expect(totalDownloadCalls).toBeGreaterThan(0);
+      expect(ephemeralDownloadCalls).toBe(totalDownloadCalls);
+    } finally {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
   });
 });

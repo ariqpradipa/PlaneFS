@@ -3,7 +3,11 @@ use std::sync::Arc;
 
 use planefs_engine::auth::{AuthConfig, JwksVerifier};
 use planefs_engine::routes::{build_router, AppState};
-use planefs_engine::telegram::{EngineMode, TelegramEngine};
+use planefs_engine::telegram::{
+    EngineMode, TelegramEngine, DEFAULT_LOCAL_MEDIA_CACHE_MAX_AGE_SECS,
+    DEFAULT_LOCAL_MEDIA_CACHE_MAX_BYTES,
+};
+use std::time::Duration;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
@@ -41,6 +45,38 @@ async fn main() {
         .and_then(|v| v.parse::<usize>().ok());
     let effective_chunk_bytes = telegram.effective_max_chunk_bytes(max_body_bytes, requested_chunk);
     let state = AppState::new(verifier, telegram.clone(), max_body_bytes);
+
+    // Background disk-hygiene pruner for `telegram-bot-api --local` so heavy streaming or 100 GB+
+    // re-chunking jobs never exhaust small (e.g. 20–30 GB) VPS root filesystems!
+    if telegram.is_local_bot_api() {
+        let local_cache_max_bytes: u64 = std::env::var("TELEGRAM_LOCAL_CACHE_MAX_BYTES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(DEFAULT_LOCAL_MEDIA_CACHE_MAX_BYTES);
+        let local_cache_max_age_secs: u64 = std::env::var("TELEGRAM_LOCAL_CACHE_MAX_AGE_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(DEFAULT_LOCAL_MEDIA_CACHE_MAX_AGE_SECS);
+        let tg_bg = telegram.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(120));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let report = tg_bg
+                    .prune_local_media_cache(local_cache_max_bytes, local_cache_max_age_secs, 30)
+                    .await;
+                if report.deleted_files > 0 {
+                    info!(
+                        deleted_files = report.deleted_files,
+                        freed_bytes = report.freed_bytes,
+                        remaining_bytes = report.remaining_bytes,
+                        "pruned local telegram-bot-api media cache"
+                    );
+                }
+            }
+        });
+    }
 
     let app = build_router(state);
     let addr: SocketAddr = format!("{host}:{port}")

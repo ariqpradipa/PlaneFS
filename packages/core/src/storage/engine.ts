@@ -51,6 +51,7 @@ import { decodeXmlEntities } from "../s3/xml.js";
 import * as schema from "../db/schema.sqlite.js";
 import {
   BotApiTransport,
+  type LocalTelegramFileDeleter,
   type LocalTelegramFileReader,
   PUBLIC_BOT_API_MAX_CHUNK_BYTES,
 } from "../telegram/bot-api.js";
@@ -105,6 +106,8 @@ export interface StorageEngineConfig {
   getEngineJwt?: () => Promise<string | null>;
   /** Optional safe local-disk reader for `telegram-bot-api --local` absolute `file_path` downloads. */
   readLocalTelegramFile?: LocalTelegramFileReader;
+  /** Optional safe local-disk deleter for immediate post-read ephemeral cleanup during migrations/scrubs. */
+  deleteLocalTelegramFile?: LocalTelegramFileDeleter;
   /** When true (e.g. Local Bot API or explicit PLANEFS_MAX_CHUNK_BYTES env), untouched 16 MiB default pools step up to transport.maxChunkBytes. */
   preferTransportChunkSize?: boolean;
   onMetricsEvent?: (event: {
@@ -179,6 +182,7 @@ export class PlanefsStorageEngine {
   private readonly gcGracePeriodMs: number;
   private readonly getEngineJwt?: () => Promise<string | null>;
   private readonly readLocalTelegramFile?: LocalTelegramFileReader;
+  private readonly deleteLocalTelegramFile?: LocalTelegramFileDeleter;
   private readonly preferTransportChunkSize: boolean;
   private readonly onMetricsEvent?: StorageEngineConfig["onMetricsEvent"];
 
@@ -199,6 +203,7 @@ export class PlanefsStorageEngine {
     this.gcGracePeriodMs = cfg.gcGracePeriodMs ?? 15 * 60 * 1000;
     this.getEngineJwt = cfg.getEngineJwt;
     this.readLocalTelegramFile = cfg.readLocalTelegramFile;
+    this.deleteLocalTelegramFile = cfg.deleteLocalTelegramFile;
     this.preferTransportChunkSize = Boolean(cfg.preferTransportChunkSize);
     this.onMetricsEvent = cfg.onMetricsEvent;
   }
@@ -305,6 +310,7 @@ export class PlanefsStorageEngine {
         isLocalBotApi: true,
         maxChunkBytes: node.maxChunkBytes,
         readLocalFile: this.readLocalTelegramFile,
+        deleteLocalFile: this.deleteLocalTelegramFile,
       });
     }
 
@@ -1013,19 +1019,23 @@ export class PlanefsStorageEngine {
     sliceStart: number;
     sliceEndInclusive: number;
     pinInMicroR2?: boolean;
+    /** Skip reading & writing L1 EdgeCache / L2 Micro-R2 (prevents bulk migrations from polluting local disk cache). */
+    bypassCache?: boolean;
+    /** Immediately delete any local disk file written by `telegram-bot-api --local` after reading. */
+    ephemeralLocalRead?: boolean;
   }): Promise<{ bytes: Uint8Array; source: "edge" | "r2" | "telegram" }> {
     const cacheKey = `chunks/${params.chunk.chunkHash}`;
     let ciphertext: Uint8Array | null = null;
     let source: "edge" | "r2" | "telegram" = "telegram";
 
     // L1 Edge Cache (zero-cost Cloudflare Cache API / local LRU)
-    if (this.edgeCache) {
+    if (!params.bypassCache && this.edgeCache) {
       ciphertext = await this.edgeCache.get(cacheKey);
       if (ciphertext) source = "edge";
     }
 
     // L2 Optional Bounded Micro-R2 (strictly opt-in & capped)
-    if (!ciphertext && this.microR2) {
+    if (!params.bypassCache && !ciphertext && this.microR2) {
       const settings = await this.getSystemSettings();
       if (settings.r2CacheEnabled) {
         ciphertext = await this.microR2.get(cacheKey);
@@ -1222,10 +1232,17 @@ export class PlanefsStorageEngine {
             botFileId: rep.botFileId,
             cachedFilePath: rep.cachedFilePath,
             filePathExpiresAt: rep.filePathExpiresAt,
+            ephemeralLocalRead: params.ephemeralLocalRead,
             onFilePathRefreshed: async (fp, exp) => {
               await this.db
                 .update(schema.chunkReplicas)
                 .set({ cachedFilePath: fp, filePathExpiresAt: exp })
+                .where(eq(schema.chunkReplicas.id, rep.id));
+            },
+            onFilePathCleared: async () => {
+              await this.db
+                .update(schema.chunkReplicas)
+                .set({ cachedFilePath: null, filePathExpiresAt: null })
                 .where(eq(schema.chunkReplicas.id, rep.id));
             },
           });
@@ -1256,20 +1273,22 @@ export class PlanefsStorageEngine {
         throw lastErr ?? new S3DomainError("InternalError", "Failed to download chunk from Telegram", 500);
       }
 
-      // Populate L1 Edge Cache (zero R2 cost!)
-      if (this.edgeCache) {
-        await this.edgeCache.put(cacheKey, ciphertext);
-      }
+      // Populate L1 Edge Cache & L2 Micro-R2 ONLY on normal reads (never during bulk migrations/scrubs!)
+      if (!params.bypassCache) {
+        if (this.edgeCache) {
+          await this.edgeCache.put(cacheKey, ciphertext);
+        }
 
-      // Opportunistically populate L2 Micro-R2 ONLY if enabled AND chunk fits within strict R2 cap!
-      // Media header/tail chunks (MP4 moov atom, MKV Cues, FLAC seektable) are hot-cached for instant seeking.
-      await this.maybeCacheChunkInMicroR2(
-        cacheKey,
-        params.chunk.chunkHash,
-        params.bucket.id,
-        ciphertext,
-        Boolean(params.pinInMicroR2),
-      );
+        // Opportunistically populate L2 Micro-R2 ONLY if enabled AND chunk fits within strict R2 cap!
+        // Media header/tail chunks (MP4 moov atom, MKV Cues, FLAC seektable) are hot-cached for instant seeking.
+        await this.maybeCacheChunkInMicroR2(
+          cacheKey,
+          params.chunk.chunkHash,
+          params.bucket.id,
+          ciphertext,
+          Boolean(params.pinInMicroR2),
+        );
+      }
     }
 
     // Decrypt exact requested byte slice using PFENC1 (or slice plaintext directly)
@@ -1404,7 +1423,10 @@ export class PlanefsStorageEngine {
    * Downloads raw stored ciphertext (without decrypting) from any healthy replica of `chunkHash`
    * using each replica channel's own pool transport. Used by `replicate_repair` to heal missing replicas.
    */
-  async downloadRawChunkCiphertext(chunkHash: string): Promise<{
+  async downloadRawChunkCiphertext(
+    chunkHash: string,
+    opts?: { ephemeralLocalRead?: boolean },
+  ): Promise<{
     ciphertext: Uint8Array;
     sourceReplicaId: string;
     sourcePoolId: string;
@@ -1465,10 +1487,17 @@ export class PlanefsStorageEngine {
           botFileId: rep.botFileId,
           cachedFilePath: rep.cachedFilePath,
           filePathExpiresAt: rep.filePathExpiresAt,
+          ephemeralLocalRead: opts?.ephemeralLocalRead,
           onFilePathRefreshed: async (fp, exp) => {
             await this.db
               .update(schema.chunkReplicas)
               .set({ cachedFilePath: fp, filePathExpiresAt: exp })
+              .where(eq(schema.chunkReplicas.id, rep.id));
+          },
+          onFilePathCleared: async () => {
+            await this.db
+              .update(schema.chunkReplicas)
+              .set({ cachedFilePath: null, filePathExpiresAt: null })
               .where(eq(schema.chunkReplicas.id, rep.id));
           },
         });
@@ -2341,6 +2370,10 @@ export class PlanefsStorageEngine {
     sseCustomerKeyMd5?: string | null;
     /** Optional adaptive prefetch concurrency (default 2 for smooth high-bitrate / 2x video & audio playback) */
     prefetchChunks?: number;
+    /** Skip reading & writing L1 EdgeCache / L2 Micro-R2 (used by bulk migrations/scrubs to avoid cache bloat) */
+    bypassCache?: boolean;
+    /** Immediately delete local `telegram-bot-api --local` downloaded files after reading each chunk */
+    ephemeralLocalRead?: boolean;
   }): Promise<{
     stream: ReadableStream<Uint8Array>;
     contentLength: number;
@@ -2562,7 +2595,11 @@ export class PlanefsStorageEngine {
         }
 
         if (canDelegateAll && engineChunks.length > 0) {
-          const engineStream = await poolCtx.transport.streamObject(engineChunks);
+          const engineStream = await poolCtx.transport.streamObject(engineChunks, {
+            ephemeralLocalRead: Boolean(params.ephemeralLocalRead),
+            prefetchConcurrency:
+              params.prefetchChunks ?? (params.ephemeralLocalRead ? 1 : undefined),
+          });
           this.onMetricsEvent?.({ kind: "get", bytes: contentLength, bucket: params.bucket.name });
           return {
             stream: engineStream,
@@ -2614,7 +2651,9 @@ export class PlanefsStorageEngine {
           chunkIndex: aadChunkIndex,
           sliceStart: item.sliceStart,
           sliceEndInclusive: item.sliceEndInclusive,
-          pinInMicroR2: isMediaBoundaryChunk,
+          pinInMicroR2: !params.bypassCache && isMediaBoundaryChunk,
+          bypassCache: params.bypassCache,
+          ephemeralLocalRead: params.ephemeralLocalRead,
         });
         return bytes;
       })();

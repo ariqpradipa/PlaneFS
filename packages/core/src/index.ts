@@ -28,6 +28,7 @@ export * from "./storage/engine.js";
 export * from "./storage/migrations.js";
 export * from "./telegram/bot-api.js";
 export * from "./telegram/engine-client.js";
+export * from "./telegram/local-path-guard.js";
 export * from "./telegram/mock-transport.js";
 export * from "./telegram/types.js";
 export * from "./webdav/auth.js";
