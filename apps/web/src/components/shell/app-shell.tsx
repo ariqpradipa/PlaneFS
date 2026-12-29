@@ -76,8 +76,11 @@ import {
   SidebarMenuItem,
   SidebarProvider,
   SidebarRail,
+  SidebarSeparator,
   SidebarTrigger,
+  useSidebar,
 } from "@/components/ui/sidebar";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api } from "@/lib/api";
 import { authClient } from "@/lib/auth-client";
 import { cacheTierLabels, deploymentProfileLabel, formatBytes } from "@/lib/format";
@@ -100,8 +103,17 @@ interface AppShellProps {
   status: SystemStatusDTO;
 }
 
-export function AppShell({ children, user, session, status }: AppShellProps) {
+export function AppShell(props: AppShellProps) {
+  return (
+    <SidebarProvider>
+      <AppShellInner {...props} />
+    </SidebarProvider>
+  );
+}
+
+function AppShellInner({ children, user, session, status }: AppShellProps) {
   const { path, navigate } = useRouter();
+  const { state: sidebarState, isMobile, setOpenMobile } = useSidebar();
   const queryClient = useQueryClient();
   const { theme, setTheme } = useTheme();
   const [cmdOpen, setCmdOpen] = React.useState(false);
@@ -110,6 +122,14 @@ export function AppShell({ children, user, session, status }: AppShellProps) {
   const [orgSlug, setOrgSlug] = React.useState("");
   const [creatingOrg, setCreatingOrg] = React.useState(false);
   const [stoppingImpersonation, setStoppingImpersonation] = React.useState(false);
+
+  const navigateAndClose = React.useCallback(
+    (to: string) => {
+      navigate(to);
+      if (isMobile) setOpenMobile(false);
+    },
+    [navigate, isMobile, setOpenMobile],
+  );
 
   const isAdmin = user.role === "admin";
   const orgsState = authClient.useListOrganizations();
@@ -226,30 +246,48 @@ export function AppShell({ children, user, session, status }: AppShellProps) {
   }, [path, activeBucket]);
 
   const activeOrgName = activeOrgState.data?.name || "Personal Workspace";
+  const isCollapsedDesktop = sidebarState === "collapsed" && !isMobile;
+  const cacheLabels = cacheTierLabels(status.deploymentProfile, status.capabilities.databaseDialect);
+  const profileLabel = deploymentProfileLabel(status.deploymentProfile);
 
   return (
-    <SidebarProvider>
+    <>
       <Sidebar variant="inset" collapsible="icon">
-        <SidebarHeader>
+        <SidebarHeader className="pb-1 group-data-[collapsible=icon]:pb-2">
           <SidebarMenu>
             <SidebarMenuItem>
               <DropdownMenu>
-                <DropdownMenuTrigger
-                  render={
-                    <SidebarMenuButton
-                      size="lg"
-                      className="data-open:bg-sidebar-accent data-open:text-sidebar-accent-foreground"
-                    />
-                  }
+                <Tooltip>
+                  <TooltipTrigger
+                    render={
+                      <DropdownMenuTrigger
+                        render={
+                          <SidebarMenuButton
+                            size="lg"
+                            aria-label={`PlaneFS workspace switcher (${activeOrgName})`}
+                            className="data-open:bg-sidebar-accent data-open:text-sidebar-accent-foreground"
+                          />
+                        }
+                      />
+                    }
+                  >
+                    <PlanefsLogo className="size-8 shrink-0" />
+                    <div className="grid min-w-0 flex-1 text-left text-sm leading-tight group-data-[collapsible=icon]:hidden">
+                      <span className="truncate font-semibold tracking-tight text-sidebar-foreground">PlaneFS</span>
+                      <span className="truncate text-xs text-muted-foreground">{activeOrgName}</span>
+                    </div>
+                    <ChevronsUpDownIcon className="ml-auto size-4 shrink-0 text-muted-foreground group-data-[collapsible=icon]:hidden" />
+                  </TooltipTrigger>
+                  <TooltipContent side="right" align="center" hidden={!isCollapsedDesktop}>
+                    PlaneFS · {activeOrgName}
+                  </TooltipContent>
+                </Tooltip>
+                <DropdownMenuContent
+                  className="w-64"
+                  side={isCollapsedDesktop ? "right" : "bottom"}
+                  align="start"
+                  sideOffset={8}
                 >
-                  <PlanefsLogo />
-                  <div className="grid flex-1 text-left text-sm leading-tight">
-                    <span className="truncate font-semibold tracking-tight">PlaneFS</span>
-                    <span className="truncate text-xs text-muted-foreground">{activeOrgName}</span>
-                  </div>
-                  <ChevronsUpDownIcon className="ml-auto size-4 text-muted-foreground" />
-                </DropdownMenuTrigger>
-                <DropdownMenuContent className="w-64" align="start" sideOffset={6}>
                   <DropdownMenuGroup>
                     <DropdownMenuLabel>Workspaces</DropdownMenuLabel>
                     <DropdownMenuItem onClick={() => void switchWorkspace(null)}>
@@ -287,20 +325,20 @@ export function AppShell({ children, user, session, status }: AppShellProps) {
                   <SidebarMenuButton
                     isActive={path === "/"}
                     tooltip="Overview"
-                    onClick={() => navigate("/")}
+                    onClick={() => navigateAndClose("/")}
                   >
                     <ActivityIcon />
-                    <span>Overview</span>
+                    <span className="group-data-[collapsible=icon]:hidden">Overview</span>
                   </SidebarMenuButton>
                 </SidebarMenuItem>
                 <SidebarMenuItem>
                   <SidebarMenuButton
                     isActive={path === "/buckets" || Boolean(activeBucket)}
-                    tooltip="Buckets"
-                    onClick={() => navigate("/buckets")}
+                    tooltip={overview ? `Buckets (${overview.totalBuckets})` : "Buckets"}
+                    onClick={() => navigateAndClose("/buckets")}
                   >
                     <HardDriveIcon />
-                    <span>Buckets</span>
+                    <span className="group-data-[collapsible=icon]:hidden">Buckets</span>
                   </SidebarMenuButton>
                   {overview && (
                     <SidebarMenuBadge>{overview.totalBuckets}</SidebarMenuBadge>
@@ -310,21 +348,27 @@ export function AppShell({ children, user, session, status }: AppShellProps) {
             </SidebarGroupContent>
           </SidebarGroup>
 
+          <SidebarSeparator className="mx-auto my-0.5 hidden w-5 group-data-[collapsible=icon]:block" />
+
           <SidebarGroup>
-            <SidebarGroupLabel>Engine & Access</SidebarGroupLabel>
+            <SidebarGroupLabel>Engine &amp; Access</SidebarGroupLabel>
             <SidebarGroupContent>
               <SidebarMenu>
                 <SidebarMenuItem>
                   <SidebarMenuButton
                     isActive={path === "/telegram"}
-                    tooltip="Telegram Engine"
-                    onClick={() => navigate("/telegram")}
+                    tooltip={
+                      overview && overview.botsInFloodWait > 0
+                        ? `Telegram Engine (${overview.botsInFloodWait} flood-wait)`
+                        : "Telegram Engine"
+                    }
+                    onClick={() => navigateAndClose("/telegram")}
                   >
                     <BotIcon />
-                    <span>Telegram Engine</span>
+                    <span className="group-data-[collapsible=icon]:hidden">Telegram Engine</span>
                   </SidebarMenuButton>
                   {overview && overview.botsInFloodWait > 0 && (
-                    <SidebarMenuBadge className="text-amber-500">
+                    <SidebarMenuBadge className="bg-amber-500/15 text-amber-600 dark:text-amber-400">
                       {overview.botsInFloodWait} FW
                     </SidebarMenuBadge>
                   )}
@@ -333,35 +377,37 @@ export function AppShell({ children, user, session, status }: AppShellProps) {
                   <SidebarMenuButton
                     isActive={path === "/gateways"}
                     tooltip="Protocol Gateways"
-                    onClick={() => navigate("/gateways")}
+                    onClick={() => navigateAndClose("/gateways")}
                   >
                     <NetworkIcon />
-                    <span>Protocol Gateways</span>
+                    <span className="group-data-[collapsible=icon]:hidden">Protocol Gateways</span>
                   </SidebarMenuButton>
                 </SidebarMenuItem>
                 <SidebarMenuItem>
                   <SidebarMenuButton
                     isActive={path === "/access"}
-                    tooltip="Access & S3 Keys"
-                    onClick={() => navigate("/access")}
+                    tooltip="Access & Keys"
+                    onClick={() => navigateAndClose("/access")}
                   >
                     <KeyRoundIcon />
-                    <span>Access & Keys</span>
+                    <span className="group-data-[collapsible=icon]:hidden">Access &amp; Keys</span>
                   </SidebarMenuButton>
                 </SidebarMenuItem>
                 <SidebarMenuItem>
                   <SidebarMenuButton
                     isActive={path === "/organizations"}
                     tooltip="Organizations"
-                    onClick={() => navigate("/organizations")}
+                    onClick={() => navigateAndClose("/organizations")}
                   >
                     <Building2Icon />
-                    <span>Organizations</span>
+                    <span className="group-data-[collapsible=icon]:hidden">Organizations</span>
                   </SidebarMenuButton>
                 </SidebarMenuItem>
               </SidebarMenu>
             </SidebarGroupContent>
           </SidebarGroup>
+
+          <SidebarSeparator className="mx-auto my-0.5 hidden w-5 group-data-[collapsible=icon]:block" />
 
           <SidebarGroup>
             <SidebarGroupLabel>Platform</SidebarGroupLabel>
@@ -372,10 +418,10 @@ export function AppShell({ children, user, session, status }: AppShellProps) {
                     <SidebarMenuButton
                       isActive={path === "/admin"}
                       tooltip="Super Admin"
-                      onClick={() => navigate("/admin")}
+                      onClick={() => navigateAndClose("/admin")}
                     >
                       <ShieldAlertIcon />
-                      <span>Super Admin</span>
+                      <span className="group-data-[collapsible=icon]:hidden">Super Admin</span>
                     </SidebarMenuButton>
                   </SidebarMenuItem>
                 )}
@@ -383,10 +429,10 @@ export function AppShell({ children, user, session, status }: AppShellProps) {
                   <SidebarMenuButton
                     isActive={path === "/settings"}
                     tooltip="Account & Security"
-                    onClick={() => navigate("/settings")}
+                    onClick={() => navigateAndClose("/settings")}
                   >
                     <SettingsIcon />
-                    <span>Account & Security</span>
+                    <span className="group-data-[collapsible=icon]:hidden">Account &amp; Security</span>
                   </SidebarMenuButton>
                 </SidebarMenuItem>
               </SidebarMenu>
@@ -395,20 +441,61 @@ export function AppShell({ children, user, session, status }: AppShellProps) {
         </SidebarContent>
 
         <SidebarFooter>
+          {/* Compact collapsed telemetry pill */}
+          <SidebarMenu className="hidden group-data-[collapsible=icon]:flex">
+            <SidebarMenuItem>
+              <SidebarMenuButton
+                onClick={() => navigateAndClose("/telegram")}
+                aria-label="Pool Telemetry"
+                tooltip={{
+                  children: (
+                    <div className="space-y-1 text-xs">
+                      <div className="font-medium">{profileLabel}</div>
+                      <div className="text-muted-foreground tabular-nums">
+                        Bots: {overview ? `${overview.botsHealthy}/${overview.botsTotal}` : "—"} ·{" "}
+                        {cacheLabels.isSelfHosted ? "Local" : "R2"}:{" "}
+                        {overview
+                          ? overview.r2CacheCapBytes > 0
+                            ? `${formatBytes(overview.r2CacheBytes, 0)} / ${formatBytes(overview.r2CacheCapBytes, 0)}`
+                            : "Pure TG"
+                          : "—"}
+                      </div>
+                    </div>
+                  ),
+                }}
+              >
+                <span className="relative flex size-4 items-center justify-center">
+                  <span
+                    className={
+                      overview && overview.botsInFloodWait > 0
+                        ? "size-2.5 rounded-full bg-amber-500 ring-4 ring-amber-500/20"
+                        : overview && overview.botsHealthy > 0
+                          ? "size-2.5 rounded-full bg-emerald-500 ring-4 ring-emerald-500/20"
+                          : "size-2.5 rounded-full bg-muted-foreground/50 ring-4 ring-muted-foreground/15"
+                    }
+                  />
+                </span>
+              </SidebarMenuButton>
+            </SidebarMenuItem>
+          </SidebarMenu>
+
+          {/* Expanded telemetry card */}
           <div className="space-y-2.5 rounded-xl border border-sidebar-border bg-card/70 p-3 text-xs group-data-[collapsible=icon]:hidden">
-            <div className="flex items-center justify-between gap-1.5">
-              <span className="flex items-center gap-1.5 font-medium text-foreground">
+            <div className="flex min-w-0 items-center justify-between gap-2">
+              <span className="flex shrink-0 items-center gap-1.5 font-medium text-foreground">
                 <span
                   className={
-                    overview && overview.botsHealthy > 0
-                      ? "size-1.5 rounded-full bg-emerald-500"
-                      : "size-1.5 rounded-full bg-muted-foreground/50"
+                    overview && overview.botsInFloodWait > 0
+                      ? "size-1.5 rounded-full bg-amber-500"
+                      : overview && overview.botsHealthy > 0
+                        ? "size-1.5 rounded-full bg-emerald-500"
+                        : "size-1.5 rounded-full bg-muted-foreground/50"
                   }
                 />
                 Telemetry
               </span>
-              <Badge variant="outline" className="h-4.5 px-1.5 font-mono text-[10px]">
-                {deploymentProfileLabel(status.deploymentProfile)}
+              <Badge variant="outline" className="h-4.5 max-w-[132px] truncate px-1.5 font-mono text-[10px]">
+                {profileLabel}
               </Badge>
             </div>
             {overviewQuery.isLoading ? (
@@ -429,11 +516,7 @@ export function AppShell({ children, user, session, status }: AppShellProps) {
                 </div>
                 <div className="space-y-1">
                   <div className="flex items-center justify-between text-[11px] text-muted-foreground tabular-nums">
-                    <span>
-                      {cacheTierLabels(status.deploymentProfile, status.capabilities.databaseDialect).isSelfHosted
-                        ? "Local Cache"
-                        : "R2 Cache"}
-                    </span>
+                    <span>{cacheLabels.isSelfHosted ? "Local Cache" : "R2 Cache"}</span>
                     <span className="font-mono font-medium text-foreground">
                       {overview
                         ? overview.r2CacheCapBytes > 0
@@ -472,8 +555,17 @@ export function AppShell({ children, user, session, status }: AppShellProps) {
           </Alert>
         )}
 
-        <header className="sticky top-0 z-20 flex h-14 shrink-0 items-center gap-2 border-b bg-background/85 px-5 backdrop-blur-md md:px-8">
-          <SidebarTrigger className="-ml-1" />
+        <header className="sticky top-0 z-20 flex h-14 shrink-0 items-center gap-2 border-b bg-background/85 px-4 backdrop-blur-md sm:px-6 md:px-8">
+          <Tooltip>
+            <TooltipTrigger render={<SidebarTrigger className="-ml-1" />} />
+            <TooltipContent side="bottom" align="start" className="flex items-center gap-2">
+              <span>Toggle Sidebar</span>
+              <KbdGroup>
+                <Kbd>⌘</Kbd>
+                <Kbd>B</Kbd>
+              </KbdGroup>
+            </TooltipContent>
+          </Tooltip>
           <Separator orientation="vertical" className="mr-1 h-4" />
 
           <Breadcrumb className="min-w-0 flex-1">
@@ -683,6 +775,6 @@ export function AppShell({ children, user, session, status }: AppShellProps) {
           </DialogContent>
         </Dialog>
       </SidebarInset>
-    </SidebarProvider>
+    </>
   );
 }
