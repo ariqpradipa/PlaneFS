@@ -653,6 +653,10 @@ export const SQLITE_INIT_STATEMENTS: string[] = [
     target_chunks_created INTEGER NOT NULL DEFAULT 0,
     gc_deleted_chunks INTEGER NOT NULL DEFAULT 0,
     gc_deleted_messages INTEGER NOT NULL DEFAULT 0,
+    active_duration_ms INTEGER NOT NULL DEFAULT 0,
+    last_resumed_at INTEGER,
+    throughput_bytes_per_sec INTEGER NOT NULL DEFAULT 0,
+    current_item_key TEXT,
     last_error TEXT,
     created_by_user_id TEXT REFERENCES user(id) ON DELETE SET NULL,
     organization_id TEXT REFERENCES organization(id) ON DELETE SET NULL,
@@ -690,6 +694,10 @@ export const SQLITE_INIT_STATEMENTS: string[] = [
 /** Idempotent additive column migrations for existing SQLite databases created on earlier releases */
 const SQLITE_ADDITIVE_ALTERS: string[] = [
   `ALTER TABLE storage_pools ADD COLUMN processor_node_id TEXT`,
+  `ALTER TABLE storage_migration_jobs ADD COLUMN active_duration_ms INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE storage_migration_jobs ADD COLUMN last_resumed_at INTEGER`,
+  `ALTER TABLE storage_migration_jobs ADD COLUMN throughput_bytes_per_sec INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE storage_migration_jobs ADD COLUMN current_item_key TEXT`,
 ];
 
 export function applySqliteSchemaSync(exec: (sql: string) => void): void {

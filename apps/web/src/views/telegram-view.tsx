@@ -98,6 +98,32 @@ export function TelegramView({ isAdmin }: TelegramViewProps) {
     enabled: isAdmin,
   });
 
+  const activeMigrationsQuery = useQuery({
+    queryKey: ["storage-migrations-active-summary"],
+    queryFn: async () => {
+      const [running, queued] = await Promise.all([
+        api.listStorageMigrations({ page: 1, pageSize: 20, status: "running" }),
+        api.listStorageMigrations({ page: 1, pageSize: 20, status: "queued" }),
+      ]);
+      const byId = new Map<string, (typeof running.jobs)[number]>();
+      for (const j of [...running.jobs, ...queued.jobs]) byId.set(j.id, j);
+      return Array.from(byId.values());
+    },
+    enabled: isAdmin,
+    refetchInterval: (q) => ((q.state.data?.length ?? 0) > 0 ? 2500 : 15000),
+  });
+  const activeMigrationList = React.useMemo(
+    () => activeMigrationsQuery.data ?? [],
+    [activeMigrationsQuery.data],
+  );
+  const activeMigrationPct = React.useMemo(() => {
+    if (activeMigrationList.length === 0) return null;
+    const totB = activeMigrationList.reduce((s, j) => s + j.totalBytes, 0);
+    const procB = activeMigrationList.reduce((s, j) => s + j.processedBytes, 0);
+    if (totB > 0) return Math.min(99.9, (procB / totB) * 100);
+    return activeMigrationList.reduce((s, j) => s + j.progressPct, 0) / activeMigrationList.length;
+  }, [activeMigrationList]);
+
   const processorNodes = React.useMemo(() => nodesQuery.data?.nodes ?? [], [nodesQuery.data]);
   const transportRouteItems = React.useMemo(
     () => [
@@ -595,8 +621,17 @@ export function TelegramView({ isAdmin }: TelegramViewProps) {
             <TabsTrigger value="bots">Bot Pool ({allBots.length})</TabsTrigger>
             <TabsTrigger value="channels">Storage Channels ({allChannels.length})</TabsTrigger>
             <TabsTrigger value="migrations">
-              <ArrowRightLeftIcon className="mr-1 size-3.5" />
+              {activeMigrationList.length > 0 ? (
+                <Spinner className="mr-1 size-3.5" />
+              ) : (
+                <ArrowRightLeftIcon className="mr-1 size-3.5" />
+              )}
               Migrations &amp; Re-Chunk
+              {activeMigrationList.length > 0 && activeMigrationPct !== null && (
+                <Badge variant="secondary" className="ml-1.5 h-4 px-1.5 font-mono text-[10px] tabular-nums">
+                  {activeMigrationPct.toFixed(0)}%
+                </Badge>
+              )}
             </TabsTrigger>
             <TabsTrigger value="snapshots">Snapshots &amp; DR ({snapshots.length})</TabsTrigger>
           </TabsList>

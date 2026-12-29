@@ -911,6 +911,11 @@ export interface StorageMigrationJobDTO {
   totalBytes: number;
   processedBytes: number;
   progressPct: number;
+  bytesPerSecond: number;
+  elapsedSeconds: number;
+  etaSeconds: number | null;
+  estimatedCompletionAt: number | null;
+  currentItemKey: string | null;
   sourceChunksReplaced: number;
   targetChunksCreated: number;
   gcDeletedChunks: number;

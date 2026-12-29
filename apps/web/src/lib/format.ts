@@ -51,12 +51,28 @@ export function formatRatio(ratio: number): string {
   return `${ratio.toFixed(1)}x`;
 }
 
-export function formatDurationSec(sec: number): string {
-  if (!Number.isFinite(sec) || sec <= 0) return "0s";
-  if (sec < 60) return `${Math.ceil(sec)}s`;
-  const m = Math.floor(sec / 60);
-  const s = Math.ceil(sec % 60);
-  return `${m}m ${s}s`;
+export function formatDurationSec(sec: number | null | undefined): string {
+  const n = Number(sec ?? 0);
+  if (!Number.isFinite(n) || n <= 0) return "0s";
+  if (n < 1) return "< 1s";
+  const rounded = Math.ceil(n);
+  if (rounded < 60) return `${rounded}s`;
+  const m = Math.floor(rounded / 60);
+  const s = rounded % 60;
+  if (m < 60) return s > 0 ? `${m}m ${s}s` : `${m}m`;
+  const h = Math.floor(m / 60);
+  const remM = m % 60;
+  if (h < 24) return remM > 0 ? `${h}h ${remM}m` : `${h}h`;
+  const d = Math.floor(h / 24);
+  const remH = h % 24;
+  return remH > 0 ? `${d}d ${remH}h` : `${d}d`;
+}
+
+export function formatEtaClock(timestampMs: number | null | undefined): string {
+  if (!timestampMs || !Number.isFinite(timestampMs)) return "";
+  const d = new Date(timestampMs);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
 }
 
 export type FileCategory = "image" | "video" | "audio" | "pdf" | "code" | "archive" | "document" | "other";

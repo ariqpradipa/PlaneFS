@@ -122,6 +122,11 @@ export interface StorageMigrationActor {
   organizationId?: string | null;
 }
 
+export interface StorageMigrationManagerOptions {
+  /** Called immediately after a job is created, resumed, or retried with pending work so background runners kick off right away. */
+  onJobQueued?: (jobId: string) => void;
+}
+
 export interface StepJobResult {
   job: StorageMigrationJobDTO;
   processedInStep: number;
@@ -129,16 +134,57 @@ export interface StepJobResult {
 }
 
 export function serializeMigrationJob(row: typeof schema.storageMigrationJobs.$inferSelect): StorageMigrationJobDTO {
+  const now = Date.now();
   const total = Math.max(0, Number(row.totalObjects ?? 0));
   const processed = Math.max(0, Number(row.processedObjects ?? 0));
-  const progressPct =
-    row.status === "completed" || row.status === "completed_with_errors"
-      ? 100
-      : total === 0
-        ? row.status === "queued"
-          ? 0
-          : 100
-        : Math.min(100, Math.round((processed / total) * 1000) / 10);
+  const totalBytes = Math.max(0, Number(row.totalBytes ?? 0));
+  const processedBytes = Math.max(0, Number(row.processedBytes ?? 0));
+  const isTerminalSuccess = row.status === "completed" || row.status === "completed_with_errors";
+  const isActive = row.status === "queued" || row.status === "running";
+
+  // Byte-weighted progress gives smooth 0.1% updates even during multi-GB single-file re-chunks!
+  let progressPct: number;
+  if (isTerminalSuccess) {
+    progressPct = 100;
+  } else if (total === 0) {
+    progressPct = row.status === "queued" ? 0 : 100;
+  } else if (totalBytes > 0) {
+    const raw = (Math.min(processedBytes, totalBytes) / totalBytes) * 100;
+    progressPct = Math.min(99.9, Math.round(raw * 10) / 10);
+  } else {
+    progressPct = Math.min(99.9, Math.round((processed / total) * 1000) / 10);
+  }
+
+  // Active working elapsed duration (excludes paused wall-clock gaps!)
+  const storedActiveMs = Math.max(0, Number(row.activeDurationMs ?? 0));
+  const liveSliceMs =
+    row.status === "running" && row.lastResumedAt ? Math.max(0, now - Number(row.lastResumedAt)) : 0;
+  const totalActiveMs = storedActiveMs + liveSliceMs;
+  const elapsedSeconds = Math.round((totalActiveMs / 1000) * 10) / 10;
+
+  const emaBps = Math.max(0, Number(row.throughputBytesPerSec ?? 0));
+  const avgBps = totalActiveMs >= 200 && processedBytes > 0 ? Math.round((processedBytes * 1000) / totalActiveMs) : 0;
+  const bytesPerSecond = emaBps > 0 ? emaBps : avgBps;
+
+  let etaSeconds: number | null = null;
+  if (isTerminalSuccess) {
+    etaSeconds = 0;
+  } else if (isActive) {
+    if (totalBytes > 0) {
+      const remainingBytes = Math.max(0, totalBytes - processedBytes);
+      if (remainingBytes === 0 && processed >= total) {
+        etaSeconds = 0;
+      } else if (bytesPerSecond > 0) {
+        etaSeconds = Math.max(1, Math.ceil(remainingBytes / bytesPerSecond));
+      }
+    } else if (processed > 0 && totalActiveMs > 0) {
+      const remainingObjs = Math.max(0, total - processed);
+      etaSeconds = remainingObjs === 0 ? 0 : Math.max(1, Math.ceil(((remainingObjs * totalActiveMs) / processed) / 1000));
+    }
+  }
+
+  const estimatedCompletionAt =
+    isActive && etaSeconds !== null ? now + etaSeconds * 1000 : null;
 
   return {
     id: row.id,
@@ -162,9 +208,14 @@ export function serializeMigrationJob(row: typeof schema.storageMigrationJobs.$i
     migratedObjects: Number(row.migratedObjects ?? 0),
     skippedObjects: Number(row.skippedObjects ?? 0),
     failedObjects: Number(row.failedObjects ?? 0),
-    totalBytes: Number(row.totalBytes ?? 0),
-    processedBytes: Number(row.processedBytes ?? 0),
+    totalBytes,
+    processedBytes,
     progressPct,
+    bytesPerSecond,
+    elapsedSeconds,
+    etaSeconds,
+    estimatedCompletionAt,
+    currentItemKey: row.currentItemKey ?? null,
     sourceChunksReplaced: Number(row.sourceChunksReplaced ?? 0),
     targetChunksCreated: Number(row.targetChunksCreated ?? 0),
     gcDeletedChunks: Number(row.gcDeletedChunks ?? 0),
@@ -206,10 +257,103 @@ export class StorageMigrationManager {
   private readonly db: any;
   private readonly engine: PlanefsStorageEngine;
   private readonly runningJobIds = new Set<string>();
+  private onJobQueued?: (jobId: string) => void;
+  private drainLoopActive = false;
+  private drainStopRequested = false;
 
-  constructor(engine: PlanefsStorageEngine) {
+  constructor(engine: PlanefsStorageEngine, options?: StorageMigrationManagerOptions) {
     this.engine = engine;
     this.db = engine.db;
+    this.onJobQueued = options?.onJobQueued;
+  }
+
+  /** Registers or updates a callback invoked whenever a migration job has newly queued work. */
+  setOnJobQueued(cb: ((jobId: string) => void) | undefined): void {
+    this.onJobQueued = cb;
+  }
+
+  /**
+   * Called once on server startup to cleanly recover any jobs interrupted mid-flight by a process
+   * restart, reboot, or OOM kill so background processing resumes cleanly from the next pending item.
+   */
+  async recoverStaleRunningJobs(): Promise<number> {
+    const staleJobs = await this.db
+      .select()
+      .from(schema.storageMigrationJobs)
+      .where(eq(schema.storageMigrationJobs.status, "running"));
+
+    const now = Date.now();
+    for (const row of staleJobs) {
+      if (this.runningJobIds.has(row.id)) continue;
+      const addedMs = row.lastResumedAt ? Math.max(0, now - Number(row.lastResumedAt)) : 0;
+      await this.db
+        .update(schema.storageMigrationItems)
+        .set({ status: "pending", bytesMigrated: 0, startedAt: null })
+        .where(
+          and(
+            eq(schema.storageMigrationItems.jobId, row.id),
+            eq(schema.storageMigrationItems.status, "running"),
+          ),
+        );
+      await this.db
+        .update(schema.storageMigrationJobs)
+        .set({
+          status: "queued",
+          activeDurationMs: Math.max(0, Number(row.activeDurationMs ?? 0)) + addedMs,
+          lastResumedAt: null,
+          currentItemKey: null,
+          updatedAt: now,
+        })
+        .where(eq(schema.storageMigrationJobs.id, row.id));
+      await this.recomputeJobCounters(row.id);
+    }
+    return staleJobs.length;
+  }
+
+  /**
+   * Non-blocking trigger for self-hosted servers: starts a continuous background drain loop
+   * immediately if not already running, keeping HTTP/S3/WebDAV/SMB traffic responsive while
+   * processing all queued migration jobs to 100% completion even after the Web UI closes.
+   */
+  kick(): void {
+    if (this.drainLoopActive || this.drainStopRequested) return;
+    this.drainLoopActive = true;
+    void this.runBackgroundDrain().finally(() => {
+      this.drainLoopActive = false;
+    });
+  }
+
+  /** Gracefully stops the continuous background drain loop on server shutdown (SIGINT/SIGTERM). */
+  stopBackgroundDrain(): void {
+    this.drainStopRequested = true;
+  }
+
+  private async runBackgroundDrain(): Promise<void> {
+    while (!this.drainStopRequested) {
+      const activeJobs = await this.db
+        .select({ id: schema.storageMigrationJobs.id })
+        .from(schema.storageMigrationJobs)
+        .where(inArray(schema.storageMigrationJobs.status, ["queued", "running"]))
+        .orderBy(asc(schema.storageMigrationJobs.createdAt))
+        .limit(2);
+
+      const runnable = activeJobs.filter((j: any) => !this.runningJobIds.has(j.id));
+      if (runnable.length === 0) break;
+
+      let madeProgress = false;
+      for (const j of runnable) {
+        if (this.drainStopRequested) break;
+        try {
+          const res = await this.stepJob(j.id, 6, { keepRunningStatus: true });
+          if (res.processedInStep > 0 || res.hasMore) madeProgress = true;
+        } catch (err) {
+          console.error(`[PlaneFS Migration Background Error] job=${j.id}:`, err);
+        }
+        // Yield briefly to keep HTTP/S3/WebDAV event loop responsive between batches
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      if (!madeProgress) break;
+    }
   }
 
   private async resolveBucketOrThrow(bucketName: string): Promise<typeof schema.buckets.$inferSelect> {
@@ -704,6 +848,13 @@ export class StorageMigrationManager {
     }
 
     const job = await this.getJob(jobId);
+    if (hasWork) {
+      try {
+        this.onJobQueued?.(jobId);
+      } catch {
+        // non-fatal; periodic watchdog/cron will pick up queued jobs
+      }
+    }
     return { job: job!, plan };
   }
 
@@ -854,9 +1005,18 @@ export class StorageMigrationManager {
     if (row.status !== "queued" && row.status !== "running") {
       throw new S3DomainError("InvalidState", `Cannot pause job in status '${row.status}'.`, 409);
     }
+    const now = Date.now();
+    const addedMs =
+      row.status === "running" && row.lastResumedAt ? Math.max(0, now - Number(row.lastResumedAt)) : 0;
     await this.db
       .update(schema.storageMigrationJobs)
-      .set({ status: "paused", updatedAt: Date.now() })
+      .set({
+        status: "paused",
+        activeDurationMs: Math.max(0, Number(row.activeDurationMs ?? 0)) + addedMs,
+        lastResumedAt: null,
+        currentItemKey: null,
+        updatedAt: now,
+      })
       .where(eq(schema.storageMigrationJobs.id, jobId));
     return (await this.getJob(jobId))!;
   }
@@ -874,12 +1034,17 @@ export class StorageMigrationManager {
     // Reset any interrupted `running` items back to `pending`
     await this.db
       .update(schema.storageMigrationItems)
-      .set({ status: "pending" })
+      .set({ status: "pending", bytesMigrated: 0, startedAt: null })
       .where(and(eq(schema.storageMigrationItems.jobId, jobId), eq(schema.storageMigrationItems.status, "running")));
     await this.db
       .update(schema.storageMigrationJobs)
-      .set({ status: "queued", updatedAt: Date.now() })
+      .set({ status: "queued", currentItemKey: null, updatedAt: Date.now() })
       .where(eq(schema.storageMigrationJobs.id, jobId));
+    try {
+      this.onJobQueued?.(jobId);
+    } catch {
+      // non-fatal
+    }
     return (await this.getJob(jobId))!;
   }
 
@@ -894,9 +1059,18 @@ export class StorageMigrationManager {
       return serializeMigrationJob(row);
     }
     const now = Date.now();
+    const addedMs =
+      row.status === "running" && row.lastResumedAt ? Math.max(0, now - Number(row.lastResumedAt)) : 0;
     await this.db
       .update(schema.storageMigrationJobs)
-      .set({ status: "cancelled", completedAt: now, updatedAt: now })
+      .set({
+        status: "cancelled",
+        activeDurationMs: Math.max(0, Number(row.activeDurationMs ?? 0)) + addedMs,
+        lastResumedAt: null,
+        currentItemKey: null,
+        completedAt: now,
+        updatedAt: now,
+      })
       .where(eq(schema.storageMigrationJobs.id, jobId));
     await this.db
       .update(schema.storageMigrationItems)
@@ -931,13 +1105,18 @@ export class StorageMigrationManager {
     const now = Date.now();
     await this.db
       .update(schema.storageMigrationItems)
-      .set({ status: "pending", errorMessage: null, completedAt: null })
+      .set({ status: "pending", bytesMigrated: 0, errorMessage: null, completedAt: null })
       .where(and(eq(schema.storageMigrationItems.jobId, jobId), eq(schema.storageMigrationItems.status, "failed")));
     await this.db
       .update(schema.storageMigrationJobs)
-      .set({ status: "queued", completedAt: null, lastError: null, updatedAt: now })
+      .set({ status: "queued", completedAt: null, lastError: null, currentItemKey: null, updatedAt: now })
       .where(eq(schema.storageMigrationJobs.id, jobId));
     await this.recomputeJobCounters(jobId);
+    try {
+      this.onJobQueued?.(jobId);
+    } catch {
+      // non-fatal
+    }
     return (await this.getJob(jobId))!;
   }
 
@@ -964,7 +1143,10 @@ export class StorageMigrationManager {
     return row.status === "paused" || row.status === "cancelled" || row.status === "failed";
   }
 
-  private async recomputeJobCounters(jobId: string): Promise<{
+  private async recomputeJobCounters(
+    jobId: string,
+    sampleThroughput?: { bytes: number; elapsedMs: number; currentItemKey?: string | null },
+  ): Promise<{
     pendingCount: number;
     runningCount: number;
     completedCount: number;
@@ -974,49 +1156,95 @@ export class StorageMigrationManager {
     sourceChunksReplaced: number;
     targetChunksCreated: number;
   }> {
-    const items = await this.db
-      .select()
+    // O(1) SQL aggregate across status buckets — stays fast & constant-RAM even on 100k-object jobs!
+    const aggRows = await this.db
+      .select({
+        status: schema.storageMigrationItems.status,
+        cnt: sql<number>`COUNT(*)`,
+        sumMigrated: sql<number>`COALESCE(SUM(${schema.storageMigrationItems.bytesMigrated}), 0)`,
+        sumSize: sql<number>`COALESCE(SUM(${schema.storageMigrationItems.sizeBytes}), 0)`,
+        sumSrcChunks: sql<number>`COALESCE(SUM(${schema.storageMigrationItems.sourceChunkCount}), 0)`,
+        sumDstChunks: sql<number>`COALESCE(SUM(${schema.storageMigrationItems.targetChunkCount}), 0)`,
+      })
       .from(schema.storageMigrationItems)
-      .where(eq(schema.storageMigrationItems.jobId, jobId));
+      .where(eq(schema.storageMigrationItems.jobId, jobId))
+      .groupBy(schema.storageMigrationItems.status);
 
     let pendingCount = 0;
     let runningCount = 0;
     let completedCount = 0;
     let skippedCount = 0;
     let failedCount = 0;
+    let totalObjects = 0;
     let processedBytes = 0;
     let sourceChunksReplaced = 0;
     let targetChunksCreated = 0;
 
-    for (const it of items) {
-      if (it.status === "pending") pendingCount++;
-      else if (it.status === "running") runningCount++;
-      else if (it.status === "completed") {
-        completedCount++;
-        processedBytes += Number(it.bytesMigrated || it.sizeBytes || 0);
-        sourceChunksReplaced += Number(it.sourceChunkCount ?? 0);
-        targetChunksCreated += Number(it.targetChunkCount ?? 0);
-      } else if (it.status === "skipped") {
-        skippedCount++;
-      } else if (it.status === "failed") {
-        failedCount++;
+    for (const r of aggRows) {
+      const cnt = Number(r.cnt ?? 0);
+      totalObjects += cnt;
+      if (r.status === "pending") {
+        pendingCount = cnt;
+      } else if (r.status === "running") {
+        runningCount = cnt;
+        // Include live in-flight bytes so multi-GB files smoothly advance % and ETA chunk-by-chunk!
+        processedBytes += Math.min(Number(r.sumMigrated ?? 0), Number(r.sumSize ?? 0));
+      } else if (r.status === "completed") {
+        completedCount = cnt;
+        processedBytes += Math.max(Number(r.sumMigrated ?? 0), Number(r.sumSize ?? 0));
+        sourceChunksReplaced += Number(r.sumSrcChunks ?? 0);
+        targetChunksCreated += Number(r.sumDstChunks ?? 0);
+      } else if (r.status === "skipped") {
+        skippedCount = cnt;
+        processedBytes += Number(r.sumSize ?? 0);
+      } else if (r.status === "failed") {
+        failedCount = cnt;
       }
     }
 
     const processedObjects = completedCount + skippedCount + failedCount;
+    const now = Date.now();
+    const patch: Record<string, unknown> = {
+      totalObjects,
+      processedObjects,
+      migratedObjects: completedCount,
+      skippedObjects: skippedCount,
+      failedObjects: failedCount,
+      processedBytes,
+      sourceChunksReplaced,
+      targetChunksCreated,
+      updatedAt: now,
+    };
+
+    if (sampleThroughput && sampleThroughput.bytes > 0) {
+      const [jobRow] = await this.db
+        .select({
+          activeDurationMs: schema.storageMigrationJobs.activeDurationMs,
+          lastResumedAt: schema.storageMigrationJobs.lastResumedAt,
+          throughputBytesPerSec: schema.storageMigrationJobs.throughputBytesPerSec,
+        })
+        .from(schema.storageMigrationJobs)
+        .where(eq(schema.storageMigrationJobs.id, jobId))
+        .limit(1);
+
+      const instBps = Math.round((sampleThroughput.bytes * 1000) / Math.max(25, sampleThroughput.elapsedMs));
+      const prevEma = Math.max(0, Number(jobRow?.throughputBytesPerSec ?? 0));
+      const liveActiveMs =
+        Math.max(0, Number(jobRow?.activeDurationMs ?? 0)) +
+        (jobRow?.lastResumedAt ? Math.max(0, now - Number(jobRow.lastResumedAt)) : 0);
+      const overallBps = liveActiveMs >= 50 && processedBytes > 0 ? Math.round((processedBytes * 1000) / liveActiveMs) : instBps;
+      // Smooth EMA (70% previous + 30% recent chunk) seeded with overall rate for stable ETA!
+      const nextEma = prevEma > 0 ? Math.round(prevEma * 0.7 + instBps * 0.3) : Math.round(overallBps * 0.5 + instBps * 0.5);
+      patch.throughputBytesPerSec = Math.max(1, nextEma);
+    }
+
+    if (sampleThroughput && sampleThroughput.currentItemKey !== undefined) {
+      patch.currentItemKey = sampleThroughput.currentItemKey;
+    }
+
     await this.db
       .update(schema.storageMigrationJobs)
-      .set({
-        totalObjects: items.length,
-        processedObjects,
-        migratedObjects: completedCount,
-        skippedObjects: skippedCount,
-        failedObjects: failedCount,
-        processedBytes,
-        sourceChunksReplaced,
-        targetChunksCreated,
-        updatedAt: Date.now(),
-      })
+      .set(patch)
       .where(eq(schema.storageMigrationJobs.id, jobId));
 
     return {
@@ -1033,10 +1261,14 @@ export class StorageMigrationManager {
 
   /**
    * Executes up to `maxItems` pending items for a single migration job.
-   * Safe to invoke both from the self-hosted Bun background loop and from Cloudflare Workers
-   * `scheduled()` / Queue / explicit `POST /migrations/:id/step` ticks.
+   * Safe to invoke both from the self-hosted Bun continuous background loop (`keepRunningStatus: true`)
+   * and from Cloudflare Workers `scheduled()` / Queue / explicit `POST /migrations/:id/step` ticks.
    */
-  async stepJob(jobId: string, maxItems = 5): Promise<StepJobResult> {
+  async stepJob(
+    jobId: string,
+    maxItems = 5,
+    opts?: { keepRunningStatus?: boolean },
+  ): Promise<StepJobResult> {
     const [initialRow] = await this.db
       .select()
       .from(schema.storageMigrationJobs)
@@ -1061,20 +1293,21 @@ export class StorageMigrationManager {
     }
 
     this.runningJobIds.add(jobId);
+    const sliceStartedAt = Date.now();
     try {
-      const now = Date.now();
       // Recover any stale `running` item left over from an earlier crash/restart before claiming new work
       await this.db
         .update(schema.storageMigrationItems)
-        .set({ status: "pending" })
+        .set({ status: "pending", bytesMigrated: 0, startedAt: null })
         .where(and(eq(schema.storageMigrationItems.jobId, jobId), eq(schema.storageMigrationItems.status, "running")));
 
       await this.db
         .update(schema.storageMigrationJobs)
         .set({
           status: "running",
-          startedAt: initialRow.startedAt ?? now,
-          updatedAt: now,
+          startedAt: initialRow.startedAt ?? sliceStartedAt,
+          lastResumedAt: sliceStartedAt,
+          updatedAt: sliceStartedAt,
         })
         .where(eq(schema.storageMigrationJobs.id, jobId));
 
@@ -1084,13 +1317,17 @@ export class StorageMigrationManager {
         .where(eq(schema.buckets.id, initialRow.bucketId))
         .limit(1);
       if (!bucket) {
+        const failedAt = Date.now();
         await this.db
           .update(schema.storageMigrationJobs)
           .set({
             status: "failed",
             lastError: `Source bucket '${initialRow.bucketName}' no longer exists.`,
-            completedAt: Date.now(),
-            updatedAt: Date.now(),
+            activeDurationMs: Math.max(0, Number(initialRow.activeDurationMs ?? 0)) + (failedAt - sliceStartedAt),
+            lastResumedAt: null,
+            currentItemKey: null,
+            completedAt: failedAt,
+            updatedAt: failedAt,
           })
           .where(eq(schema.storageMigrationJobs.id, jobId));
         return { job: (await this.getJob(jobId))!, processedInStep: 0, hasMore: false };
@@ -1123,6 +1360,9 @@ export class StorageMigrationManager {
 
       const counters = await this.recomputeJobCounters(jobId);
       const stopped = await this.isJobStopped(jobId);
+      const sliceEndedAt = Date.now();
+      const baseActiveMs = Math.max(0, Number(initialRow.activeDurationMs ?? 0));
+      const nextActiveMs = baseActiveMs + Math.max(0, sliceEndedAt - sliceStartedAt);
 
       if (!stopped && counters.pendingCount === 0 && counters.runningCount === 0) {
         const finalStatus: StorageMigrationStatus =
@@ -1154,21 +1394,32 @@ export class StorageMigrationManager {
         }
 
         const finishedAt = Date.now();
+        const totalActiveMs = baseActiveMs + Math.max(0, finishedAt - sliceStartedAt);
         await this.db
           .update(schema.storageMigrationJobs)
           .set({
             status: finalStatus,
             gcDeletedChunks,
             gcDeletedMessages,
+            activeDurationMs: totalActiveMs,
+            lastResumedAt: null,
+            currentItemKey: null,
             completedAt: finishedAt,
             updatedAt: finishedAt,
           })
           .where(eq(schema.storageMigrationJobs.id, jobId));
       } else if (!stopped) {
-        // Leave status as `queued` between bounded ticks so any worker/node can continue seamlessly
+        // Persist accumulated active duration cleanly; keep status = "running" when driven by a
+        // continuous background runner so the UI never flickers between Running and Queued!
         await this.db
           .update(schema.storageMigrationJobs)
-          .set({ status: "queued", updatedAt: Date.now() })
+          .set({
+            status: opts?.keepRunningStatus ? "running" : "queued",
+            activeDurationMs: nextActiveMs,
+            lastResumedAt: opts?.keepRunningStatus ? sliceEndedAt : null,
+            ...(opts?.keepRunningStatus ? {} : { currentItemKey: null }),
+            updatedAt: sliceEndedAt,
+          })
           .where(and(eq(schema.storageMigrationJobs.id, jobId), eq(schema.storageMigrationJobs.status, "running")));
       }
 
@@ -1220,6 +1471,10 @@ export class StorageMigrationManager {
         errorMessage: null,
       })
       .where(eq(schema.storageMigrationItems.id, item.id));
+    await this.db
+      .update(schema.storageMigrationJobs)
+      .set({ currentItemKey: item.key, updatedAt: startedAt })
+      .where(eq(schema.storageMigrationJobs.id, job.id));
 
     try {
       const [version] = await this.db
@@ -1245,7 +1500,7 @@ export class StorageMigrationManager {
       }
 
       if (job.kind === "verify_scrub") {
-        await this.executeVerifyScrubItem(bucket, version, item);
+        await this.executeVerifyScrubItem(job, bucket, version, item);
       } else if (job.kind === "replicate_repair") {
         await this.executeReplicateRepairItem(job, bucket, version, item);
       } else {
@@ -1269,6 +1524,7 @@ export class StorageMigrationManager {
   }
 
   private async executeVerifyScrubItem(
+    job: typeof schema.storageMigrationJobs.$inferSelect,
     bucket: typeof schema.buckets.$inferSelect,
     version: typeof schema.objectVersions.$inferSelect,
     item: typeof schema.storageMigrationItems.$inferSelect,
@@ -1277,6 +1533,9 @@ export class StorageMigrationManager {
     const { stream } = await this.engine.readObjectStream({ bucket, version });
     const reader = stream.getReader();
     const hasher = new StreamingHasher(Boolean(expectedSingleEtag));
+    const itemStartedAt = Date.now();
+    let lastReportAt = itemStartedAt;
+    let lastReportedBytes = 0;
     let bytesRead = 0;
 
     try {
@@ -1286,6 +1545,22 @@ export class StorageMigrationManager {
         if (!value || value.length === 0) continue;
         bytesRead += value.length;
         await hasher.update(value);
+        // Report intra-object scrub progress every >= 8 MiB so multi-GB scrubs stream % & ETA smoothly
+        if (bytesRead - lastReportedBytes >= 8 * 1024 * 1024) {
+          const now = Date.now();
+          const deltaBytes = bytesRead - lastReportedBytes;
+          await this.db
+            .update(schema.storageMigrationItems)
+            .set({ bytesMigrated: bytesRead })
+            .where(eq(schema.storageMigrationItems.id, item.id));
+          await this.recomputeJobCounters(job.id, {
+            bytes: deltaBytes,
+            elapsedMs: Math.max(25, now - lastReportAt),
+            currentItemKey: version.key,
+          });
+          lastReportedBytes = bytesRead;
+          lastReportAt = now;
+        }
       }
     } finally {
       reader.releaseLock();
@@ -1299,6 +1574,7 @@ export class StorageMigrationManager {
       throw new Error(`Integrity ETag/MD5 mismatch: expected ${expectedSingleEtag}, computed ${md5}`);
     }
 
+    const doneAt = Date.now();
     await this.db
       .update(schema.storageMigrationItems)
       .set({
@@ -1306,9 +1582,14 @@ export class StorageMigrationManager {
         reason: "verified_ok",
         bytesMigrated: bytesRead,
         verifiedSha256: sha256,
-        completedAt: Date.now(),
+        completedAt: doneAt,
       })
       .where(eq(schema.storageMigrationItems.id, item.id));
+    await this.recomputeJobCounters(job.id, {
+      bytes: Math.max(1, bytesRead - lastReportedBytes),
+      elapsedMs: Math.max(25, doneAt - lastReportAt),
+      currentItemKey: version.key,
+    });
   }
 
   private async executeReplicateRepairItem(
@@ -1337,19 +1618,22 @@ export class StorageMigrationManager {
       .orderBy(asc(schema.objectChunks.logicalOffset));
     const uniqueHashes: string[] = Array.from(new Set(objChunks.map((oc: any) => oc.chunkHash as string)));
 
+    const repStartMs = Date.now();
     let addedCount = 0;
     let prunedCount = 0;
     let bytesTouched = 0;
+    let chunksProcessed = 0;
 
     for (const chunkHash of uniqueHashes) {
       if (await this.isJobStopped(job.id)) {
         await this.db
           .update(schema.storageMigrationItems)
-          .set({ status: "pending" })
+          .set({ status: "pending", bytesMigrated: 0 })
           .where(eq(schema.storageMigrationItems.id, item.id));
         return;
       }
 
+      const chunkStartMs = Date.now();
       const replicas = await this.db
         .select()
         .from(schema.chunkReplicas)
@@ -1358,6 +1642,7 @@ export class StorageMigrationManager {
       const targetReplicas = replicas.filter((r: any) => targetDataChannelIds.has(r.channelId));
       const existingChannelIds = new Set<string>(replicas.map((r: any) => r.channelId as string));
       const existingBotIds = new Set<string>(replicas.map((r: any) => r.uploaderBotId as string));
+      let chunkBytesMoved = 0;
 
       if (targetReplicas.length < desiredCopies) {
         const { ciphertext } = await this.engine.downloadRawChunkCiphertext(chunkHash);
@@ -1374,6 +1659,7 @@ export class StorageMigrationManager {
           existingBotIds.add(added.botId);
           addedCount++;
           bytesTouched += ciphertext.length;
+          chunkBytesMoved += ciphertext.length;
         }
       }
 
@@ -1398,8 +1684,24 @@ export class StorageMigrationManager {
           }
         }
       }
+
+      chunksProcessed++;
+      const proportionalBytes = Math.min(
+        Number(version.size),
+        Math.round((chunksProcessed / Math.max(1, uniqueHashes.length)) * Number(version.size)),
+      );
+      await this.db
+        .update(schema.storageMigrationItems)
+        .set({ bytesMigrated: proportionalBytes, targetChunkCount: chunksProcessed })
+        .where(eq(schema.storageMigrationItems.id, item.id));
+      await this.recomputeJobCounters(job.id, {
+        bytes: Math.max(chunkBytesMoved, Math.round(Number(version.size) / Math.max(1, uniqueHashes.length))),
+        elapsedMs: Math.max(25, Date.now() - chunkStartMs),
+        currentItemKey: version.key,
+      });
     }
 
+    const repEndMs = Date.now();
     await this.db
       .update(schema.storageMigrationItems)
       .set({
@@ -1409,10 +1711,15 @@ export class StorageMigrationManager {
             ? "already_compliant"
             : `replicated:+${addedCount},pruned:-${prunedCount}`,
         targetChunkCount: uniqueHashes.length,
-        bytesMigrated: bytesTouched,
-        completedAt: Date.now(),
+        bytesMigrated: bytesTouched > 0 ? bytesTouched : Number(version.size),
+        completedAt: repEndMs,
       })
       .where(eq(schema.storageMigrationItems.id, item.id));
+    await this.recomputeJobCounters(job.id, {
+      bytes: Math.max(1, bytesTouched || Number(version.size)),
+      elapsedMs: Math.max(25, repEndMs - repStartMs),
+      currentItemKey: version.key,
+    });
   }
 
   private async executeRechunkOrPoolMigrateItem(
@@ -1507,6 +1814,7 @@ export class StorageMigrationManager {
           pausedMidObject = true;
           throw new Error("__MIGRATION_STOPPED__");
         }
+        const chunkStartedAt = Date.now();
         await sourceHasher.update(slice);
         const uploaded = await this.engine.uploadChunkForMigration({
           bucket,
@@ -1535,6 +1843,22 @@ export class StorageMigrationManager {
         });
         logicalOffset += slice.length;
         chunkIndex++;
+
+        // Persist live chunk-by-chunk progress & EMA throughput so multi-GB re-chunks stream accurate % & ETA!
+        const chunkElapsedMs = Math.max(25, Date.now() - chunkStartedAt);
+        await this.db
+          .update(schema.storageMigrationItems)
+          .set({
+            bytesMigrated: logicalOffset,
+            targetChunkCount: chunkIndex,
+            targetMaxChunkBytes: maxNewChunkBytes,
+          })
+          .where(eq(schema.storageMigrationItems.id, item.id));
+        await this.recomputeJobCounters(job.id, {
+          bytes: slice.length,
+          elapsedMs: chunkElapsedMs,
+          currentItemKey: version.key,
+        });
       };
 
       try {

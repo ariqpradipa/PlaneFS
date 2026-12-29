@@ -564,6 +564,75 @@ describe("Built-In Storage Migrations, Re-Chunking & Dual-Pool Transport Engine"
     await migrations.deleteJob(scrubBad.id);
     expect(await migrations.getJob(scrubBad.id)).toBeNull();
   });
+
+  it("runs autonomously in the background via kick(), reports byte-weighted progressPct/speed/ETA mid-flight, and recovers interrupted jobs on restart", async () => {
+    const { db, engine, migrations, bucket } = await seedDualPoolEngine();
+
+    // Upload 3 multi-chunk objects (~160 KiB each)
+    const p1 = makeDeterministicPayload(160 * 1024, 101);
+    const p2 = makeDeterministicPayload(160 * 1024, 102);
+    const p3 = makeDeterministicPayload(160 * 1024, 103);
+    await engine.putObject({ bucket, key: "bg/a.bin", body: p1 });
+    await engine.putObject({ bucket, key: "bg/b.bin", body: p2 });
+    await engine.putObject({ bucket, key: "bg/c.bin", body: p3 });
+
+    // 1. Mid-flight byte-weighted progress %, throughput & ETA after stepping 1 of 3 objects
+    const { job: midJob } = await migrations.createJob({
+      kind: "rechunk",
+      bucket: bucket.name,
+      prefix: "bg/",
+      targetChunkBytes: 64 * 1024,
+      pruneExcessReplicas: false,
+      includeNonLatestVersions: false,
+      verifyAfterWrite: true,
+      switchBucketPoolOnComplete: false,
+      gcMode: "deferred",
+      concurrency: 1,
+    });
+    const step1 = await migrations.stepJob(midJob.id, 1, { keepRunningStatus: true });
+    expect(step1.hasMore).toBe(true);
+    expect(step1.job.status).toBe("running");
+    expect(step1.job.progressPct).toBeGreaterThan(20);
+    expect(step1.job.progressPct).toBeLessThan(50);
+    expect(step1.job.bytesPerSecond).toBeGreaterThan(0);
+    expect(step1.job.etaSeconds).not.toBeNull();
+    expect(step1.job.etaSeconds!).toBeGreaterThan(0);
+    expect(step1.job.estimatedCompletionAt).not.toBeNull();
+    expect(step1.job.estimatedCompletionAt!).toBeGreaterThan(Date.now() - 5000);
+
+    // 2. Simulate abrupt crash while status='running' & an item is mid-flight, then recover on startup!
+    await db
+      .update(sqliteSchema.storageMigrationItems)
+      .set({ status: "running", bytesMigrated: 65536 })
+      .where(eq(sqliteSchema.storageMigrationItems.key, "bg/b.bin"));
+    const recovered = await migrations.recoverStaleRunningJobs();
+    expect(recovered).toBe(1);
+    const afterRecover = (await migrations.getJob(midJob.id))!;
+    expect(afterRecover.status).toBe("queued");
+
+    // 3. Wire autonomous background drain (`onJobQueued -> kick`) and finish completely unattended!
+    migrations.setOnJobQueued(() => migrations.kick());
+    migrations.kick();
+
+    const deadline = Date.now() + 5000;
+    let finalJob = (await migrations.getJob(midJob.id))!;
+    while ((finalJob.status === "queued" || finalJob.status === "running") && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 25));
+      finalJob = (await migrations.getJob(midJob.id))!;
+    }
+    migrations.stopBackgroundDrain();
+
+    expect(finalJob.status).toBe("completed");
+    expect(finalJob.progressPct).toBe(100);
+    expect(finalJob.etaSeconds).toBe(0);
+    expect(finalJob.bytesPerSecond).toBeGreaterThan(0);
+    expect(finalJob.currentItemKey).toBeNull();
+    expect(finalJob.migratedObjects).toBe(3);
+
+    expect((await engine.verifyObjectIntegrity(bucket, "bg/a.bin")).sha256).toBe(await sha256Hex(p1));
+    expect((await engine.verifyObjectIntegrity(bucket, "bg/b.bin")).sha256).toBe(await sha256Hex(p2));
+    expect((await engine.verifyObjectIntegrity(bucket, "bg/c.bin")).sha256).toBe(await sha256Hex(p3));
+  });
 });
 
 describe("Storage Migrations REST API & Scoped MCP RBAC", () => {

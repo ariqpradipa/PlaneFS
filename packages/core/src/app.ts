@@ -57,6 +57,8 @@ export interface PlanefsAppOptions {
   readLocalTelegramFile?: LocalTelegramFileReader;
   /** When true, untouched 16 MiB default pools auto-scale up to transport.maxChunkBytes (e.g. Local Bot API / PLANEFS_MAX_CHUNK_BYTES) */
   preferTransportChunkSize?: boolean;
+  /** Optional hook invoked immediately when a storage migration job is created, resumed, or retried with pending work */
+  onMigrationQueued?: (jobId: string) => void;
 }
 
 function isVirtualHostedS3(req: Request, baseDomains: string[]): boolean {
@@ -179,7 +181,9 @@ export function createPlanefsApp(opts: PlanefsAppOptions) {
     preferTransportChunkSize: opts.preferTransportChunkSize,
     onMetricsEvent: (ev) => telemetry.recordEngineEvent(ev),
   });
-  const migrations = new StorageMigrationManager(engine);
+  const migrations = new StorageMigrationManager(engine, {
+    onJobQueued: opts.onMigrationQueued,
+  });
 
   const s3BaseDomains = opts.s3BaseDomains ?? [];
   const rawS3Handler = createS3Handler({

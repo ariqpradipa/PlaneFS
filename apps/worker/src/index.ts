@@ -396,7 +396,7 @@ function buildWorkerPlanefs(env: CloudflareWorkerEnv, reqOrigin: string, waitUnt
     allowInsecureDev: env.PLANEFS_ALLOW_INSECURE_DEV === "1",
   });
 
-  return createPlanefsApp({
+  const created = createPlanefsApp({
     db,
     dialect: "sqlite",
     authSchema: sqliteSchema.authSchemaSqlite,
@@ -466,6 +466,27 @@ function buildWorkerPlanefs(env: CloudflareWorkerEnv, reqOrigin: string, waitUnt
       return await env.ASSETS.fetch(new Request(new URL("/index.html", url.origin), req));
     },
   });
+
+  // Immediately kick off background execution on Cloudflare Workers when a job is created/resumed/retried:
+  // - Paid with GC_QUEUE: pushes a self-chaining Queue message so it runs unattended to 100% completion.
+  // - Free without Queue: runs an immediate bounded step via ctx.waitUntil; Cron Trigger drains the rest.
+  created.migrations.setOnJobQueued((jobId) => {
+    if (env.GC_QUEUE) {
+      const p = env.GC_QUEUE.send({ kind: "storage_migration", jobId, maxItems: 3 }).catch((err) =>
+        console.error("[PlaneFS Worker Migration Queue Enqueue Error]", err),
+      );
+      if (waitUntil) waitUntil(p);
+      else void p;
+    } else if (waitUntil) {
+      waitUntil(
+        created.migrations.stepJob(jobId, 2).catch((err) =>
+          console.error("[PlaneFS Worker Migration Background Step Error]", err),
+        ),
+      );
+    }
+  });
+
+  return created;
 }
 
 export default {
@@ -484,7 +505,7 @@ export default {
     ctx.waitUntil(
       (async () => {
         await engine.runGcSweep(false);
-        await migrations.tickActiveJobs(1, 2);
+        await migrations.tickActiveJobs(2, 4);
       })(),
     );
   },
@@ -503,9 +524,17 @@ export default {
           await engine.createAndPinTelegramManifestSnapshot();
         } else if (msg.body?.kind === "storage_migration") {
           if (msg.body.jobId) {
-            await migrations.stepJob(msg.body.jobId, msg.body.maxItems ?? 2);
+            const res = await migrations.stepJob(msg.body.jobId, msg.body.maxItems ?? 3);
+            // Self-chain seamlessly until 100% finished even with browser closed!
+            if (res.hasMore && env.GC_QUEUE) {
+              await env.GC_QUEUE.send({
+                kind: "storage_migration",
+                jobId: msg.body.jobId,
+                maxItems: msg.body.maxItems ?? 3,
+              });
+            }
           } else {
-            await migrations.tickActiveJobs(1, msg.body.maxItems ?? 2);
+            await migrations.tickActiveJobs(2, msg.body.maxItems ?? 3);
           }
         }
         msg.ack();

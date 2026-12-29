@@ -2442,6 +2442,19 @@ function formatMb(bytes: number): string {
   return `${bytes} B`;
 }
 
+function formatDurationCompact(sec: number | null | undefined): string {
+  const n = Number(sec ?? 0);
+  if (!Number.isFinite(n) || n <= 0) return "0s";
+  const r = Math.ceil(n);
+  if (r < 60) return `${r}s`;
+  const m = Math.floor(r / 60);
+  const s = r % 60;
+  if (m < 60) return s > 0 ? `${m}m ${s}s` : `${m}m`;
+  const h = Math.floor(m / 60);
+  const rm = m % 60;
+  return rm > 0 ? `${h}h ${rm}m` : `${h}h`;
+}
+
 async function cmdMigrate(parsed: ParsedArgs): Promise<void> {
   const { positionals, flags } = parsed;
   const sub = positionals[0]?.toLowerCase();
@@ -2514,21 +2527,40 @@ ${ansi.bold}EXAMPLES${ansi.reset}
     }
 
     let current = data.job;
+    let lastUpdatedAt = current.updatedAt;
+    let stagnantTicks = 0;
     while (current.status === "queued" || current.status === "running") {
-      const stepResp = await apiFetch(baseUrl, `/_planefs/api/v1/migrations/${encodeURIComponent(current.id)}/step`, {
-        method: "POST",
-        token,
-        body: { maxItems: 5 },
-      });
-      if (!stepResp.ok) throw new Error(`Migration step failed (${stepResp.status}): ${await readErrorMessage(stepResp)}`);
-      const stepData = (await stepResp.json()) as { job: StorageMigrationJobDTO; hasMore: boolean };
-      current = stepData.job;
+      // Poll live server background progress first; only issue manual /step if server isn't auto-draining (e.g. CF Free)
+      if (stagnantTicks >= 2) {
+        const stepResp = await apiFetch(baseUrl, `/_planefs/api/v1/migrations/${encodeURIComponent(current.id)}/step`, {
+          method: "POST",
+          token,
+          body: { maxItems: 5 },
+        });
+        if (!stepResp.ok) throw new Error(`Migration step failed (${stepResp.status}): ${await readErrorMessage(stepResp)}`);
+        const stepData = (await stepResp.json()) as { job: StorageMigrationJobDTO; hasMore: boolean };
+        current = stepData.job;
+        stagnantTicks = 0;
+      } else {
+        await new Promise((r) => setTimeout(r, 1500));
+        const pollResp = await apiFetch(baseUrl, `/_planefs/api/v1/migrations/${encodeURIComponent(current.id)}`, { token });
+        if (!pollResp.ok) throw new Error(`Poll failed (${pollResp.status}): ${await readErrorMessage(pollResp)}`);
+        const polled = (await pollResp.json()) as { job: StorageMigrationJobDTO };
+        current = polled.job;
+        if (current.updatedAt === lastUpdatedAt) stagnantTicks++;
+        else {
+          lastUpdatedAt = current.updatedAt;
+          stagnantTicks = 0;
+        }
+      }
       if (!getBoolFlag(flags, "json")) {
+        const speedStr = current.bytesPerSecond > 0 ? `${formatMb(current.bytesPerSecond)}/s` : "measuring…";
+        const etaStr = current.etaSeconds !== null ? `ETA ${formatDurationCompact(current.etaSeconds)}` : "ETA estimating…";
+        const curStr = current.currentItemKey ? ` · ${current.currentItemKey}` : "";
         console.log(
-          `  [${current.id}] ${current.status} · ${current.processedObjects}/${current.totalObjects} (${current.progressPct}%) · ${formatMb(current.processedBytes)}/${formatMb(current.totalBytes)} · failed=${current.failedObjects}`,
+          `  [${current.id}] ${current.status} · ${current.progressPct.toFixed(1)}% · ${current.processedObjects}/${current.totalObjects} objs · ${formatMb(current.processedBytes)}/${formatMb(current.totalBytes)} · ${speedStr} · ${etaStr}${curStr}`,
         );
       }
-      if (!stepData.hasMore) break;
     }
     if (getBoolFlag(flags, "json")) {
       console.log(JSON.stringify({ job: current }, null, 2));
@@ -2558,8 +2590,15 @@ ${ansi.bold}EXAMPLES${ansi.reset}
       return;
     }
     for (const j of data.jobs) {
+      const eta =
+        j.status === "running" || j.status === "queued"
+          ? j.etaSeconds !== null
+            ? `ETA ${formatDurationCompact(j.etaSeconds)}`
+            : "ETA …"
+          : `elapsed ${formatDurationCompact(j.elapsedSeconds)}`;
+      const spd = j.bytesPerSecond > 0 ? ` ${formatMb(j.bytesPerSecond)}/s` : "";
       console.log(
-        `${j.id}  ${padVisible(j.kind, 16)}  ${padVisible(j.status, 21)}  ${padVisible(j.bucketName, 18)}  ${j.processedObjects}/${j.totalObjects} (${j.progressPct}%)  ${formatMb(j.processedBytes)}/${formatMb(j.totalBytes)}`,
+        `${j.id}  ${padVisible(j.kind, 16)}  ${padVisible(j.status, 21)}  ${padVisible(j.bucketName, 18)}  ${j.progressPct.toFixed(1)}% (${j.processedObjects}/${j.totalObjects})  ${formatMb(j.processedBytes)}/${formatMb(j.totalBytes)}${spd}  ${eta}`,
       );
     }
     return;
@@ -2578,8 +2617,18 @@ ${ansi.bold}EXAMPLES${ansi.reset}
     }
     console.log(`${ansi.bold}${job.id}${ansi.reset} (${job.kind}) — ${job.status}`);
     console.log(`  Bucket:      ${job.bucketName}${job.prefix ? `/${job.prefix}` : ""}`);
-    console.log(`  Progress:    ${job.processedObjects}/${job.totalObjects} (${job.progressPct}%) · migrated=${job.migratedObjects} skipped=${job.skippedObjects} failed=${job.failedObjects}`);
-    console.log(`  Bytes:       ${formatMb(job.processedBytes)} / ${formatMb(job.totalBytes)}`);
+    console.log(`  Progress:    ${job.progressPct.toFixed(1)}% · ${job.processedObjects}/${job.totalObjects} objs · migrated=${job.migratedObjects} skipped=${job.skippedObjects} failed=${job.failedObjects}`);
+    console.log(`  Bytes:       ${formatMb(job.processedBytes)} / ${formatMb(job.totalBytes)}${job.bytesPerSecond > 0 ? ` (${formatMb(job.bytesPerSecond)}/s)` : ""}`);
+    console.log(
+      `  Timing:      elapsed ${formatDurationCompact(job.elapsedSeconds)}${
+        job.status === "running" || job.status === "queued"
+          ? job.etaSeconds !== null
+            ? ` · ETA ${formatDurationCompact(job.etaSeconds)}`
+            : " · ETA estimating…"
+          : ""
+      }`,
+    );
+    if (job.currentItemKey) console.log(`  Active File: ${job.currentItemKey}`);
     console.log(`  Chunks:      replaced=${job.sourceChunksReplaced} created=${job.targetChunksCreated} · GC deleted=${job.gcDeletedChunks} chunks (${job.gcDeletedMessages} Telegram msgs)`);
     if (job.lastError) console.log(`  Last Error:  ${ansi.red}${job.lastError}${ansi.reset}`);
     return;

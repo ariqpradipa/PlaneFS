@@ -363,18 +363,24 @@ const gcInterval = setInterval(() => {
   void engine.runGcSweep(false).catch((err) => console.error("[PlaneFS GC Error]", err));
 }, 10 * 60 * 1000);
 
-// Periodic non-overlapping Storage Migration & Re-Chunking background runner (every 4 seconds)
-let migrationTickInFlight = false;
+// Wire immediate background kick when jobs are created/resumed/retried + auto-recover interrupted jobs on startup
+migrations.setOnJobQueued(() => {
+  migrations.kick();
+});
+void migrations
+  .recoverStaleRunningJobs()
+  .then((recovered) => {
+    if (recovered > 0) {
+      console.log(`[PlaneFS] Resuming ${recovered} interrupted background storage migration job(s)`);
+    }
+    migrations.kick();
+  })
+  .catch((err) => console.error("[PlaneFS Migration Recovery Error]", err));
+
+// Lightweight 10-second safety watchdog to ensure queued migration jobs always drain in the background
 const migrationInterval = setInterval(() => {
-  if (migrationTickInFlight) return;
-  migrationTickInFlight = true;
-  void migrations
-    .tickActiveJobs(2, 4)
-    .catch((err) => console.error("[PlaneFS Migration Runner Error]", err))
-    .finally(() => {
-      migrationTickInFlight = false;
-    });
-}, 4_000);
+  migrations.kick();
+}, 10_000);
 
 const server = Bun.serve({
   hostname: HOST,
@@ -410,6 +416,7 @@ console.log(`[PlaneFS] Mode:        ${TRANSPORT_MODE}${ENGINE_URL ? ` + engine($
 const shutdown = () => {
   clearInterval(gcInterval);
   clearInterval(migrationInterval);
+  migrations.stopBackgroundDrain();
   server.stop();
   sqlite.close();
   process.exit(0);

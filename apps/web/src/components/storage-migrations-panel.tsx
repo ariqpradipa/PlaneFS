@@ -4,8 +4,10 @@ import {
   AlertTriangleIcon,
   ArrowRightLeftIcon,
   CheckCircle2Icon,
+  ClockIcon,
   EyeIcon,
   FastForwardIcon,
+  GaugeIcon,
   InfoIcon,
   PauseIcon,
   PlayIcon,
@@ -77,7 +79,7 @@ import {
   type StorageMigrationStatus,
   type StoragePoolDTO,
 } from "@/lib/api";
-import { formatBytes, formatRelativeTime } from "@/lib/format";
+import { formatBytes, formatDurationSec, formatEtaClock, formatRelativeTime } from "@/lib/format";
 
 interface StorageMigrationsPanelProps {
   isAdmin: boolean;
@@ -204,10 +206,30 @@ export function StorageMigrationsPanel({ isAdmin, pools }: StorageMigrationsPane
         kind: kindFilter,
       }),
     refetchInterval: (q) => {
-      const jobs = q.state.data?.jobs ?? [];
-      return jobs.some((j) => j.status === "queued" || j.status === "running") ? 3000 : false;
+      const list = q.state.data?.jobs ?? [];
+      return list.some((j) => j.status === "queued" || j.status === "running") ? 2000 : false;
     },
   });
+
+  // Always track active background jobs regardless of current table filter/page
+  const activeSummaryQuery = useQuery({
+    queryKey: ["storage-migrations-active-summary"],
+    queryFn: async () => {
+      const [running, queued] = await Promise.all([
+        api.listStorageMigrations({ page: 1, pageSize: 20, status: "running" }),
+        api.listStorageMigrations({ page: 1, pageSize: 20, status: "queued" }),
+      ]);
+      const byId = new Map<string, StorageMigrationJobDTO>();
+      for (const j of [...running.jobs, ...queued.jobs]) byId.set(j.id, j);
+      return Array.from(byId.values());
+    },
+    refetchInterval: (q) => {
+      const active = q.state.data ?? [];
+      return active.length > 0 ? 2000 : 15000;
+    },
+  });
+
+  const activeJobs = React.useMemo(() => activeSummaryQuery.data ?? [], [activeSummaryQuery.data]);
 
   const bucketsQuery = useQuery({
     queryKey: ["buckets-for-migrations"],
@@ -248,6 +270,18 @@ export function StorageMigrationsPanel({ isAdmin, pools }: StorageMigrationsPane
   const [itemsStatus, setItemsStatus] = React.useState("all");
   const [itemsSearch, setItemsSearch] = React.useState("");
 
+  const inspectJobLiveQuery = useQuery({
+    queryKey: ["storage-migration-detail", inspectJob?.id],
+    enabled: Boolean(inspectJob),
+    queryFn: () => api.getStorageMigration(inspectJob!.id),
+    refetchInterval: (q) => {
+      const st = q.state.data?.job.status ?? inspectJob?.status;
+      return st === "queued" || st === "running" ? 2000 : false;
+    },
+  });
+
+  const liveInspectJob = inspectJobLiveQuery.data?.job ?? inspectJob;
+
   const itemsQuery = useQuery({
     queryKey: ["storage-migration-items", inspectJob?.id, itemsPage, itemsPageSize, itemsStatus, itemsSearch],
     enabled: Boolean(inspectJob),
@@ -259,10 +293,16 @@ export function StorageMigrationsPanel({ isAdmin, pools }: StorageMigrationsPane
         status: itemsStatus,
         search: itemsSearch.trim() || undefined,
       }),
+    refetchInterval: () => {
+      const st = liveInspectJob?.status;
+      return st === "queued" || st === "running" ? 2000 : false;
+    },
   });
 
   const invalidate = () => {
     void queryClient.invalidateQueries({ queryKey: ["storage-migrations"] });
+    void queryClient.invalidateQueries({ queryKey: ["storage-migrations-active-summary"] });
+    void queryClient.invalidateQueries({ queryKey: ["storage-migration-detail"] });
     void queryClient.invalidateQueries({ queryKey: ["storage-migration-items"] });
     void queryClient.invalidateQueries({ queryKey: ["telegram-pools"] });
     void queryClient.invalidateQueries({ queryKey: ["overview"] });
@@ -469,6 +509,62 @@ export function StorageMigrationsPanel({ isAdmin, pools }: StorageMigrationsPane
         </div>
       </div>
 
+      {/* Live Background Activity Banner */}
+      {activeJobs.length > 0 && (
+        <Alert className="border-primary/30 bg-primary/5">
+          <Spinner className="size-4 text-primary" />
+          <AlertTitle className="flex flex-wrap items-center justify-between gap-2 text-xs font-medium">
+            <span>
+              {activeJobs.length} background migration job{activeJobs.length > 1 ? "s" : ""} running on the server —
+              safe to navigate away or close this tab
+            </span>
+            <Badge variant="secondary" className="font-mono text-[11px] tabular-nums">
+              {(() => {
+                const totB = activeJobs.reduce((s, j) => s + j.totalBytes, 0);
+                const procB = activeJobs.reduce((s, j) => s + j.processedBytes, 0);
+                if (totB > 0) return `${Math.min(99.9, (procB / totB) * 100).toFixed(1)}%`;
+                const avg = activeJobs.reduce((s, j) => s + j.progressPct, 0) / activeJobs.length;
+                return `${avg.toFixed(1)}%`;
+              })()}
+            </Badge>
+          </AlertTitle>
+          <AlertDescription className="mt-2 space-y-2 text-xs">
+            {activeJobs.slice(0, 3).map((aj) => (
+              <div key={aj.id} className="space-y-1 rounded-md border bg-background/70 p-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <Badge variant="outline" className="shrink-0 text-[10px]">
+                      {kindLabel(aj.kind)}
+                    </Badge>
+                    <span className="truncate font-mono text-xs font-medium">
+                      {aj.bucketName}
+                      {aj.prefix ? `/${aj.prefix}` : ""}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] tabular-nums">
+                    <span className="font-semibold text-foreground">{aj.progressPct.toFixed(1)}%</span>
+                    {aj.bytesPerSecond > 0 && (
+                      <span className="text-muted-foreground">{formatBytes(aj.bytesPerSecond)}/s</span>
+                    )}
+                    <span className="text-muted-foreground">
+                      {aj.etaSeconds !== null
+                        ? `ETA ${formatDurationSec(aj.etaSeconds)}${aj.estimatedCompletionAt ? ` (~${formatEtaClock(aj.estimatedCompletionAt)})` : ""}`
+                        : "Estimating ETA…"}
+                    </span>
+                  </div>
+                </div>
+                <Progress value={aj.progressPct} className="w-full" />
+                {aj.currentItemKey && (
+                  <div className="truncate font-mono text-[10px] text-muted-foreground" title={aj.currentItemKey}>
+                    Processing: {aj.currentItemKey}
+                  </div>
+                )}
+              </div>
+            ))}
+          </AlertDescription>
+        </Alert>
+      )}
+
       {jobs.length === 0 && !jobsQuery.isLoading ? (
         <Card>
           <CardContent className="py-10">
@@ -531,17 +627,55 @@ export function StorageMigrationsPanel({ isAdmin, pools }: StorageMigrationsPane
                         {job.gcDeletedMessages > 0 ? ` · GC -${job.gcDeletedMessages} msgs` : ""}
                       </div>
                     </TableCell>
-                    <TableCell>
+                    <TableCell className="min-w-[240px]">
                       <div className="space-y-1.5">
-                        <Progress value={job.progressPct} className="w-full" />
-                        <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] text-muted-foreground tabular-nums">
-                          <span>
-                            {job.processedObjects}/{job.totalObjects} objs ({job.progressPct}%)
+                        <div className="flex items-center justify-between gap-2 text-xs tabular-nums">
+                          <span className="font-mono font-semibold text-foreground">
+                            {job.progressPct.toFixed(1)}%
                           </span>
-                          <span>
+                          <span className="font-mono text-[11px] text-muted-foreground">
                             {formatBytes(job.processedBytes)} / {formatBytes(job.totalBytes)}
                           </span>
                         </div>
+                        <Progress value={job.progressPct} className="w-full" />
+                        <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground tabular-nums">
+                          <span>
+                            {job.processedObjects}/{job.totalObjects} objs
+                          </span>
+                          {isActive ? (
+                            <span className="inline-flex items-center gap-1.5 font-mono">
+                              {job.bytesPerSecond > 0 && (
+                                <span className="inline-flex items-center gap-0.5">
+                                  <GaugeIcon className="size-3" />
+                                  {formatBytes(job.bytesPerSecond)}/s
+                                </span>
+                              )}
+                              <span className="inline-flex items-center gap-0.5">
+                                <ClockIcon className="size-3" />
+                                {job.etaSeconds !== null
+                                  ? `ETA ${formatDurationSec(job.etaSeconds)}${job.estimatedCompletionAt ? ` (~${formatEtaClock(job.estimatedCompletionAt)})` : ""}`
+                                  : "Estimating…"}
+                              </span>
+                            </span>
+                          ) : job.status === "completed" || job.status === "completed_with_errors" ? (
+                            <span className="font-mono">
+                              Done in {formatDurationSec(job.elapsedSeconds)}
+                              {job.bytesPerSecond > 0 ? ` · ${formatBytes(job.bytesPerSecond)}/s` : ""}
+                            </span>
+                          ) : (
+                            <span className="font-mono">
+                              Elapsed {formatDurationSec(job.elapsedSeconds)}
+                            </span>
+                          )}
+                        </div>
+                        {isActive && job.currentItemKey && (
+                          <div
+                            className="max-w-[260px] truncate font-mono text-[10px] text-muted-foreground"
+                            title={job.currentItemKey}
+                          >
+                            Working on: {job.currentItemKey}
+                          </div>
+                        )}
                         {job.failedObjects > 0 && (
                           <div className="text-[11px] text-destructive">
                             {job.failedObjects} failed
@@ -1106,18 +1240,48 @@ export function StorageMigrationsPanel({ isAdmin, pools }: StorageMigrationsPane
           <DialogHeader>
             <DialogTitle className="flex flex-wrap items-center gap-2">
               <span>Migration Objects</span>
-              {inspectJob && (
+              {liveInspectJob && (
                 <Badge variant="outline" className="font-mono text-[11px]">
-                  {inspectJob.id}
+                  {liveInspectJob.id}
+                </Badge>
+              )}
+              {liveInspectJob && (
+                <Badge variant={statusBadgeVariant(liveInspectJob.status)} className="text-[11px] capitalize">
+                  {liveInspectJob.status.replaceAll("_", " ")}
                 </Badge>
               )}
             </DialogTitle>
             <DialogDescription>
-              {inspectJob
-                ? `${kindLabel(inspectJob.kind)} on ${inspectJob.bucketName}${inspectJob.prefix ? `/${inspectJob.prefix}` : ""} — ${inspectJob.migratedObjects} migrated, ${inspectJob.skippedObjects} skipped, ${inspectJob.failedObjects} failed`
+              {liveInspectJob
+                ? `${kindLabel(liveInspectJob.kind)} on ${liveInspectJob.bucketName}${liveInspectJob.prefix ? `/${liveInspectJob.prefix}` : ""} — ${liveInspectJob.migratedObjects} migrated, ${liveInspectJob.skippedObjects} skipped, ${liveInspectJob.failedObjects} failed`
                 : ""}
             </DialogDescription>
           </DialogHeader>
+
+          {liveInspectJob && (
+            <div className="space-y-1.5 rounded-lg border bg-muted/20 p-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2 tabular-nums">
+                <span className="font-mono font-semibold">
+                  {liveInspectJob.progressPct.toFixed(1)}% ({liveInspectJob.processedObjects}/{liveInspectJob.totalObjects} objs)
+                </span>
+                <span className="font-mono text-[11px] text-muted-foreground">
+                  {formatBytes(liveInspectJob.processedBytes)} / {formatBytes(liveInspectJob.totalBytes)}
+                  {liveInspectJob.bytesPerSecond > 0 ? ` · ${formatBytes(liveInspectJob.bytesPerSecond)}/s` : ""}
+                  {liveInspectJob.status === "running" || liveInspectJob.status === "queued"
+                    ? liveInspectJob.etaSeconds !== null
+                      ? ` · ETA ${formatDurationSec(liveInspectJob.etaSeconds)}${liveInspectJob.estimatedCompletionAt ? ` (~${formatEtaClock(liveInspectJob.estimatedCompletionAt)})` : ""}`
+                      : " · Estimating ETA…"
+                    : ` · Elapsed ${formatDurationSec(liveInspectJob.elapsedSeconds)}`}
+                </span>
+              </div>
+              <Progress value={liveInspectJob.progressPct} className="w-full" />
+              {liveInspectJob.currentItemKey && (
+                <div className="truncate font-mono text-[11px] text-muted-foreground" title={liveInspectJob.currentItemKey}>
+                  Currently processing: {liveInspectJob.currentItemKey}
+                </div>
+              )}
+            </div>
+          )}
 
           <div className="space-y-3 py-1">
             <div className="flex flex-wrap items-center gap-2">
@@ -1184,7 +1348,9 @@ export function StorageMigrationsPanel({ isAdmin, pools }: StorageMigrationsPane
                           )}
                         </TableCell>
                         <TableCell className="text-right font-mono text-xs tabular-nums">
-                          {formatBytes(it.sizeBytes)}
+                          {it.status === "running" && it.bytesMigrated > 0
+                            ? `${formatBytes(it.bytesMigrated)} / ${formatBytes(it.sizeBytes)}`
+                            : formatBytes(it.sizeBytes)}
                         </TableCell>
                         <TableCell className="text-right font-mono text-xs tabular-nums">
                           {it.sourceChunkCount} → {it.targetChunkCount}
