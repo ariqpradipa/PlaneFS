@@ -48,7 +48,7 @@ Optional Private LAN / Tailscale / WireGuard Protocol Gateways (PLANEFS_GATEWAY_
 4. **Verify health over your tunnel:**
    ```bash
    curl https://engine.your-domain.com/health
-   # {"ok":true,"version":"0.4.0","capabilities":{"mtproto_ready":true,"range_seek":true,"reed_solomon":true,"thumbnails":true,...}}
+   # {"ok":true,"version":"0.4.1","capabilities":{"mtproto_ready":true,"range_seek":true,"reed_solomon":true,"thumbnails":true,...}}
    ```
 
 5. **Attach inside PlaneFS Admin Console:**

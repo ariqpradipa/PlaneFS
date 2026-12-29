@@ -4,6 +4,25 @@ All notable changes to **PlaneFS** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-29
+
+### Added
+- **Pre-Built Static Native `telegram-bot-api` Release Binaries (Zero Docker / Zero Compiling on VPS):**
+  - GitHub Releases now bundle SHA-256 verified, 100% statically linked musl `planefs-telegram-bot-api-<tag>-linux-{x86_64,aarch64}.tar.gz` binaries (~15 MB, zero shared-library dependencies) with Actions Cache + permanent GitHub Release reuse so future releases skip recompilation unless upstream `tdlib/telegram-bot-api` changes.
+  - Updated `deploy/systemd/install.sh --local-bot-api` to download and atomically install `/usr/local/bin/telegram-bot-api` automatically on Debian/Ubuntu/Arch/Fedora/RHEL/openSUSE (zero Docker, zero Podman, zero local CMake compile), while retaining full Docker Compose `--profile local-bot-api` and Alpine/NixOS native support.
+- **Enterprise Multi-Bot & Multi-Channel Topology Routing:**
+  - Upgraded `InMemoryBotPoolCoordinator` and Cloudflare `BotCoordinatorDO` to smooth weighted least-load + weighted 1-minute request rate + `maxConcurrency` caps + full-pool round-robin / LRU rotation across any number of bots (`1..N`) with up to 6-bot failover per chunk.
+  - Switched primary & replica channel placement to uniform SHA-256 `chunkHash` distribution across all configured `primary` (`1..N`) and `replica` (`0..M`) channels — fixing hot-spotting on Primary #1 for small files and `rclone`/`aws` multipart parts — with automatic primary channel failover and cross-primary replica spillover when `0` dedicated replica channels exist.
+  - Added cross-bot failure-domain isolation (primary & replica copies prefer distinct bots), FloodWait-aware strict-bot read failover (never sends a `botFileId` to the wrong bot token), multi-manifest DR snapshot replication across all `manifest` channels (`1..K`) via active transport, and multi-bot GC deletion fallback.
+
+### Fixed
+- **Go S3 Clients (`rclone`, `aws-sdk-go`, `restic`, `minio-go`) `CompleteMultipartUpload` & Numeric XML Entities (`&#34;`, `&#39;`, `&#x22;`):** Added single-pass RFC XML 1.0 entity decoding across `parseS3Xml()` and defensive ETag normalization in `completeMultipartUpload()`, plus S3 XML XXE (`<!DOCTYPE`/`<!ENTITY`) hardening and prefixed namespace support (`removeNSPrefix: true`).
+- **Write-Only Backup Key Multipart `AbortMultipartUpload` & `ListParts`:** Allowed `"write"` OR `"delete"` on `AbortMultipartUpload` and `"list"` OR `"write"` on `ListParts` so ransomware-resistant backup keys (`["read", "write", "list"]` / `["write"]`) can cleanly abort or resume interrupted multipart uploads without holding object-delete permissions.
+- **Prefix-Sandboxed Batch `DeleteObjects`, Trailing-Slash Scopes & Atomic `UploadPart` Replacement:** Enforced per-key `authorizeBucket(..., objKey)` inside batch `DeleteObjects`, normalized trailing-slash key prefixes (`scratch/` → `scratch/*`), percent-encoded `CompleteMultipartUpload` `<Location>`, and delayed old part-chunk cleanup until replacement uploads succeed.
+
+### Changed
+- **CI/CD Toolchain Upgrade:** Upgraded GitHub Actions workflows to **Node.js 26 LTS** (`actions/checkout@v7`, `actions/setup-node@v7`, `actions/cache@v6`, `actions/upload-artifact@v7`, `actions/download-artifact@v8`, `actions/attest-build-provenance@v4`, `pnpm/action-setup@v6`, `softprops/action-gh-release@v3`, and `docker/*` v4/v6/v7).
+
 ## [0.4.0] - 2026-12-29
 
 ### Added
