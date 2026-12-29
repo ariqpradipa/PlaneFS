@@ -292,9 +292,9 @@ jobs:
           echo "sha=${UPSTREAM_SHA}" >> "$GITHUB_OUTPUT"
           echo "Upstream tdlib/telegram-bot-api commit: ${UPSTREAM_SHA}"
 
-      - name: Cache compiled static telegram-bot-api binary
+      - name: Restore cached static telegram-bot-api binary
         id: cache-tbapi
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/planefs-tbapi-cache
           key: telegram-bot-api-static-v1-${{ matrix.target_label }}-${{ steps.meta.outputs.sha }}
@@ -306,6 +306,8 @@ jobs:
           set -euo pipefail
           mkdir -p "${{ runner.temp }}/planefs-tbapi-cache"
           docker run --rm \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
             -v "${{ runner.temp }}/planefs-tbapi-cache:/cache-out" \
             alpine:3.21 sh -euxc '
               apk add --no-cache \
@@ -315,8 +317,6 @@ jobs:
                 https://github.com/tdlib/telegram-bot-api.git /src/telegram-bot-api
               mkdir -p /src/telegram-bot-api/build
               cd /src/telegram-bot-api/build
-              JOBS="$(nproc)"
-              if [ "$JOBS" -gt 3 ]; then JOBS=3; fi
               cmake -G Ninja \
                 -DCMAKE_BUILD_TYPE=Release \
                 -DCMAKE_INSTALL_PREFIX=/out \
@@ -325,20 +325,29 @@ jobs:
                 -DCMAKE_FIND_LIBRARY_SUFFIXES=".a" \
                 -DCMAKE_EXE_LINKER_FLAGS="-static" \
                 ..
-              cmake --build . --target install -j "${JOBS}"
+              cmake --build . --target install -j "$(nproc)"
               strip /out/bin/telegram-bot-api
               install -m 0755 /out/bin/telegram-bot-api /cache-out/telegram-bot-api
               cp /src/telegram-bot-api/LICENSE_1_0.txt /cache-out/LICENSE_1_0.txt
+              chown "${HOST_UID}:${HOST_GID}" /cache-out/telegram-bot-api /cache-out/LICENSE_1_0.txt
             '
+
+      - name: Save compiled static telegram-bot-api binary to cache
+        if: steps.cache-tbapi.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/planefs-tbapi-cache
+          key: telegram-bot-api-static-v1-${{ matrix.target_label }}-${{ steps.meta.outputs.sha }}
 
       - name: Smoke-test static binary natively on Ubuntu glibc host (zero Docker)
         shell: bash
         run: |
           set -euo pipefail
           BIN="${{ runner.temp }}/planefs-tbapi-cache/telegram-bot-api"
-          chmod 0755 "$BIN"
-          file "$BIN"
-          file "$BIN" | grep -qiE 'statically linked|static-pie linked'
+          test -x "$BIN" || chmod 0755 "$BIN"
+          FILE_OUT="$(file "$BIN")"
+          echo "$FILE_OUT"
+          grep -qiE 'statically linked|static-pie linked' <<< "$FILE_OUT"
           "$BIN" --version
           TMP_RUN="$(mktemp -d)"
           mkdir -p "$TMP_RUN/data" "$TMP_RUN/tmp"
@@ -355,7 +364,9 @@ jobs:
             fi
             sleep 0.25
           done
-          curl -fsS http://127.0.0.1:18082/ | grep -qi 'uptime'
+          STAT_OUT="$(curl -fsS http://127.0.0.1:18082/)"
+          echo "$STAT_OUT" | head -n 10
+          grep -qi 'uptime' <<< "$STAT_OUT"
           kill "$TBAPI_PID" 2>/dev/null || true
           wait "$TBAPI_PID" 2>/dev/null || true
 
