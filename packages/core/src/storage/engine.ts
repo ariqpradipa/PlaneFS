@@ -208,15 +208,77 @@ export class PlanefsStorageEngine {
   }
 
   /**
-   * Resolves the currently active Telegram transport, factoring in enabled Processor Nodes
-   * (`local-bot-api`, `vps`, `cloudflare-container`, `docker-sidecar`).
+   * Resolves the currently active Telegram transport, factoring in per-pool transport binding
+   * (`processorNodeId`: null/"auto" = global highest-priority healthy node; "direct" = always use
+   * public api.telegram.org 16 MiB transport for Cloudflare-direct reads; or a specific processor_nodes.id).
    */
-  async resolveActiveTransport(poolTransportMode?: string): Promise<{
+  async resolveActiveTransport(
+    poolTransportMode?: string,
+    processorNodeId?: string | null,
+  ): Promise<{
     transport: TelegramTransport;
     hasActiveNode: boolean;
+    resolvedNodeId: string | null;
   }> {
-    if (poolTransportMode === "memory" || this.defaultTransport instanceof MemoryTelegramTransport) {
-      return { transport: this.defaultTransport, hasActiveNode: false };
+    if (poolTransportMode === "memory") {
+      return { transport: this.defaultTransport, hasActiveNode: false, resolvedNodeId: null };
+    }
+
+    const normalizedBinding = processorNodeId?.trim() || null;
+
+    // Explicit direct Public Bot API binding (16 MiB Cloudflare-direct pool)
+    if (normalizedBinding === "direct" || poolTransportMode === "public_bot_api") {
+      if (this.defaultTransport instanceof MemoryTelegramTransport) {
+        return {
+          transport: this.defaultTransport.withMaxChunkBytes(
+            Math.min(this.defaultTransport.maxChunkBytes, PUBLIC_BOT_API_MAX_CHUNK_BYTES),
+          ),
+          hasActiveNode: false,
+          resolvedNodeId: "direct",
+        };
+      }
+      return {
+        transport: new BotApiTransport({
+          apiBaseUrl: "https://api.telegram.org",
+          isLocalBotApi: false,
+          maxChunkBytes: PUBLIC_BOT_API_MAX_CHUNK_BYTES,
+        }),
+        hasActiveNode: false,
+        resolvedNodeId: "direct",
+      };
+    }
+
+    // Explicit pin to a specific Processor Node (Local Bot API / VPS Engine / CF Container)
+    if (normalizedBinding && normalizedBinding !== "auto") {
+      const [pinned] = await this.db
+        .select()
+        .from(schema.processorNodes)
+        .where(and(eq(schema.processorNodes.id, normalizedBinding), eq(schema.processorNodes.enabled, true)))
+        .limit(1);
+      if (!pinned) {
+        throw new S3DomainError(
+          "ServiceUnavailable",
+          `Storage pool references processor node '${normalizedBinding}', which is missing or disabled.`,
+          503,
+        );
+      }
+      if (this.defaultTransport instanceof MemoryTelegramTransport) {
+        return {
+          transport: this.defaultTransport.withMaxChunkBytes(pinned.maxChunkBytes),
+          hasActiveNode: true,
+          resolvedNodeId: pinned.id,
+        };
+      }
+      return {
+        transport: await this.buildTransportForProcessorNode(pinned),
+        hasActiveNode: true,
+        resolvedNodeId: pinned.id,
+      };
+    }
+
+    // Auto mode: when running in memory-test mode, use defaultTransport directly
+    if (this.defaultTransport instanceof MemoryTelegramTransport) {
+      return { transport: this.defaultTransport, hasActiveNode: false, resolvedNodeId: null };
     }
 
     const nodes = await this.db
@@ -226,36 +288,38 @@ export class PlanefsStorageEngine {
       .orderBy(asc(schema.processorNodes.priority));
     const activeNode = nodes.find((n: any) => n.lastStatus !== "error") ?? nodes[0];
     if (!activeNode) {
-      return { transport: this.defaultTransport, hasActiveNode: false };
+      return { transport: this.defaultTransport, hasActiveNode: false, resolvedNodeId: null };
     }
 
-    if (activeNode.kind === "local-bot-api") {
-      return {
-        transport: new BotApiTransport({
-          apiBaseUrl: activeNode.baseUrl,
-          isLocalBotApi: true,
-          maxChunkBytes: activeNode.maxChunkBytes,
-          readLocalFile: this.readLocalTelegramFile,
-        }),
-        hasActiveNode: true,
-      };
+    return {
+      transport: await this.buildTransportForProcessorNode(activeNode),
+      hasActiveNode: true,
+      resolvedNodeId: activeNode.id,
+    };
+  }
+
+  private async buildTransportForProcessorNode(node: any): Promise<TelegramTransport> {
+    if (node.kind === "local-bot-api") {
+      return new BotApiTransport({
+        apiBaseUrl: node.baseUrl,
+        isLocalBotApi: true,
+        maxChunkBytes: node.maxChunkBytes,
+        readLocalFile: this.readLocalTelegramFile,
+      });
     }
 
     const masterKey = await this.getMasterKey();
-    const cfId = activeNode.encCfAccessId ? await decryptSecretString(masterKey, activeNode.encCfAccessId) : null;
-    const cfSec = activeNode.encCfAccessSecret
-      ? await decryptSecretString(masterKey, activeNode.encCfAccessSecret)
+    const cfId = node.encCfAccessId ? await decryptSecretString(masterKey, node.encCfAccessId) : null;
+    const cfSec = node.encCfAccessSecret
+      ? await decryptSecretString(masterKey, node.encCfAccessSecret)
       : null;
-    return {
-      transport: new RustEngineTransport({
-        baseUrl: activeNode.baseUrl,
-        getAuthToken: this.getEngineJwt,
-        cfAccessClientId: cfId,
-        cfAccessClientSecret: cfSec,
-        maxChunkBytes: activeNode.maxChunkBytes,
-      }),
-      hasActiveNode: true,
-    };
+    return new RustEngineTransport({
+      baseUrl: node.baseUrl,
+      getAuthToken: this.getEngineJwt,
+      cfAccessClientId: cfId,
+      cfAccessClientSecret: cfSec,
+      maxChunkBytes: node.maxChunkBytes,
+    });
   }
 
   /**
@@ -352,13 +416,93 @@ export class PlanefsStorageEngine {
     return { tenantId: `user:${bucket.ownerUserId}`, tkek };
   }
 
-  async resolvePoolContext(bucket: typeof schema.buckets.$inferSelect): Promise<{
+  async resolvePoolContextById(poolId: string): Promise<{
     pool: typeof schema.storagePools.$inferSelect;
     bots: DecryptedBot[];
     channels: StorageChannelInfo[];
     transport: TelegramTransport;
     effectiveChunkBytes: number;
+    hasActiveNode: boolean;
+    resolvedNodeId: string | null;
   }> {
+    const [pool] = await this.db
+      .select()
+      .from(schema.storagePools)
+      .where(eq(schema.storagePools.id, poolId))
+      .limit(1);
+    if (!pool) {
+      throw new S3DomainError("ServiceUnavailable", `Storage pool '${poolId}' not found.`, 503);
+    }
+    return await this.hydratePoolContext(pool);
+  }
+
+  private async hydratePoolContext(pool: typeof schema.storagePools.$inferSelect): Promise<{
+    pool: typeof schema.storagePools.$inferSelect;
+    bots: DecryptedBot[];
+    channels: StorageChannelInfo[];
+    transport: TelegramTransport;
+    effectiveChunkBytes: number;
+    hasActiveNode: boolean;
+    resolvedNodeId: string | null;
+  }> {
+    const masterKey = await this.getMasterKey();
+    const botRows = await this.db
+      .select()
+      .from(schema.telegramBots)
+      .where(and(eq(schema.telegramBots.poolId, pool.id), eq(schema.telegramBots.enabled, true)));
+
+    const bots: DecryptedBot[] = [];
+    for (const row of botRows) {
+      const token = await decryptSecretString(masterKey, row.encToken);
+      bots.push({
+        id: row.id,
+        poolId: row.poolId,
+        label: row.label,
+        username: row.username,
+        token,
+        weight: row.weight,
+        maxConcurrency: row.maxConcurrency,
+        floodWaitUntil: row.floodWaitUntil,
+      });
+    }
+
+    const channelRows = await this.db
+      .select()
+      .from(schema.telegramChannels)
+      .where(eq(schema.telegramChannels.poolId, pool.id));
+
+    const channels: StorageChannelInfo[] = channelRows.map((c: any) => ({
+      id: c.id,
+      poolId: c.poolId,
+      chatId: c.chatId,
+      title: c.title,
+      role: c.role as "primary" | "replica" | "manifest",
+    }));
+
+    const { transport, hasActiveNode, resolvedNodeId } = await this.resolveActiveTransport(
+      pool.transportMode,
+      pool.processorNodeId,
+    );
+    const effectiveChunkBytes = this.resolveEffectiveChunkBytes(pool.chunkSizeBytes, transport, hasActiveNode);
+
+    return { pool, bots, channels, transport, effectiveChunkBytes, hasActiveNode, resolvedNodeId };
+  }
+
+  async resolvePoolContext(
+    bucket: typeof schema.buckets.$inferSelect,
+    overridePoolId?: string | null,
+  ): Promise<{
+    pool: typeof schema.storagePools.$inferSelect;
+    bots: DecryptedBot[];
+    channels: StorageChannelInfo[];
+    transport: TelegramTransport;
+    effectiveChunkBytes: number;
+    hasActiveNode: boolean;
+    resolvedNodeId: string | null;
+  }> {
+    if (overridePoolId) {
+      return await this.resolvePoolContextById(overridePoolId);
+    }
     let pool: typeof schema.storagePools.$inferSelect | undefined;
     if (bucket.storagePoolId) {
       const rows = await this.db
@@ -456,45 +600,7 @@ export class PlanefsStorageEngine {
       );
     }
 
-    const masterKey = await this.getMasterKey();
-    const botRows = await this.db
-      .select()
-      .from(schema.telegramBots)
-      .where(and(eq(schema.telegramBots.poolId, pool.id), eq(schema.telegramBots.enabled, true)));
-
-    const bots: DecryptedBot[] = [];
-    for (const row of botRows) {
-      const token = await decryptSecretString(masterKey, row.encToken);
-      bots.push({
-        id: row.id,
-        poolId: row.poolId,
-        label: row.label,
-        username: row.username,
-        token,
-        weight: row.weight,
-        maxConcurrency: row.maxConcurrency,
-        floodWaitUntil: row.floodWaitUntil,
-      });
-    }
-
-    const channelRows = await this.db
-      .select()
-      .from(schema.telegramChannels)
-      .where(eq(schema.telegramChannels.poolId, pool.id));
-
-    const channels: StorageChannelInfo[] = channelRows.map((c: any) => ({
-      id: c.id,
-      poolId: c.poolId,
-      chatId: c.chatId,
-      title: c.title,
-      role: c.role as "primary" | "replica" | "manifest",
-    }));
-
-    // Check if an enabled healthy external/container/local-bot-api Processor Node is configured
-    const { transport, hasActiveNode } = await this.resolveActiveTransport(pool.transportMode);
-    const effectiveChunkBytes = this.resolveEffectiveChunkBytes(pool.chunkSizeBytes, transport, hasActiveNode);
-
-    return { pool, bots, channels, transport, effectiveChunkBytes };
+    return await this.hydratePoolContext(pool);
   }
 
   async getTenantQuotaUsage(
@@ -576,6 +682,8 @@ export class PlanefsStorageEngine {
     tenantId: string;
     tenantKek: Uint8Array;
     disableDedup?: boolean;
+    overridePoolId?: string | null;
+    overrideReplicationFactor?: number | null;
   }): Promise<{
     chunkHash: string;
     plaintextSize: number;
@@ -586,6 +694,12 @@ export class PlanefsStorageEngine {
   }> {
     const encrypt = params.bucket.encryptionEnabled;
     const dedup = Boolean(params.bucket.dedupEnabled) && !params.disableDedup;
+    const targetCtx = await this.resolvePoolContext(params.bucket, params.overridePoolId);
+    const targetChannelIds = new Set(targetCtx.channels.map((c) => c.id));
+    const effectiveReplicationFactor = Math.max(
+      1,
+      params.overrideReplicationFactor ?? params.bucket.replicationFactor,
+    );
 
     // Content-addressed chunk hash (tenant+bucket-scoped HMAC when dedup enabled so PFENC1 bucketId AAD
     // stays isolated per bucket, else random-salted unique hash)
@@ -609,19 +723,20 @@ export class PlanefsStorageEngine {
         aadChunkIndex = 0;
       }
 
-      // Reuse ONLY when the chunk row is live AND has >= 1 physical Telegram replica (guards against orphans!)
+      // Reuse ONLY when the chunk row is live AND has >= 1 physical Telegram replica IN THE TARGET POOL
+      // (prevents cross-pool migration from reusing a source-pool replica instead of moving bytes to targetPool!).
       const [existing] = await this.db
         .select()
         .from(schema.chunks)
         .where(eq(schema.chunks.chunkHash, chunkHash))
         .limit(1);
       if (existing && existing.status !== "deleted") {
-        const [replica] = await this.db
-          .select({ id: schema.chunkReplicas.id })
+        const replicas = await this.db
+          .select({ id: schema.chunkReplicas.id, channelId: schema.chunkReplicas.channelId })
           .from(schema.chunkReplicas)
-          .where(eq(schema.chunkReplicas.chunkHash, chunkHash))
-          .limit(1);
-        if (replica) {
+          .where(eq(schema.chunkReplicas.chunkHash, chunkHash));
+        const hasTargetPoolReplica = replicas.some((r: any) => targetChannelIds.has(r.channelId));
+        if (hasTargetPoolReplica && replicas.length >= Math.min(effectiveReplicationFactor, targetCtx.channels.length)) {
           await this.db
             .update(schema.chunks)
             .set({
@@ -638,6 +753,19 @@ export class PlanefsStorageEngine {
             chunkDek: effectiveChunkDek,
             chunkSalt: effectiveChunkSalt,
           };
+        }
+        // If an existing dedup chunk lives ONLY in another pool (during cross-pool migration),
+        // generate a distinct hash so the target pool gets an independent ref-counted chunk row
+        // and the old source-pool chunk can drop to refCount=0 and be cleanly GC-deleted!
+        if (!hasTargetPoolReplica) {
+          chunkHash = await sha256Hex(`${params.bucket.id}:${targetCtx.pool.id}:${tenantHash}:${randomHex(8)}`);
+          if (encrypt) {
+            effectiveDekBytes = await hmacSha256Bytes(params.tenantKek, `pfenc1-dedup-dek:v1:${chunkHash}`);
+            effectiveChunkDek = await wrapKeyBytes(params.tenantKek, effectiveDekBytes, 1);
+            effectiveChunkSalt = `dedup:${chunkHash}`;
+            aadObjectId = effectiveChunkSalt;
+            aadChunkIndex = 0;
+          }
         }
       }
     } else {
@@ -664,7 +792,7 @@ export class PlanefsStorageEngine {
       payloadToStore = params.plaintext;
     }
 
-    const { bots, channels, transport } = await this.resolvePoolContext(params.bucket);
+    const { bots, channels, transport } = targetCtx;
     if (bots.length === 0) {
       throw new S3DomainError("ServiceUnavailable", "No enabled Telegram bots configured in storage pool", 503);
     }
@@ -776,7 +904,7 @@ export class PlanefsStorageEngine {
     //    cross-channel + cross-bot redundancy!
     const desiredTotalCopies = Math.max(
       1,
-      Math.min(params.bucket.replicationFactor, primaryChannels.length + replicaChannels.length),
+      Math.min(effectiveReplicationFactor, primaryChannels.length + replicaChannels.length),
     );
     const neededReplicas = desiredTotalCopies - 1;
     if (neededReplicas > 0) {
@@ -915,7 +1043,7 @@ export class PlanefsStorageEngine {
       }
     }
 
-    // L3 Authoritative Telegram Storage (with replica failover!)
+    // L3 Authoritative Telegram Storage (with mixed-pool & replica failover!)
     if (!ciphertext) {
       const replicas = await this.db
         .select()
@@ -925,28 +1053,71 @@ export class PlanefsStorageEngine {
         throw new S3DomainError("InternalError", `No Telegram replica found for chunk ${params.chunk.chunkHash}`, 500);
       }
 
-      const { bots, channels, transport } = await this.resolvePoolContext(params.bucket);
-      const chanMap = new Map(channels.map((c) => [c.id, c]));
-      const botMap = new Map(bots.map((b) => [b.id, b]));
+      const defaultCtx = await this.resolvePoolContext(params.bucket);
+      const poolCtxCache = new Map<string, Awaited<ReturnType<PlanefsStorageEngine["resolvePoolContext"]>>>();
+      poolCtxCache.set(defaultCtx.pool.id, defaultCtx);
+
+      // Build channel -> pool context lookup, lazily resolving any foreign pools (zero-downtime mixed-pool reads!)
+      const chanToPoolId = new Map<string, string>();
+      for (const ch of defaultCtx.channels) chanToPoolId.set(ch.id, defaultCtx.pool.id);
+
+      const missingChannelIds: string[] = Array.from(
+        new Set<string>(replicas.map((r: any) => String(r.channelId)).filter((cid: string) => !chanToPoolId.has(cid))),
+      );
+      if (missingChannelIds.length > 0) {
+        const extraChannels = await this.db
+          .select()
+          .from(schema.telegramChannels)
+          .where(inArray(schema.telegramChannels.id, missingChannelIds));
+        const extraPoolIds: string[] = Array.from(new Set<string>(extraChannels.map((c: any) => String(c.poolId))));
+        for (const pid of extraPoolIds) {
+          if (!poolCtxCache.has(pid)) {
+            try {
+              const ctx = await this.resolvePoolContextById(pid);
+              poolCtxCache.set(pid, ctx);
+              for (const ch of ctx.channels) chanToPoolId.set(ch.id, pid);
+            } catch {
+              // Ignore unavailable foreign pool so healthy replicas in other pools still succeed
+            }
+          }
+        }
+      }
+
+      const resolveReplicaRuntime = (rep: (typeof replicas)[number]) => {
+        const pid = chanToPoolId.get(rep.channelId);
+        if (!pid) return null;
+        const ctx = poolCtxCache.get(pid);
+        if (!ctx) return null;
+        const channel = ctx.channels.find((c) => c.id === rep.channelId);
+        if (!channel) return null;
+        return { ctx, channel };
+      };
+
       const nowMs = Date.now();
 
-      // Prioritize replicas whose uploader bot is enabled and NOT currently in FloodWait.
+      // Prioritize replicas whose pool is resolved and uploader bot is enabled and NOT currently in FloodWait.
       // On Bot API (!supportsCrossBotRead), Telegram strictly scopes file_id to the uploading bot,
       // so trying healthy replicas first avoids wasted calls and guarantees clean cross-bot failover!
       const replicaPriority = (rep: (typeof replicas)[number]) => {
-        if (transport.supportsCrossBotRead) return 0;
-        const uploader = botMap.get(rep.uploaderBotId);
+        const rt = resolveReplicaRuntime(rep);
+        if (!rt) return 3;
+        if (rt.ctx.transport.supportsCrossBotRead) return 0;
+        const uploader = rt.ctx.bots.find((b) => b.id === rep.uploaderBotId);
         if (!uploader) return 2;
         const fw = Math.max(uploader.floodWaitUntil ?? 0, this.coordinator.getBotStats(uploader.id).floodWaitUntil ?? 0);
         return fw <= nowMs ? 0 : 1;
       };
       const orderedReplicas = [...replicas].sort((a, b) => replicaPriority(a) - replicaPriority(b));
 
-      const acquireBotForReplica = async (rep: (typeof replicas)[number]): Promise<BotLease | null> => {
-        if (transport.supportsCrossBotRead) {
-          return await this.coordinator.acquireBot(bots);
+      const acquireBotForReplica = async (
+        rep: (typeof replicas)[number],
+        ctx: Awaited<ReturnType<PlanefsStorageEngine["resolvePoolContext"]>>,
+      ): Promise<BotLease | null> => {
+        if (ctx.transport.supportsCrossBotRead) {
+          if (ctx.bots.length === 0) return null;
+          return await this.coordinator.acquireBot(ctx.bots);
         }
-        const uploader = botMap.get(rep.uploaderBotId);
+        const uploader = ctx.bots.find((b) => b.id === rep.uploaderBotId);
         if (!uploader) {
           return null;
         }
@@ -959,13 +1130,12 @@ export class PlanefsStorageEngine {
       // Partial-frame seek fast path for range-capable transports (Rust planefs-engine / MTProto):
       // downloads ONLY the 32-byte PFENC1 header + exact encrypted 64 KiB frames instead of the whole chunk!
       const sliceLen = params.sliceEndInclusive - params.sliceStart + 1;
-      const canPartialSeek =
-        transport.supportsRangeSeek &&
+      const canPartialSeekChunk =
         params.chunk.cipherSpec === "PFENC1-AES256GCM" &&
         params.chunk.plaintextSize > 256 * 1024 &&
         sliceLen * 2 <= params.chunk.plaintextSize;
 
-      if (canPartialSeek) {
+      if (canPartialSeekChunk) {
         const frameSize = params.chunk.frameSize || PFENC1_FRAME_SIZE;
         const seekPlan = planPfenc1CipherRange(
           params.sliceStart,
@@ -974,11 +1144,11 @@ export class PlanefsStorageEngine {
           frameSize,
         );
         for (const rep of orderedReplicas) {
-          const channel = chanMap.get(rep.channelId);
-          if (!channel) continue;
+          const rt = resolveReplicaRuntime(rep);
+          if (!rt || !rt.ctx.transport.supportsRangeSeek) continue;
           let lease: BotLease | null;
           try {
-            lease = await acquireBotForReplica(rep);
+            lease = await acquireBotForReplica(rep, rt.ctx);
           } catch (err) {
             lastErr = err;
             continue;
@@ -986,16 +1156,16 @@ export class PlanefsStorageEngine {
           if (!lease) continue;
           try {
             const [header32, partialFrames] = await Promise.all([
-              transport.downloadChunk({
+              rt.ctx.transport.downloadChunk({
                 bot: lease.bot,
-                channel,
+                channel: rt.channel,
                 messageId: rep.messageId,
                 botFileId: rep.botFileId,
                 byteRange: { start: 0, endInclusive: 31 },
               }),
-              transport.downloadChunk({
+              rt.ctx.transport.downloadChunk({
                 bot: lease.bot,
-                channel,
+                channel: rt.channel,
                 messageId: rep.messageId,
                 botFileId: rep.botFileId,
                 byteRange: { start: seekPlan.cipherStart, endInclusive: seekPlan.cipherEnd },
@@ -1034,20 +1204,20 @@ export class PlanefsStorageEngine {
       }
 
       for (const rep of orderedReplicas) {
-        const channel = chanMap.get(rep.channelId);
-        if (!channel) continue;
+        const rt = resolveReplicaRuntime(rep);
+        if (!rt) continue;
         let lease: BotLease | null;
         try {
-          lease = await acquireBotForReplica(rep);
+          lease = await acquireBotForReplica(rep, rt.ctx);
         } catch (err) {
           lastErr = err;
           continue;
         }
         if (!lease) continue;
         try {
-          ciphertext = await transport.downloadChunk({
+          ciphertext = await rt.ctx.transport.downloadChunk({
             bot: lease.bot,
-            channel,
+            channel: rt.channel,
             messageId: rep.messageId,
             botFileId: rep.botFileId,
             cachedFilePath: rep.cachedFilePath,
@@ -1190,6 +1360,295 @@ export class PlanefsStorageEngine {
         set: { lastAccessedAt: now, pinned },
       });
     return true;
+  }
+
+  /**
+   * Public helper used by the Storage Migration Engine to upload a freshly sharded chunk
+   * into an explicit target storage pool with optional replication override.
+   */
+  async uploadChunkForMigration(params: {
+    bucket: typeof schema.buckets.$inferSelect;
+    objectId: string;
+    chunkIndex: number;
+    plaintext: Uint8Array;
+    dekBytes: Uint8Array;
+    tenantId: string;
+    tenantKek: Uint8Array;
+    targetPoolId: string;
+    targetReplicationFactor: number;
+    disableDedup?: boolean;
+  }) {
+    return await this.uploadSingleChunkToTelegram({
+      bucket: params.bucket,
+      objectId: params.objectId,
+      chunkIndex: params.chunkIndex,
+      plaintext: params.plaintext,
+      dekBytes: params.dekBytes,
+      tenantId: params.tenantId,
+      tenantKek: params.tenantKek,
+      disableDedup: params.disableDedup,
+      overridePoolId: params.targetPoolId,
+      overrideReplicationFactor: params.targetReplicationFactor,
+    });
+  }
+
+  /**
+   * Public helper for Storage Migration Engine & rollback cleanup to decrement chunk reference counts
+   * and mark zero-ref chunks `pending_gc` for deferred/immediate Telegram `deleteMessage` cleanup.
+   */
+  async releaseChunkReferences(chunkHashes: string[]): Promise<void> {
+    await this.decrementChunkRefs(chunkHashes);
+  }
+
+  /**
+   * Downloads raw stored ciphertext (without decrypting) from any healthy replica of `chunkHash`
+   * using each replica channel's own pool transport. Used by `replicate_repair` to heal missing replicas.
+   */
+  async downloadRawChunkCiphertext(chunkHash: string): Promise<{
+    ciphertext: Uint8Array;
+    sourceReplicaId: string;
+    sourcePoolId: string;
+  }> {
+    const replicas = await this.db
+      .select()
+      .from(schema.chunkReplicas)
+      .where(eq(schema.chunkReplicas.chunkHash, chunkHash));
+    if (replicas.length === 0) {
+      throw new S3DomainError("InternalError", `No Telegram replica found for chunk ${chunkHash}`, 500);
+    }
+
+    const channelIds: string[] = Array.from(new Set<string>(replicas.map((r: any) => String(r.channelId))));
+    const channelRows = await this.db
+      .select()
+      .from(schema.telegramChannels)
+      .where(inArray(schema.telegramChannels.id, channelIds));
+    const chanPoolMap = new Map<string, string>(channelRows.map((c: any) => [c.id, c.poolId]));
+    const poolCtxCache = new Map<string, Awaited<ReturnType<PlanefsStorageEngine["resolvePoolContextById"]>>>();
+
+    let lastErr: unknown;
+    for (const rep of replicas) {
+      const poolId = chanPoolMap.get(rep.channelId);
+      if (!poolId) continue;
+      let ctx = poolCtxCache.get(poolId);
+      if (!ctx) {
+        try {
+          ctx = await this.resolvePoolContextById(poolId);
+          poolCtxCache.set(poolId, ctx);
+        } catch (err) {
+          lastErr = err;
+          continue;
+        }
+      }
+      const channel = ctx.channels.find((c) => c.id === rep.channelId);
+      if (!channel) continue;
+
+      let lease: BotLease | null = null;
+      try {
+        if (ctx.transport.supportsCrossBotRead) {
+          if (ctx.bots.length === 0) continue;
+          lease = await this.coordinator.acquireBot(ctx.bots);
+        } else {
+          const uploader = ctx.bots.find((b) => b.id === rep.uploaderBotId);
+          if (!uploader) continue;
+          lease = await this.coordinator.acquireBot([uploader], uploader.id);
+        }
+      } catch (err) {
+        lastErr = err;
+        continue;
+      }
+
+      try {
+        const ciphertext = await ctx.transport.downloadChunk({
+          bot: lease.bot,
+          channel,
+          messageId: rep.messageId,
+          botFileId: rep.botFileId,
+          cachedFilePath: rep.cachedFilePath,
+          filePathExpiresAt: rep.filePathExpiresAt,
+          onFilePathRefreshed: async (fp, exp) => {
+            await this.db
+              .update(schema.chunkReplicas)
+              .set({ cachedFilePath: fp, filePathExpiresAt: exp })
+              .where(eq(schema.chunkReplicas.id, rep.id));
+          },
+        });
+        lease.release(ciphertext.length);
+        return { ciphertext, sourceReplicaId: rep.id, sourcePoolId: poolId };
+      } catch (err) {
+        lease.release(0);
+        lastErr = err;
+        if (err instanceof TelegramFloodWaitError) {
+          await lease.reportFloodWait(err.retryAfterSeconds);
+        }
+      }
+    }
+    throw lastErr ?? new S3DomainError("InternalError", `Failed to read raw ciphertext for chunk ${chunkHash}`, 500);
+  }
+
+  /**
+   * Uploads an additional ciphertext replica for an existing chunk into a distinct channel & bot
+   * within `targetPoolId`. Returns the new `chunk_replicas` ID.
+   */
+  async addChunkReplicaInPool(params: {
+    chunkHash: string;
+    ciphertext: Uint8Array;
+    targetPoolId: string;
+    existingChannelIds: Set<string>;
+    existingBotIds: Set<string>;
+  }): Promise<{ replicaId: string; channelId: string; botId: string; messageId: number }> {
+    const ctx = await this.resolvePoolContextById(params.targetPoolId);
+    if (ctx.bots.length === 0) {
+      throw new S3DomainError("ServiceUnavailable", `No enabled Telegram bots in pool '${params.targetPoolId}'`, 503);
+    }
+
+    const replicaChannels = ctx.channels.filter((c) => c.role === "replica" && !params.existingChannelIds.has(c.id));
+    const primaryChannels = ctx.channels.filter((c) => c.role === "primary" && !params.existingChannelIds.has(c.id));
+    const candidates = [...replicaChannels, ...primaryChannels];
+    if (candidates.length === 0) {
+      throw new S3DomainError(
+        "PreconditionFailed",
+        `Pool '${ctx.pool.name}' has no unused primary/replica channel left for an additional replica`,
+        412,
+      );
+    }
+
+    const preferredBots = ctx.bots.filter((b) => !params.existingBotIds.has(b.id));
+    const botPool = preferredBots.length > 0 ? preferredBots : ctx.bots;
+    let lastErr: unknown;
+
+    for (const channel of candidates) {
+      const triedBots = new Set<string>();
+      const maxAttempts = Math.min(6, Math.max(1, ctx.bots.length));
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        const untriedPref = botPool.filter((b) => !triedBots.has(b.id));
+        const untriedAny = ctx.bots.filter((b) => !triedBots.has(b.id));
+        const choice = untriedPref.length > 0 ? untriedPref : untriedAny;
+        if (choice.length === 0) break;
+
+        let lease: BotLease;
+        try {
+          lease = await this.coordinator.acquireBot(choice);
+        } catch (err) {
+          lastErr = err;
+          if (choice !== untriedAny && untriedAny.length > 0) {
+            for (const b of choice) triedBots.add(b.id);
+            continue;
+          }
+          break;
+        }
+        triedBots.add(lease.bot.id);
+        try {
+          const receipt = await ctx.transport.uploadChunk({
+            bot: lease.bot,
+            channel,
+            data: params.ciphertext,
+            obfuscatedFilename: `${randomHex(16)}.bin`,
+          });
+          lease.release(params.ciphertext.length);
+
+          const replicaId = `rep_${randomHex(10)}`;
+          const now = Date.now();
+          await this.db.insert(schema.chunkReplicas).values({
+            id: replicaId,
+            chunkHash: params.chunkHash,
+            channelId: channel.id,
+            messageId: receipt.messageId,
+            uploaderBotId: receipt.botId,
+            botFileId: receipt.botFileId,
+            fileUniqueId: receipt.fileUniqueId,
+            dcId: receipt.dcId ?? null,
+            cachedFilePath: receipt.cachedFilePath ?? null,
+            filePathExpiresAt: receipt.filePathExpiresAt ?? null,
+            createdAt: now,
+          });
+          await this.db
+            .update(schema.telegramChannels)
+            .set({
+              chunkCount: sql`${schema.telegramChannels.chunkCount} + 1`,
+              storedBytes: sql`${schema.telegramChannels.storedBytes} + ${params.ciphertext.length}`,
+            })
+            .where(eq(schema.telegramChannels.id, channel.id));
+          await this.db
+            .update(schema.telegramBots)
+            .set({
+              totalBytesTransferred: sql`${schema.telegramBots.totalBytesTransferred} + ${params.ciphertext.length}`,
+              lastHealthStatus: "healthy",
+            })
+            .where(eq(schema.telegramBots.id, receipt.botId));
+
+          return { replicaId, channelId: channel.id, botId: receipt.botId, messageId: receipt.messageId };
+        } catch (err) {
+          lease.release(0);
+          lastErr = err;
+          if (err instanceof TelegramFloodWaitError) {
+            await lease.reportFloodWait(err.retryAfterSeconds);
+            continue;
+          }
+        }
+      }
+    }
+    throw lastErr ?? new Error("Failed to write additional chunk replica");
+  }
+
+  /**
+   * Safely removes a single excess replica of a chunk (deleting the Telegram message via that
+   * channel's pool transport and removing the `chunk_replicas` row). Never deletes the final replica!
+   */
+  async pruneSingleChunkReplica(replicaId: string): Promise<{ deletedMessage: boolean }> {
+    const [rep] = await this.db
+      .select()
+      .from(schema.chunkReplicas)
+      .where(eq(schema.chunkReplicas.id, replicaId))
+      .limit(1);
+    if (!rep) return { deletedMessage: false };
+
+    const allReplicas = await this.db
+      .select({ id: schema.chunkReplicas.id })
+      .from(schema.chunkReplicas)
+      .where(eq(schema.chunkReplicas.chunkHash, rep.chunkHash));
+    if (allReplicas.length <= 1) {
+      throw new S3DomainError("PreconditionFailed", "Refusing to prune the last remaining replica of a chunk", 412);
+    }
+
+    const [channelRow] = await this.db
+      .select()
+      .from(schema.telegramChannels)
+      .where(eq(schema.telegramChannels.id, rep.channelId))
+      .limit(1);
+
+    let deletedMessage = false;
+    if (channelRow) {
+      try {
+        const ctx = await this.resolvePoolContextById(channelRow.poolId);
+        const channel: StorageChannelInfo = {
+          id: channelRow.id,
+          poolId: channelRow.poolId,
+          chatId: channelRow.chatId,
+          title: channelRow.title,
+          role: channelRow.role as any,
+        };
+        const primaryBot = ctx.bots.find((b) => b.id === rep.uploaderBotId);
+        const candidates = primaryBot
+          ? [primaryBot, ...ctx.bots.filter((b) => b.id !== rep.uploaderBotId)]
+          : ctx.bots;
+        for (const bot of candidates.slice(0, 3)) {
+          try {
+            const ok = await ctx.transport.deleteMessage({ bot, channel, messageId: rep.messageId });
+            if (ok) {
+              deletedMessage = true;
+              break;
+            }
+          } catch {
+            // Try fallback admin bot
+          }
+        }
+      } catch {
+        // Best-effort message delete before removing replica metadata
+      }
+    }
+
+    await this.db.delete(schema.chunkReplicas).where(eq(schema.chunkReplicas.id, replicaId));
+    return { deletedMessage };
   }
 
   private async decrementChunkRefs(chunkHashes: string[]): Promise<void> {
@@ -3605,7 +4064,18 @@ export class PlanefsStorageEngine {
       channelRows.map((c: any) => [c.id, { id: c.id, poolId: c.poolId, chatId: c.chatId, title: c.title, role: c.role }]),
     );
 
-    const { transport: activeTransport } = await this.resolveActiveTransport();
+    const poolRows = await this.db.select().from(schema.storagePools);
+    const poolMap = new Map<string, any>(poolRows.map((p: any) => [p.id, p]));
+    const transportByPool = new Map<string, TelegramTransport>();
+    const getPoolTransport = async (poolId: string): Promise<TelegramTransport> => {
+      const cached = transportByPool.get(poolId);
+      if (cached) return cached;
+      const pool = poolMap.get(poolId);
+      const { transport } = await this.resolveActiveTransport(pool?.transportMode, pool?.processorNodeId);
+      transportByPool.set(poolId, transport);
+      return transport;
+    };
+
     const enabledBotsByPool = new Map<string, DecryptedBot[]>();
     for (const b of botRows) {
       if (!b.enabled) continue;
@@ -3631,9 +4101,15 @@ export class PlanefsStorageEngine {
         const primaryBot = botMap.get(rep.uploaderBotId);
         const poolFallbacks = (enabledBotsByPool.get(channel.poolId) ?? []).filter((b) => b.id !== rep.uploaderBotId);
         const deleteCandidates = primaryBot ? [primaryBot, ...poolFallbacks] : poolFallbacks;
+        let poolTransport: TelegramTransport;
+        try {
+          poolTransport = await getPoolTransport(channel.poolId);
+        } catch {
+          continue;
+        }
         for (const bot of deleteCandidates.slice(0, 3)) {
           try {
-            const ok = await activeTransport.deleteMessage({ bot, channel, messageId: rep.messageId });
+            const ok = await poolTransport.deleteMessage({ bot, channel, messageId: rep.messageId });
             if (ok) {
               deletedMessages++;
               break;
@@ -3899,7 +4375,7 @@ export class PlanefsStorageEngine {
       }
 
       const pool = poolMap.get(channelRow.poolId);
-      const { transport } = await this.resolveActiveTransport(pool?.transportMode);
+      const { transport } = await this.resolveActiveTransport(pool?.transportMode, pool?.processorNodeId);
       const channelInfo: StorageChannelInfo = {
         id: channelRow.id,
         poolId: channelRow.poolId,

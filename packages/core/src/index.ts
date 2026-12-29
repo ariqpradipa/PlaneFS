@@ -25,6 +25,7 @@ export * from "./s3/router.js";
 export * from "./s3/sigv4.js";
 export * from "./s3/xml.js";
 export * from "./storage/engine.js";
+export * from "./storage/migrations.js";
 export * from "./telegram/bot-api.js";
 export * from "./telegram/engine-client.js";
 export * from "./telegram/mock-transport.js";

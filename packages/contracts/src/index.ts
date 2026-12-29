@@ -80,16 +80,42 @@ export const addTelegramChannelSchema = z.object({
   role: z.enum(["primary", "replica", "manifest"]).default("primary"),
 });
 
-export const updateStoragePoolSchema = z.object({
-  name: z.string().min(1).max(120).optional(),
-  /** 0 = Auto (follows transport limit: 16 MiB public Bot API / 64 MiB Local Bot API), or explicit bytes (1 MiB – 512 MiB) */
+export const createStoragePoolSchema = z.object({
+  name: z.string().trim().min(1).max(120),
+  scope: z.enum(["system", "organization"]).default("system"),
+  organizationId: z.string().min(1).optional().nullable(),
+  transportMode: z
+    .enum(["bot_api", "public_bot_api", "local_bot_api", "mtproto_engine", "memory"])
+    .default("bot_api"),
+  /** null/"auto" = inherit highest-priority healthy processor node; "direct" = always use api.telegram.org (16 MiB Cloudflare-direct); or a specific processor_nodes.id */
+  processorNodeId: z.string().trim().min(1).max(120).nullable().optional(),
   chunkSizeBytes: z
     .number()
     .int()
-    .refine((v) => v === 0 || (v >= 1024 * 1024 && v <= 512 * 1024 * 1024), {
-      message: "chunkSizeBytes must be 0 (auto) or between 1 MiB and 512 MiB",
+    .refine((v) => v === 0 || (v >= 64 * 1024 && v <= 512 * 1024 * 1024), {
+      message: "chunkSizeBytes must be 0 (auto) or between 64 KiB and 512 MiB",
+    })
+    .default(0),
+  isDefault: z.boolean().default(false),
+});
+export type CreateStoragePoolInput = z.infer<typeof createStoragePoolSchema>;
+
+export const updateStoragePoolSchema = z.object({
+  name: z.string().min(1).max(120).optional(),
+  transportMode: z
+    .enum(["bot_api", "public_bot_api", "local_bot_api", "mtproto_engine", "memory"])
+    .optional(),
+  /** null or "auto" = global active node; "direct" = Public Bot API (api.telegram.org, 16 MiB); or a specific processor_nodes.id */
+  processorNodeId: z.string().trim().min(1).max(120).nullable().optional(),
+  /** 0 = Auto (follows transport limit: 16 MiB public Bot API / 64 MiB Local Bot API), or explicit bytes (64 KiB – 512 MiB) */
+  chunkSizeBytes: z
+    .number()
+    .int()
+    .refine((v) => v === 0 || (v >= 64 * 1024 && v <= 512 * 1024 * 1024), {
+      message: "chunkSizeBytes must be 0 (auto) or between 64 KiB and 512 MiB",
     })
     .optional(),
+  isDefault: z.boolean().optional(),
 });
 
 export const addProcessorNodeSchema = z.object({
@@ -761,4 +787,160 @@ export interface GatewaySyncBundleDTO {
       chapCredentials: GatewaySyncIscsiChapDTO[];
     }
   >;
+}
+
+// ============================================================================
+// Built-In Storage Migrations, Re-Chunking, Replication Repair & Scrub Contracts
+// ============================================================================
+
+export const storageMigrationKindSchema = z.enum([
+  "rechunk",
+  "pool_migrate",
+  "replicate_repair",
+  "verify_scrub",
+]);
+export type StorageMigrationKind = z.infer<typeof storageMigrationKindSchema>;
+
+export const storageMigrationStatusSchema = z.enum([
+  "queued",
+  "running",
+  "paused",
+  "completed",
+  "completed_with_errors",
+  "cancelled",
+  "failed",
+]);
+export type StorageMigrationStatus = z.infer<typeof storageMigrationStatusSchema>;
+
+export const storageMigrationItemStatusSchema = z.enum([
+  "pending",
+  "running",
+  "completed",
+  "skipped",
+  "failed",
+]);
+export type StorageMigrationItemStatus = z.infer<typeof storageMigrationItemStatusSchema>;
+
+export const storageMigrationGcModeSchema = z.enum(["deferred", "immediate"]);
+export type StorageMigrationGcMode = z.infer<typeof storageMigrationGcModeSchema>;
+
+export const createStorageMigrationSchema = z.object({
+  kind: storageMigrationKindSchema,
+  bucket: z.string().trim().min(1).max(63),
+  prefix: z.string().max(512).default(""),
+  targetPoolId: z.string().trim().min(1).max(120).optional().nullable(),
+  /** Target chunk size in bytes (64 KiB – 512 MiB). Omit to use target pool's effective chunk size. */
+  targetChunkBytes: z
+    .number()
+    .int()
+    .min(64 * 1024)
+    .max(512 * 1024 * 1024)
+    .optional()
+    .nullable(),
+  /** Target replication factor (1–3). Omit to inherit bucket's current replicationFactor. */
+  targetReplicationFactor: z.number().int().min(1).max(3).optional().nullable(),
+  /** For replicate_repair: remove excess replicas when a chunk has more replicas than targetReplicationFactor */
+  pruneExcessReplicas: z.boolean().default(false),
+  /** Also migrate historical non-latest object versions (for versioned buckets) */
+  includeNonLatestVersions: z.boolean().default(false),
+  /** Re-read & cryptographically verify SHA-256 of newly written chunks before swapping object pointers */
+  verifyAfterWrite: z.boolean().default(true),
+  /** Automatically switch bucket.storagePoolId (and bucket.replicationFactor) on zero-error completion */
+  switchBucketPoolOnComplete: z.boolean().default(false),
+  /** "deferred" marks replaced chunks pending_gc (15m grace window); "immediate" triggers GC deleteMessage sweep on completion */
+  gcMode: storageMigrationGcModeSchema.default("deferred"),
+  /** Concurrent objects processed per step (1–8) */
+  concurrency: z.number().int().min(1).max(8).default(2),
+});
+export type CreateStorageMigrationInput = z.infer<typeof createStorageMigrationSchema>;
+
+export interface StorageMigrationWarningDTO {
+  severity: "info" | "warn" | "blocker";
+  code: string;
+  message: string;
+}
+
+export interface StorageMigrationPlanDTO {
+  kind: StorageMigrationKind;
+  bucketId: string;
+  bucketName: string;
+  prefix: string;
+  sourcePoolId: string;
+  sourcePoolName: string;
+  targetPoolId: string;
+  targetPoolName: string;
+  targetTransportKind: string;
+  targetTransportMaxChunkBytes: number;
+  effectiveTargetChunkBytes: number;
+  targetReplicationFactor: number;
+  canStart: boolean;
+  totalScannedVersions: number;
+  eligibleObjects: number;
+  alreadyCompliantObjects: number;
+  inlineSkippedObjects: number;
+  sseCSkippedObjects: number;
+  eligibleBytes: number;
+  estimatedSourceChunks: number;
+  estimatedTargetChunks: number;
+  largestSourceChunkBytes: number;
+  warnings: StorageMigrationWarningDTO[];
+}
+
+export interface StorageMigrationJobDTO {
+  id: string;
+  kind: StorageMigrationKind;
+  status: StorageMigrationStatus;
+  bucketId: string;
+  bucketName: string;
+  prefix: string;
+  sourcePoolId: string | null;
+  targetPoolId: string | null;
+  targetChunkBytes: number | null;
+  targetReplicationFactor: number | null;
+  pruneExcessReplicas: boolean;
+  includeNonLatestVersions: boolean;
+  verifyAfterWrite: boolean;
+  switchBucketPoolOnComplete: boolean;
+  gcMode: StorageMigrationGcMode;
+  concurrency: number;
+  totalObjects: number;
+  processedObjects: number;
+  migratedObjects: number;
+  skippedObjects: number;
+  failedObjects: number;
+  totalBytes: number;
+  processedBytes: number;
+  progressPct: number;
+  sourceChunksReplaced: number;
+  targetChunksCreated: number;
+  gcDeletedChunks: number;
+  gcDeletedMessages: number;
+  lastError: string | null;
+  createdByUserId: string | null;
+  organizationId: string | null;
+  startedAt: number | null;
+  completedAt: number | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface StorageMigrationItemDTO {
+  id: string;
+  jobId: string;
+  versionId: string;
+  key: string;
+  sizeBytes: number;
+  status: StorageMigrationItemStatus;
+  reason: string | null;
+  sourceChunkCount: number;
+  targetChunkCount: number;
+  sourceMaxChunkBytes: number;
+  targetMaxChunkBytes: number;
+  bytesMigrated: number;
+  verifiedSha256: string | null;
+  attempts: number;
+  errorMessage: string | null;
+  startedAt: number | null;
+  completedAt: number | null;
+  createdAt: number;
 }

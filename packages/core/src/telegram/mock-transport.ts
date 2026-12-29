@@ -40,6 +40,30 @@ export class MemoryTelegramTransport implements TelegramTransport {
     this.maxChunkBytes = options?.maxChunkBytes ?? 16 * 1024 * 1024;
   }
 
+  /**
+   * Returns a lightweight transport view sharing this exact in-memory message store
+   * with a custom `maxChunkBytes` cap (used for dual-pool routing & migration tests).
+   */
+  withMaxChunkBytes(maxChunkBytes: number): TelegramTransport {
+    return {
+      kind: this.kind,
+      maxChunkBytes,
+      supportsRangeSeek: this.supportsRangeSeek,
+      supportsCrossBotRead: this.supportsCrossBotRead,
+      uploadChunk: (p) => this.uploadChunk(p),
+      downloadChunk: (p) => this.downloadChunk(p),
+      deleteMessage: (p) => this.deleteMessage(p),
+      pinMessage: (p) => this.pinMessage(p),
+      testBot: (token) => this.testBot(token),
+      probeChannel: (bot, ch) => this.probeChannel(bot, ch),
+    };
+  }
+
+  /** Checks whether a specific Telegram message is still physically stored. */
+  hasMessage(channelId: string, messageId: number): boolean {
+    return this.messages.has(`${channelId}:${messageId}`);
+  }
+
   async uploadChunk(params: {
     bot: DecryptedBot;
     channel: StorageChannelInfo;

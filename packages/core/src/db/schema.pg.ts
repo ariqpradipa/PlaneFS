@@ -297,6 +297,7 @@ export const storagePools = pgTable("storage_pools", {
   organizationId: text("organization_id").references(() => organization.id, { onDelete: "cascade" }),
   isDefault: boolean("is_default").notNull().default(false),
   transportMode: text("transport_mode").notNull().default("bot_api"),
+  processorNodeId: text("processor_node_id"),
   chunkSizeBytes: integer("chunk_size_bytes").notNull().default(16777216),
   createdAt: bigint("created_at", { mode: "number" }).notNull(),
 });
@@ -580,6 +581,82 @@ export const authSchemaPg = {
   rateLimit,
 };
 
+export const storageMigrationJobs = pgTable(
+  "storage_migration_jobs",
+  {
+    id: text("id").primaryKey(),
+    kind: text("kind").notNull(),
+    status: text("status").notNull().default("queued"),
+    bucketId: text("bucket_id")
+      .notNull()
+      .references(() => buckets.id, { onDelete: "cascade" }),
+    bucketName: text("bucket_name").notNull(),
+    prefix: text("prefix").notNull().default(""),
+    sourcePoolId: text("source_pool_id").references(() => storagePools.id, { onDelete: "set null" }),
+    targetPoolId: text("target_pool_id").references(() => storagePools.id, { onDelete: "set null" }),
+    targetChunkBytes: integer("target_chunk_bytes"),
+    targetReplicationFactor: integer("target_replication_factor"),
+    pruneExcessReplicas: boolean("prune_excess_replicas").notNull().default(false),
+    includeNonLatestVersions: boolean("include_non_latest_versions").notNull().default(false),
+    verifyAfterWrite: boolean("verify_after_write").notNull().default(true),
+    switchBucketPoolOnComplete: boolean("switch_bucket_pool_on_complete").notNull().default(false),
+    gcMode: text("gc_mode").notNull().default("deferred"),
+    concurrency: integer("concurrency").notNull().default(2),
+    totalObjects: integer("total_objects").notNull().default(0),
+    processedObjects: integer("processed_objects").notNull().default(0),
+    migratedObjects: integer("migrated_objects").notNull().default(0),
+    skippedObjects: integer("skipped_objects").notNull().default(0),
+    failedObjects: integer("failed_objects").notNull().default(0),
+    totalBytes: bigint("total_bytes", { mode: "number" }).notNull().default(0),
+    processedBytes: bigint("processed_bytes", { mode: "number" }).notNull().default(0),
+    sourceChunksReplaced: integer("source_chunks_replaced").notNull().default(0),
+    targetChunksCreated: integer("target_chunks_created").notNull().default(0),
+    gcDeletedChunks: integer("gc_deleted_chunks").notNull().default(0),
+    gcDeletedMessages: integer("gc_deleted_messages").notNull().default(0),
+    lastError: text("last_error"),
+    createdByUserId: text("created_by_user_id").references(() => user.id, { onDelete: "set null" }),
+    organizationId: text("organization_id").references(() => organization.id, { onDelete: "set null" }),
+    startedAt: bigint("started_at", { mode: "number" }),
+    completedAt: bigint("completed_at", { mode: "number" }),
+    createdAt: bigint("created_at", { mode: "number" }).notNull(),
+    updatedAt: bigint("updated_at", { mode: "number" }).notNull(),
+  },
+  (t) => [
+    index("storage_mig_jobs_status_idx").on(t.status, t.updatedAt),
+    index("storage_mig_jobs_bucket_idx").on(t.bucketId, t.createdAt),
+  ],
+);
+
+export const storageMigrationItems = pgTable(
+  "storage_migration_items",
+  {
+    id: text("id").primaryKey(),
+    jobId: text("job_id")
+      .notNull()
+      .references(() => storageMigrationJobs.id, { onDelete: "cascade" }),
+    versionId: text("version_id").notNull(),
+    key: text("key").notNull(),
+    sizeBytes: bigint("size_bytes", { mode: "number" }).notNull().default(0),
+    status: text("status").notNull().default("pending"),
+    reason: text("reason"),
+    sourceChunkCount: integer("source_chunk_count").notNull().default(0),
+    targetChunkCount: integer("target_chunk_count").notNull().default(0),
+    sourceMaxChunkBytes: integer("source_max_chunk_bytes").notNull().default(0),
+    targetMaxChunkBytes: integer("target_max_chunk_bytes").notNull().default(0),
+    bytesMigrated: bigint("bytes_migrated", { mode: "number" }).notNull().default(0),
+    verifiedSha256: text("verified_sha256"),
+    attempts: integer("attempts").notNull().default(0),
+    errorMessage: text("error_message"),
+    startedAt: bigint("started_at", { mode: "number" }),
+    completedAt: bigint("completed_at", { mode: "number" }),
+    createdAt: bigint("created_at", { mode: "number" }).notNull(),
+  },
+  (t) => [
+    index("storage_mig_items_job_status_idx").on(t.jobId, t.status, t.key),
+    uniqueIndex("storage_mig_items_job_version_uniq").on(t.jobId, t.versionId),
+  ],
+);
+
 export const fullSchemaPg = {
   ...authSchemaPg,
   systemSettings,
@@ -595,4 +672,6 @@ export const fullSchemaPg = {
   iscsiSnapshots,
   posixInodes,
   webdavLocks,
+  storageMigrationJobs,
+  storageMigrationItems,
 };

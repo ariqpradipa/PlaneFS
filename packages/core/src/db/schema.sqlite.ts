@@ -340,7 +340,8 @@ export const storagePools = sqliteTable("storage_pools", {
   scope: text("scope").notNull().default("system"), // "system" | "organization"
   organizationId: text("organization_id").references(() => organization.id, { onDelete: "cascade" }),
   isDefault: integer("is_default", { mode: "boolean" }).notNull().default(false),
-  transportMode: text("transport_mode").notNull().default("bot_api"), // "bot_api" | "mtproto_engine" | "local_bot_api" | "memory"
+  transportMode: text("transport_mode").notNull().default("bot_api"), // "bot_api" | "public_bot_api" | "mtproto_engine" | "local_bot_api" | "memory"
+  processorNodeId: text("processor_node_id"), // null/"auto" = global active node; "direct" = api.telegram.org; or specific processor_nodes.id
   chunkSizeBytes: integer("chunk_size_bytes").notNull().default(16 * 1024 * 1024),
   createdAt: integer("created_at").notNull(),
 });
@@ -869,6 +870,82 @@ export const webdavLocks = sqliteTable(
   ],
 );
 
+export const storageMigrationJobs = sqliteTable(
+  "storage_migration_jobs",
+  {
+    id: text("id").primaryKey(),
+    kind: text("kind").notNull(), // "rechunk" | "pool_migrate" | "replicate_repair" | "verify_scrub"
+    status: text("status").notNull().default("queued"), // "queued" | "running" | "paused" | "completed" | "completed_with_errors" | "cancelled" | "failed"
+    bucketId: text("bucket_id")
+      .notNull()
+      .references(() => buckets.id, { onDelete: "cascade" }),
+    bucketName: text("bucket_name").notNull(),
+    prefix: text("prefix").notNull().default(""),
+    sourcePoolId: text("source_pool_id").references(() => storagePools.id, { onDelete: "set null" }),
+    targetPoolId: text("target_pool_id").references(() => storagePools.id, { onDelete: "set null" }),
+    targetChunkBytes: integer("target_chunk_bytes"),
+    targetReplicationFactor: integer("target_replication_factor"),
+    pruneExcessReplicas: integer("prune_excess_replicas", { mode: "boolean" }).notNull().default(false),
+    includeNonLatestVersions: integer("include_non_latest_versions", { mode: "boolean" }).notNull().default(false),
+    verifyAfterWrite: integer("verify_after_write", { mode: "boolean" }).notNull().default(true),
+    switchBucketPoolOnComplete: integer("switch_bucket_pool_on_complete", { mode: "boolean" }).notNull().default(false),
+    gcMode: text("gc_mode").notNull().default("deferred"), // "deferred" | "immediate"
+    concurrency: integer("concurrency").notNull().default(2),
+    totalObjects: integer("total_objects").notNull().default(0),
+    processedObjects: integer("processed_objects").notNull().default(0),
+    migratedObjects: integer("migrated_objects").notNull().default(0),
+    skippedObjects: integer("skipped_objects").notNull().default(0),
+    failedObjects: integer("failed_objects").notNull().default(0),
+    totalBytes: integer("total_bytes").notNull().default(0),
+    processedBytes: integer("processed_bytes").notNull().default(0),
+    sourceChunksReplaced: integer("source_chunks_replaced").notNull().default(0),
+    targetChunksCreated: integer("target_chunks_created").notNull().default(0),
+    gcDeletedChunks: integer("gc_deleted_chunks").notNull().default(0),
+    gcDeletedMessages: integer("gc_deleted_messages").notNull().default(0),
+    lastError: text("last_error"),
+    createdByUserId: text("created_by_user_id").references(() => user.id, { onDelete: "set null" }),
+    organizationId: text("organization_id").references(() => organization.id, { onDelete: "set null" }),
+    startedAt: integer("started_at"),
+    completedAt: integer("completed_at"),
+    createdAt: integer("created_at").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (t) => [
+    index("storage_mig_jobs_status_idx").on(t.status, t.updatedAt),
+    index("storage_mig_jobs_bucket_idx").on(t.bucketId, t.createdAt),
+  ],
+);
+
+export const storageMigrationItems = sqliteTable(
+  "storage_migration_items",
+  {
+    id: text("id").primaryKey(),
+    jobId: text("job_id")
+      .notNull()
+      .references(() => storageMigrationJobs.id, { onDelete: "cascade" }),
+    versionId: text("version_id").notNull(),
+    key: text("key").notNull(),
+    sizeBytes: integer("size_bytes").notNull().default(0),
+    status: text("status").notNull().default("pending"), // "pending" | "running" | "completed" | "skipped" | "failed"
+    reason: text("reason"),
+    sourceChunkCount: integer("source_chunk_count").notNull().default(0),
+    targetChunkCount: integer("target_chunk_count").notNull().default(0),
+    sourceMaxChunkBytes: integer("source_max_chunk_bytes").notNull().default(0),
+    targetMaxChunkBytes: integer("target_max_chunk_bytes").notNull().default(0),
+    bytesMigrated: integer("bytes_migrated").notNull().default(0),
+    verifiedSha256: text("verified_sha256"),
+    attempts: integer("attempts").notNull().default(0),
+    errorMessage: text("error_message"),
+    startedAt: integer("started_at"),
+    completedAt: integer("completed_at"),
+    createdAt: integer("created_at").notNull(),
+  },
+  (t) => [
+    index("storage_mig_items_job_status_idx").on(t.jobId, t.status, t.key),
+    uniqueIndex("storage_mig_items_job_version_uniq").on(t.jobId, t.versionId),
+  ],
+);
+
 export const authSchemaSqlite = {
   user,
   session,
@@ -917,4 +994,6 @@ export const fullSchemaSqlite = {
   iscsiSnapshots,
   posixInodes,
   webdavLocks,
+  storageMigrationJobs,
+  storageMigrationItems,
 };
