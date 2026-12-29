@@ -198,7 +198,43 @@ sudo mount -t nfs -o vers=3,proto=tcp,port=2049,mountport=2049,nolock,rsize=1048
 
 ---
 
-## 7. Backups, Atomic Upgrades, Monitoring & Troubleshooting
+## 7. Built-In Re-Chunking, Cross-Pool Migrations & Dual-Pool Hybrid (Cloudflare + VPS)
+
+PlaneFS includes a native **Storage Migration & Re-Chunking Engine** plus **per-pool transport binding** (`storage_pools.processor_node_id`), letting you mix and transition between **VPS Local Bot API (`64 MiB` chunks)** and **Cloudflare Direct Public Bot API (`16 MiB` chunks)** without downtime or data loss.
+
+### Dual-Pool Hybrid Pattern (Zero VPS Egress on Hot Downloads)
+
+1. **Pool A — `Cloudflare Direct (16 MiB)`:** Create a pool in **Telegram Storage Engine → New Storage Pool** with **Transport Routing = `Direct Public Bot API (16 MiB · CF Direct)`** and a dedicated set of Public Bot API tokens + storage channels. Cloudflare Workers reads S3, WebDAV, and presigned media streams directly from `api.telegram.org` with **0 VPS download bandwidth**.
+2. **Pool B — `VPS Local Bot API (64 MiB)`:** Bind a second pool to your self-hosted `local-bot-api` or `planefs-engine` Processor Node (`64 MiB`–`512 MiB` chunks) for high-throughput SMB 3.1.1, NFSv3, FUSE3, iSCSI, and Proxmox `vzdump` writes.
+3. **Zero-Downtime Mixed-Pool Reads:** Every chunk replica resolves its own channel's pool transport at read time, so buckets containing a mix of Pool A and Pool B objects remain 100% readable before, during, and after migration.
+
+### Safe Migration Pipeline (Copy → Verify → Optimistic Atomic Swap → Ref-Counted GC)
+
+Use the Console UI (**Telegram Storage Engine → Migrations & Re-Chunk**), CLI (`planefs migrate`), REST API (`/_planefs/api/v1/migrations/*`), or MCP (`planefs_plan_storage_migration` / `planefs_manage_storage_migrations`):
+
+```bash
+# 1. Dry-run pre-flight check (exact eligible objects, skips compliant files, verifies transport caps)
+planefs migrate plan --bucket arr-media --kind rechunk \
+  --target-pool pool_cf_direct --target-chunk-mb 16
+
+# 2. Run resumable migration with SHA-256 verification, automatic bucket cutover, and immediate Telegram cleanup
+planefs migrate start --bucket arr-media --kind rechunk \
+  --target-pool pool_cf_direct --target-chunk-mb 16 \
+  --switch-bucket-pool --immediate-gc --watch
+
+# 3. Other built-in lifecycle operations:
+planefs migrate start --bucket important --kind replicate_repair --replication 2 --watch
+planefs migrate start --bucket arr-media --kind verify_scrub --watch
+```
+
+- **O(1) Streaming RAM:** Reads & decrypts source chunks in bounded `targetChunkBytes` windows — safe on 2 GiB VPS hosts even for 10+ GiB media files.
+- **Cryptographic Proof Before Swap:** With `verifyAfterWrite: true` (default), newly written chunks are read back, decrypted, and SHA-256 verified against the source stream before `object_chunks` is swapped.
+- **Optimistic Concurrency & Zero-Orphan Rollback:** If an object is concurrently overwritten or deleted mid-migration, new chunks are rolled back automatically and the item is safely skipped.
+- **Clean Telegram Message Removal (`deleteMessage`):** Replaced old chunks decrement `ref_count` (preserving deduplicated/zero-copy chunks still referenced by other objects!). Unreferenced chunks enter `pending_gc` (15-minute grace window) or are deleted immediately via Telegram `deleteMessage` when `--immediate-gc` / `gcMode: "immediate"` is selected.
+
+---
+
+## 8. Backups, Atomic Upgrades, Monitoring & Troubleshooting
 
 ### Critical Backup Checklist
 

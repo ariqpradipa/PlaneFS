@@ -2,6 +2,7 @@ import * as React from "react";
 import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ActivityIcon,
+  ArrowRightLeftIcon,
   BotIcon,
   CheckCircle2Icon,
   DownloadIcon,
@@ -10,11 +11,13 @@ import {
   PinIcon,
   PlusIcon,
   RefreshCwIcon,
+  ServerIcon,
   ShieldCheckIcon,
   Trash2Icon,
   XCircleIcon,
 } from "lucide-react";
 import { toast } from "sonner";
+import { StorageMigrationsPanel } from "@/components/storage-migrations-panel";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import {
   AlertDialog,
@@ -89,6 +92,33 @@ export function TelegramView({ isAdmin }: TelegramViewProps) {
     queryFn: () => api.getTelegramPools(),
   });
 
+  const nodesQuery = useQuery({
+    queryKey: ["processor-nodes-for-pools"],
+    queryFn: () => api.listProcessorNodes({ page: 1, pageSize: 100 }),
+    enabled: isAdmin,
+  });
+
+  const processorNodes = React.useMemo(() => nodesQuery.data?.nodes ?? [], [nodesQuery.data]);
+  const transportRouteItems = React.useMemo(
+    () => [
+      { value: "auto", label: "Auto (Active Node / Default)" },
+      { value: "direct", label: "Direct Public Bot API (16 MiB · CF Direct)" },
+      ...processorNodes.map((n) => ({
+        value: n.id,
+        label: `${n.name} (${n.kind} · ${formatBytes(n.maxChunkBytes, 0)})`,
+      })),
+    ],
+    [processorNodes],
+  );
+
+  // Create Storage Pool Dialog
+  const [createPoolOpen, setCreatePoolOpen] = React.useState(false);
+  const [newPoolName, setNewPoolName] = React.useState("");
+  const [newPoolRoute, setNewPoolRoute] = React.useState("direct");
+  const [newPoolChunkSize, setNewPoolChunkSize] = React.useState(String(16 * 1024 * 1024));
+  const [newPoolDefault, setNewPoolDefault] = React.useState(false);
+  const [creatingPool, setCreatingPool] = React.useState(false);
+
   const snapshotsQuery = useQuery({
     queryKey: ["telegram-snapshots", snapPage, snapPageSize],
     placeholderData: keepPreviousData,
@@ -152,7 +182,7 @@ export function TelegramView({ isAdmin }: TelegramViewProps) {
     setTestingBot(true);
     setBotProbe(null);
     try {
-      const res = await api.testTelegramBot(botToken.trim());
+      const res = await api.testTelegramBot(botToken.trim(), botPoolId || defaultPoolId || undefined);
       setBotProbe(res);
       if (res.ok) {
         toast.success(`Verified @${res.username} (${res.latencyMs}ms)`);
@@ -336,6 +366,46 @@ export function TelegramView({ isAdmin }: TelegramViewProps) {
     }
   };
 
+  const handleUpdatePoolTransportRoute = async (poolId: string, routeVal: string) => {
+    setUpdatingPoolId(poolId);
+    try {
+      const processorNodeId = routeVal === "auto" ? null : routeVal;
+      const res = await api.updateTelegramPool(poolId, { processorNodeId });
+      toast.success(
+        `Pool transport updated (${res.transportKind} · effective ${formatBytes(res.effectiveChunkSizeBytes, 0)} chunks)`,
+      );
+      await queryClient.invalidateQueries({ queryKey: ["telegram-pools"] });
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to update pool transport binding");
+    } finally {
+      setUpdatingPoolId(null);
+    }
+  };
+
+  const handleCreatePool = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newPoolName.trim()) return;
+    setCreatingPool(true);
+    try {
+      await api.createTelegramPool({
+        name: newPoolName.trim(),
+        processorNodeId: newPoolRoute === "auto" ? null : newPoolRoute,
+        transportMode: newPoolRoute === "direct" ? "public_bot_api" : "bot_api",
+        chunkSizeBytes: Number(newPoolChunkSize) || 0,
+        isDefault: newPoolDefault,
+      });
+      toast.success(`Storage pool "${newPoolName.trim()}" created`);
+      setCreatePoolOpen(false);
+      setNewPoolName("");
+      setNewPoolDefault(false);
+      invalidate();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to create storage pool");
+    } finally {
+      setCreatingPool(false);
+    }
+  };
+
   const handleExportMetadata = async () => {
     setExportingMeta(true);
     try {
@@ -367,15 +437,23 @@ export function TelegramView({ isAdmin }: TelegramViewProps) {
             manifests.
           </p>
         </div>
-        <Button
-          variant="outline"
-          size="sm"
-          onClick={() => void poolsQuery.refetch()}
-          disabled={poolsQuery.isFetching}
-        >
-          <RefreshCwIcon className={poolsQuery.isFetching ? "size-3.5 animate-spin" : "size-3.5"} />
-          Refresh
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          {isAdmin && (
+            <Button size="sm" onClick={() => setCreatePoolOpen(true)}>
+              <PlusIcon className="size-4" />
+              New Storage Pool
+            </Button>
+          )}
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => void poolsQuery.refetch()}
+            disabled={poolsQuery.isFetching}
+          >
+            <RefreshCwIcon className={poolsQuery.isFetching ? "size-3.5 animate-spin" : "size-3.5"} />
+            Refresh
+          </Button>
+        </div>
       </div>
 
       {/* Pool summary strip */}
@@ -423,7 +501,29 @@ export function TelegramView({ isAdmin }: TelegramViewProps) {
                   </CardDescription>
                 </CardHeader>
                 {isAdmin && (
-                  <CardContent className="pt-2">
+                  <CardContent className="space-y-2 pt-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="shrink-0 text-[11px] text-muted-foreground">Transport</span>
+                      <Select
+                        items={transportRouteItems}
+                        value={p.processorNodeId ?? "auto"}
+                        onValueChange={(val) => {
+                          if (val !== null) void handleUpdatePoolTransportRoute(p.id, val);
+                        }}
+                        disabled={updatingPoolId === p.id}
+                      >
+                        <SelectTrigger size="sm" className="h-7 w-full max-w-[205px] min-w-0 text-xs">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {transportRouteItems.map((opt) => (
+                            <SelectItem key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="shrink-0 text-[11px] text-muted-foreground">Chunk size</span>
                       <Select
@@ -446,8 +546,11 @@ export function TelegramView({ isAdmin }: TelegramViewProps) {
                         </SelectContent>
                       </Select>
                     </div>
+                    {p.transportError && (
+                      <p className="text-[11px] text-destructive">{p.transportError}</p>
+                    )}
                     {isClamped && (
-                      <p className="mt-1.5 text-[11px] text-amber-600 dark:text-amber-400">
+                      <p className="text-[11px] text-amber-600 dark:text-amber-400">
                         Configured {formatBytes(p.chunkSizeBytes, 0)} is clamped to {formatBytes(transportCap, 0)} on public Bot API (20 MiB download cap).
                       </p>
                     )}
@@ -491,6 +594,10 @@ export function TelegramView({ isAdmin }: TelegramViewProps) {
           <TabsList>
             <TabsTrigger value="bots">Bot Pool ({allBots.length})</TabsTrigger>
             <TabsTrigger value="channels">Storage Channels ({allChannels.length})</TabsTrigger>
+            <TabsTrigger value="migrations">
+              <ArrowRightLeftIcon className="mr-1 size-3.5" />
+              Migrations &amp; Re-Chunk
+            </TabsTrigger>
             <TabsTrigger value="snapshots">Snapshots &amp; DR ({snapshots.length})</TabsTrigger>
           </TabsList>
 
@@ -740,6 +847,11 @@ export function TelegramView({ isAdmin }: TelegramViewProps) {
             )}
           </TabsContent>
 
+          {/* MIGRATIONS & RE-CHUNKING TAB */}
+          <TabsContent value="migrations" className="mt-4">
+            <StorageMigrationsPanel isAdmin={isAdmin} pools={pools} />
+          </TabsContent>
+
           {/* SNAPSHOTS & DISASTER RECOVERY TAB */}
           <TabsContent value="snapshots" className="mt-4 space-y-4">
             <Card>
@@ -955,6 +1067,27 @@ export function TelegramView({ isAdmin }: TelegramViewProps) {
               </DialogDescription>
             </DialogHeader>
             <FieldGroup className="my-4">
+              {pools.length > 1 && (
+                <Field>
+                  <FieldLabel>Storage Pool</FieldLabel>
+                  <Select
+                    items={pools.map((p) => ({ value: p.id, label: p.name }))}
+                    value={chPoolId || defaultPoolId}
+                    onValueChange={(v) => v && setChPoolId(v)}
+                  >
+                    <SelectTrigger className="w-full">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {pools.map((p) => (
+                        <SelectItem key={p.id} value={p.id}>
+                          {p.name}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </Field>
+              )}
               <Field>
                 <FieldLabel htmlFor="ch-title">Channel Title</FieldLabel>
                 <Input
@@ -1097,6 +1230,102 @@ export function TelegramView({ isAdmin }: TelegramViewProps) {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+
+      {/* Create Storage Pool Dialog */}
+      <Dialog open={createPoolOpen} onOpenChange={setCreatePoolOpen}>
+        <DialogContent className="sm:max-w-lg">
+          <form onSubmit={(e) => void handleCreatePool(e)}>
+            <DialogHeader>
+              <DialogTitle className="flex items-center gap-2">
+                <ServerIcon className="size-4" />
+                Create Storage Pool
+              </DialogTitle>
+              <DialogDescription>
+                Create an additional Telegram pool for Dual-Pool Hybrid setups (e.g. a 16 MiB Direct Public Bot API
+                pool for zero-VPS Cloudflare downloads alongside a 64 MiB Local Bot API pool).
+              </DialogDescription>
+            </DialogHeader>
+            <FieldGroup className="my-4">
+              <Field>
+                <FieldLabel htmlFor="new-pool-name">Pool Name</FieldLabel>
+                <Input
+                  id="new-pool-name"
+                  placeholder="Cloudflare Direct (16 MiB)"
+                  value={newPoolName}
+                  onChange={(e) => setNewPoolName(e.target.value)}
+                  required
+                />
+              </Field>
+              <Field>
+                <FieldLabel>Transport Routing</FieldLabel>
+                <Select
+                  items={transportRouteItems}
+                  value={newPoolRoute}
+                  onValueChange={(v) => v && setNewPoolRoute(v)}
+                >
+                  <SelectTrigger className="w-full">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {transportRouteItems.map((opt) => (
+                      <SelectItem key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                <FieldDescription>
+                  Choose &quot;Direct Public Bot API&quot; for 16 MiB chunks readable straight from Cloudflare Workers
+                  with zero VPS egress.
+                </FieldDescription>
+              </Field>
+              <Field>
+                <FieldLabel>Target Chunk Size</FieldLabel>
+                <Select
+                  items={[
+                    { value: "0", label: "Auto (Follows transport ceiling)" },
+                    { value: String(16 * 1024 * 1024), label: "16 MiB (Public Bot API / Cloudflare Direct)" },
+                    { value: String(32 * 1024 * 1024), label: "32 MiB (Local Bot API)" },
+                    { value: String(64 * 1024 * 1024), label: "64 MiB (Local Bot API Recommended)" },
+                    { value: String(128 * 1024 * 1024), label: "128 MiB (Bulk Archives)" },
+                  ]}
+                  value={newPoolChunkSize}
+                  onValueChange={(v) => v && setNewPoolChunkSize(v)}
+                >
+                  <SelectTrigger className="w-full">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="0">Auto (Follows transport ceiling)</SelectItem>
+                    <SelectItem value={String(16 * 1024 * 1024)}>16 MiB (Public Bot API / Cloudflare Direct)</SelectItem>
+                    <SelectItem value={String(32 * 1024 * 1024)}>32 MiB (Local Bot API)</SelectItem>
+                    <SelectItem value={String(64 * 1024 * 1024)}>64 MiB (Local Bot API Recommended)</SelectItem>
+                    <SelectItem value={String(128 * 1024 * 1024)}>128 MiB (Bulk Archives)</SelectItem>
+                  </SelectContent>
+                </Select>
+              </Field>
+              <div className="flex items-center justify-between gap-2 rounded-lg border bg-muted/20 p-3">
+                <div className="min-w-0">
+                  <div className="text-xs font-medium">Set as default storage pool</div>
+                  <div className="text-[11px] text-muted-foreground">
+                    New buckets without an explicit pool will route here
+                  </div>
+                </div>
+                <Switch checked={newPoolDefault} onCheckedChange={setNewPoolDefault} />
+              </div>
+            </FieldGroup>
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={() => setCreatePoolOpen(false)}>
+                Cancel
+              </Button>
+              <Button type="submit" disabled={creatingPool || !newPoolName.trim()}>
+                {creatingPool && <Spinner className="size-4" />}
+                Create Pool
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
 
       {/* Delete Bot AlertDialog */}
       <AlertDialog open={Boolean(deleteBot)} onOpenChange={(o) => !o && setDeleteBot(null)}>

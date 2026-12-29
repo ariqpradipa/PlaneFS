@@ -2,6 +2,7 @@ import type {
   AccessTier,
   BucketCorsRule,
   AdminUserDTO,
+  CreateStorageMigrationInput,
   GatewayCredentialDTO,
   GatewayCredentialKind,
   GatewaySummaryDTO,
@@ -15,12 +16,26 @@ import type {
   RegistrationMode,
   S3KeyScopeRule,
   ScopedTokenDTO,
+  StorageMigrationItemDTO,
+  StorageMigrationJobDTO,
+  StorageMigrationKind,
+  StorageMigrationPlanDTO,
+  StorageMigrationStatus,
   SystemStatusDTO,
   PlanefsScopePermission,
   WhoAmIDTO,
   WorkspaceMemberDTO,
   WorkspaceSummaryDTO,
 } from "@planefs/contracts";
+
+export type {
+  CreateStorageMigrationInput,
+  StorageMigrationItemDTO,
+  StorageMigrationJobDTO,
+  StorageMigrationKind,
+  StorageMigrationPlanDTO,
+  StorageMigrationStatus,
+};
 
 const API_BASE = "/_planefs/api/v1";
 
@@ -159,6 +174,9 @@ export interface StoragePoolDTO {
   scope: string;
   isDefault: boolean;
   transportMode: string;
+  processorNodeId?: string | null;
+  resolvedNodeId?: string | null;
+  transportError?: string | null;
   chunkSizeBytes: number;
   effectiveChunkSizeBytes?: number;
   transportMaxChunkBytes?: number;
@@ -562,10 +580,31 @@ export const api = {
   // Telegram Engine
   getTelegramPools: () =>
     request<{ pools: StoragePoolDTO[]; snapshots: ManifestSnapshotDTO[] }>("/telegram/pools"),
-  testTelegramBot: (token: string) =>
+  createTelegramPool: (payload: {
+    name: string;
+    scope?: "system" | "organization";
+    transportMode?: "bot_api" | "public_bot_api" | "local_bot_api" | "mtproto_engine" | "memory";
+    processorNodeId?: string | null;
+    chunkSizeBytes?: number;
+    isDefault?: boolean;
+  }) =>
+    request<{
+      id: string;
+      name: string;
+      processorNodeId: string | null;
+      resolvedNodeId: string | null;
+      chunkSizeBytes: number;
+      effectiveChunkSizeBytes: number;
+      transportMaxChunkBytes: number;
+      transportKind: string;
+    }>("/telegram/pools", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  testTelegramBot: (token: string, poolId?: string) =>
     request<BotProbeResultDTO>("/telegram/bots/test", {
       method: "POST",
-      body: JSON.stringify({ token }),
+      body: JSON.stringify(poolId ? { token, poolId } : { token }),
     }),
   addTelegramBot: (payload: {
     poolId: string;
@@ -596,11 +635,23 @@ export const api = {
       method: "POST",
       body: JSON.stringify(botIds && botIds.length > 0 ? { botIds } : {}),
     }),
-  updateTelegramPool: (id: string, payload: { name?: string; chunkSizeBytes?: number }) =>
+  updateTelegramPool: (
+    id: string,
+    payload: {
+      name?: string;
+      transportMode?: "bot_api" | "public_bot_api" | "local_bot_api" | "mtproto_engine" | "memory";
+      processorNodeId?: string | null;
+      chunkSizeBytes?: number;
+      isDefault?: boolean;
+    },
+  ) =>
     request<{
       ok: boolean;
       id: string;
       name: string;
+      transportMode: string;
+      processorNodeId: string | null;
+      resolvedNodeId: string | null;
       chunkSizeBytes: number;
       effectiveChunkSizeBytes: number;
       transportMaxChunkBytes: number;
@@ -608,6 +659,81 @@ export const api = {
     }>(`/telegram/pools/${encodeURIComponent(id)}`, {
       method: "PATCH",
       body: JSON.stringify(payload),
+    }),
+
+  // Built-In Storage Migrations & Re-Chunking
+  planStorageMigration: (payload: Partial<CreateStorageMigrationInput> & { kind: StorageMigrationKind; bucket: string }) =>
+    request<{ plan: StorageMigrationPlanDTO }>("/migrations/plan", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  listStorageMigrations: (params?: {
+    page?: number;
+    pageSize?: number;
+    status?: string;
+    kind?: string;
+    bucket?: string;
+    search?: string;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.page) qs.set("page", String(params.page));
+    if (params?.pageSize) qs.set("pageSize", String(params.pageSize));
+    if (params?.status && params.status !== "all") qs.set("status", params.status);
+    if (params?.kind && params.kind !== "all") qs.set("kind", params.kind);
+    if (params?.bucket) qs.set("bucket", params.bucket);
+    if (params?.search) qs.set("search", params.search);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request<{ jobs: StorageMigrationJobDTO[]; pagination: PaginationMetaDTO }>(`/migrations${suffix}`);
+  },
+  createStorageMigration: (payload: Partial<CreateStorageMigrationInput> & { kind: StorageMigrationKind; bucket: string }) =>
+    request<{ job: StorageMigrationJobDTO; plan: StorageMigrationPlanDTO }>("/migrations", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  getStorageMigration: (id: string) =>
+    request<{ job: StorageMigrationJobDTO }>(`/migrations/${encodeURIComponent(id)}`),
+  listStorageMigrationItems: (
+    id: string,
+    params?: { page?: number; pageSize?: number; status?: string; search?: string },
+  ) => {
+    const qs = new URLSearchParams();
+    if (params?.page) qs.set("page", String(params.page));
+    if (params?.pageSize) qs.set("pageSize", String(params.pageSize));
+    if (params?.status && params.status !== "all") qs.set("status", params.status);
+    if (params?.search) qs.set("search", params.search);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request<{ items: StorageMigrationItemDTO[]; pagination: PaginationMetaDTO }>(
+      `/migrations/${encodeURIComponent(id)}/items${suffix}`,
+    );
+  },
+  stepStorageMigration: (id: string, maxItems = 5) =>
+    request<{ job: StorageMigrationJobDTO; processedInStep: number; hasMore: boolean }>(
+      `/migrations/${encodeURIComponent(id)}/step`,
+      { method: "POST", body: JSON.stringify({ maxItems }) },
+    ),
+  pauseStorageMigration: (id: string) =>
+    request<{ job: StorageMigrationJobDTO }>(`/migrations/${encodeURIComponent(id)}/pause`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  resumeStorageMigration: (id: string) =>
+    request<{ job: StorageMigrationJobDTO }>(`/migrations/${encodeURIComponent(id)}/resume`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  cancelStorageMigration: (id: string) =>
+    request<{ job: StorageMigrationJobDTO }>(`/migrations/${encodeURIComponent(id)}/cancel`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  retryStorageMigration: (id: string) =>
+    request<{ job: StorageMigrationJobDTO }>(`/migrations/${encodeURIComponent(id)}/retry-failed`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  deleteStorageMigration: (id: string) =>
+    request<{ ok: boolean }>(`/migrations/${encodeURIComponent(id)}`, {
+      method: "DELETE",
     }),
   addTelegramChannel: (payload: {
     poolId: string;

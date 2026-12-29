@@ -164,4 +164,23 @@ Telegram forbids running the same bot token concurrently on `api.telegram.org` a
 
 ---
 
+## 6. Re-Chunking Existing Objects (64 MiB <-> 16 MiB) & Cross-Pool Migration
+
+Upgrading from public Bot API (`16 MiB`) to Local Bot API (`64 MiB`) requires **zero mandatory data migration** — existing `16 MiB` chunks remain 100% readable forever alongside new `64 MiB` chunks.
+
+When you **do** want to re-shard existing objects (for example, coalescing `16 MiB -> 64 MiB` to reduce chunk count, or splitting `64 MiB -> 16 MiB` into a **Direct Public Bot API** pool so Cloudflare Workers can serve S3/WebDAV/HTTP downloads directly without VPS egress), use PlaneFS's built-in **Storage Migrations & Re-Chunking** engine:
+
+```bash
+# Preview exact object counts, chunk splits, and transport compatibility (dry run)
+planefs migrate plan --bucket my-bucket --kind rechunk --target-chunk-mb 16 --target-pool <poolId>
+
+# Execute with pre-swap SHA-256 verification and automatic Telegram deleteMessage GC cleanup
+planefs migrate start --bucket my-bucket --kind rechunk --target-chunk-mb 16 --target-pool <poolId> \
+  --switch-bucket-pool --immediate-gc --watch
+```
+
+You can also create and monitor jobs in **Console → Telegram Storage Engine → Migrations & Re-Chunk**, via REST (`/_planefs/api/v1/migrations/*`), or via MCP (`planefs_plan_storage_migration` / `planefs_manage_storage_migrations`).
+
+---
+
 > **Disclaimer:** PlaneFS is an independent open-source project and is **not affiliated with or endorsed by Telegram**. Use at your own risk and maintain independent backups of critical data.
