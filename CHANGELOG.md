@@ -4,6 +4,15 @@ All notable changes to **PlaneFS** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.2] - 2026-12-29
+
+### Fixed
+- **O(1) Local VPS Disk Footprint for 100 GB+ Re-Chunking & Local Bot API Streaming:**
+  - Added instant **0 ms ephemeral local-file cleanup** (`ephemeralLocalRead` / `x-planefs-ephemeral-read: 1`) across both TypeScript `BotApiTransport` and Rust `planefs-engine` (`GET /v1/chunks` & `POST /v1/stream-object` with `prefetch_concurrency: 1`), immediately unlinking each downloaded `telegram-bot-api --local` chunk file right after reading while strictly preserving TDLib session databases (`td.binlog`, `db.sqlite*`).
+  - Bulk storage migrations, re-chunking, replication repair, and cryptographic scrubs now **bypass `LOCAL_CACHE_DIR` / `microR2`**, perform **inline chunk-by-chunk SHA-256 verification**, run **progressive immediate GC** after each migrated object when `gcMode: "immediate"` is enabled, and default to `concurrency: 1` (with a selectable Parallelism control in the Console UI wizard) so peak VPS disk stays ~1 chunk (~80–160 MiB) even on 100 GB–1 TB+ buckets.
+  - Added continuous 2-minute size-capped LRU media pruners in `planefs-server` and `planefs-engine` (`TELEGRAM_LOCAL_CACHE_MAX_BYTES=536870912` / `15m`, `POST /v1/maintenance/prune-local-cache`), enforced `LOCAL_CACHE_MAX_BYTES` on disk, and added a low-disk safety check (`PLANEFS_MIN_FREE_DISK_BYTES`, default `512 MiB`) that cleanly **auto-pauses** migrations before hitting `ENOSPC`.
+  - Tightened `planefs-local-bot-api-gc.timer` (systemd & NixOS) from hourly / 6h to every **10 minutes / 15m** (including `tmp/`), and added a tiny ~2 MB `local-bot-api-gc` companion pruner to Docker Compose `--profile local-bot-api`.
+
 ## [0.6.1] - 2026-12-29
 
 ### Added

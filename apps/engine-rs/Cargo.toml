@@ -1,6 +1,6 @@
 [package]
 name = "planefs-engine"
-version = "0.6.1"
+version = "0.6.2"
 edition = "2021"
 license = "GPL-3.0-only"
 description = "High-throughput Rust multi-protocol storage engine (VFS, FUSE, NFSv3+TLS, iSCSI+PFENC1 WAL/Slabs, Telegram streaming, Reed-Solomon erasure) for PlaneFS"
