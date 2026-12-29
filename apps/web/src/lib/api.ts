@@ -164,6 +164,8 @@ export interface TelegramChannelDTO {
   chatId: string;
   title: string;
   role: "primary" | "replica" | "manifest";
+  chunkCount?: number;
+  storedBytes?: number;
   lastVerifiedAt: number | null;
   createdAt: number;
 }
@@ -617,24 +619,37 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  updateTelegramBot: (id: string, payload: { enabled?: boolean; weight?: number; maxConcurrency?: number }) =>
+  updateTelegramBot: (
+    id: string,
+    payload: { label?: string; enabled?: boolean; weight?: number; maxConcurrency?: number },
+  ) =>
     request<{ ok: boolean }>(`/telegram/bots/${encodeURIComponent(id)}`, {
       method: "PATCH",
       body: JSON.stringify(payload),
+    }),
+  probeTelegramBot: (id: string) =>
+    request<BotProbeResultDTO>(`/telegram/bots/${encodeURIComponent(id)}/probe`, {
+      method: "POST",
     }),
   deleteTelegramBot: (id: string) =>
     request<{ ok: boolean }>(`/telegram/bots/${encodeURIComponent(id)}`, {
       method: "DELETE",
     }),
-  logOutBotsFromCloud: (botIds?: string[]) =>
-    request<{
+  logOutBotsFromCloud: (opts?: string[] | { botIds?: string[]; poolId?: string }) => {
+    const body = Array.isArray(opts)
+      ? opts.length > 0
+        ? { botIds: opts }
+        : {}
+      : (opts ?? {});
+    return request<{
       ok: boolean;
       migratedCount: number;
       results: Array<{ botId: string; username: string; ok: boolean; detail: string }>;
     }>("/telegram/bots/logout-cloud", {
       method: "POST",
-      body: JSON.stringify(botIds && botIds.length > 0 ? { botIds } : {}),
-    }),
+      body: JSON.stringify(body),
+    });
+  },
   updateTelegramPool: (
     id: string,
     payload: {
@@ -750,14 +765,23 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  updateTelegramChannel: (
+    id: string,
+    payload: { title?: string; role?: "primary" | "replica" | "manifest" },
+  ) =>
+    request<{ ok: boolean }>(`/telegram/channels/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
   probeTelegramChannel: (id: string) =>
     request<ChannelProbeResultDTO>(`/telegram/channels/${encodeURIComponent(id)}/probe`, {
       method: "POST",
     }),
-  deleteTelegramChannel: (id: string) =>
-    request<{ ok: boolean }>(`/telegram/channels/${encodeURIComponent(id)}`, {
-      method: "DELETE",
-    }),
+  deleteTelegramChannel: (id: string, force = false) =>
+    request<{ ok: boolean }>(
+      `/telegram/channels/${encodeURIComponent(id)}${force ? "?force=true" : ""}`,
+      { method: "DELETE" },
+    ),
   createManifestSnapshot: () =>
     request<{
       snapshotId: string;
@@ -915,6 +939,16 @@ export const api = {
     return request<{ logs: AuditLogRowDTO[]; pagination: PaginationMetaDTO }>(`/admin/audit-logs${suffix}`);
   },
   exportMetadata: () => request<Record<string, unknown>>("/admin/export-meta"),
+  importMetadata: (snapshot: Record<string, unknown>) =>
+    request<{
+      importedBuckets: number;
+      importedObjects: number;
+      importedChunks: number;
+      pqcVerified: boolean;
+    }>("/admin/import-meta", {
+      method: "POST",
+      body: JSON.stringify(snapshot),
+    }),
   verifyAuditChain: (limit = 200) =>
     request<{
       ok: boolean;

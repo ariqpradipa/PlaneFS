@@ -893,5 +893,57 @@ describe("Storage Migrations REST API & Scoped MCP RBAC", () => {
       cookie: adminCookie,
     });
     expect(deleteLastPool.status).toBe(400);
+
+    // 6. Bot & channel management actions (probe enrolled bot, edit bot label/weight, edit channel, safe channel delete)
+    const poolsSnap = await apiReq("/telegram/pools", { cookie: adminCookie });
+    const defPool = poolsSnap.json.pools[0];
+    const botId = defPool.bots[0].id as string;
+    const chId = defPool.channels[0].id as string;
+
+    const probeBotRes = await apiReq(`/telegram/bots/${botId}/probe`, {
+      method: "POST",
+      cookie: adminCookie,
+    });
+    expect(probeBotRes.status).toBe(200);
+    expect(probeBotRes.json.ok).toBe(true);
+
+    const editBotRes = await apiReq(`/telegram/bots/${botId}`, {
+      method: "PATCH",
+      cookie: adminCookie,
+      body: JSON.stringify({ label: "Renamed Demo Bot", weight: 25, maxConcurrency: 6 }),
+    });
+    expect(editBotRes.status).toBe(200);
+
+    const editChRes = await apiReq(`/telegram/channels/${chId}`, {
+      method: "PATCH",
+      cookie: adminCookie,
+      body: JSON.stringify({ title: "Primary Vault Renamed", role: "primary" }),
+    });
+    expect(editChRes.status).toBe(200);
+
+    // Deleting a channel with live chunk replicas MUST be blocked with 409!
+    const delBusyCh = await apiReq(`/telegram/channels/${chId}`, {
+      method: "DELETE",
+      cookie: adminCookie,
+    });
+    expect(delBusyCh.status).toBe(409);
+
+    // Creating and deleting an empty channel succeeds cleanly (200)
+    const newCh = await apiReq("/telegram/channels", {
+      method: "POST",
+      cookie: adminCookie,
+      body: JSON.stringify({
+        poolId: defPool.id,
+        chatId: "-100999888777",
+        title: "Temp Replica",
+        role: "replica",
+      }),
+    });
+    expect(newCh.status).toBe(201);
+    const delEmptyCh = await apiReq(`/telegram/channels/${newCh.json.id}`, {
+      method: "DELETE",
+      cookie: adminCookie,
+    });
+    expect(delEmptyCh.status).toBe(200);
   });
 });

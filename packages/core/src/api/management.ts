@@ -427,10 +427,19 @@ export function createManagementApi(deps: ManagementApiDeps) {
         "/telegram/bots/test": { post: { summary: "Probe a Telegram bot token against the active transport" } },
         "/telegram/bots/logout-cloud": { post: { summary: "Instance Admin: call Telegram Cloud Bot API logOut and clear stale cached file_paths for Local Bot API migration" } },
         "/telegram/bots": { post: { summary: "Instance Admin: add and encrypt a Telegram bot token into a storage pool" } },
-        "/telegram/bots/{id}": { patch: { summary: "Instance Admin: update bot enabled flag, weight, or concurrency" }, delete: { summary: "Instance Admin: remove a Telegram bot" } },
+        "/telegram/bots/{id}": {
+          patch: { summary: "Instance Admin: update bot label, enabled flag, weight, or concurrency" },
+          delete: { summary: "Instance Admin: remove a Telegram bot" },
+        },
+        "/telegram/bots/{id}/probe": {
+          post: { summary: "Instance Admin: run live getMe health probe on an enrolled Telegram bot against its pool transport" },
+        },
         "/telegram/channels": { post: { summary: "Instance Admin: register a Telegram storage or manifest channel" } },
+        "/telegram/channels/{id}": {
+          patch: { summary: "Instance Admin: update a Telegram channel's title or role (primary/replica/manifest)" },
+          delete: { summary: "Instance Admin: remove a Telegram channel (blocks with 409 if live chunk replicas exist unless ?force=true)" },
+        },
         "/telegram/channels/{id}/probe": { post: { summary: "Instance Admin: run 5-step end-to-end upload/download/SHA-256/delete probe on a Telegram channel" } },
-        "/telegram/channels/{id}": { delete: { summary: "Instance Admin: remove a Telegram channel" } },
         "/telegram/snapshot": { post: { summary: "Instance Admin: create and pin an ML-DSA-65 signed DR metadata snapshot in the manifest channel" } },
         "/s3-keys": { get: { summary: "List S3 keys" }, post: { summary: "Create scoped S3 key" } },
         "/s3-keys/{accessKeyId}": { patch: { summary: "Enable or disable an S3 access key" }, delete: { summary: "Revoke an S3 access key" } },
@@ -2356,11 +2365,16 @@ export function createManagementApi(deps: ManagementApiDeps) {
     const principal = await requireAuth(c.req.raw, true);
     if (!principal) return c.json({ error: "Unauthorized" }, 401);
     if (!requireAdminPerm(principal, "telegram:manage")) return c.json({ error: "Forbidden" }, 403);
-    const body = (await c.req.json().catch(() => ({}))) as { botIds?: string[] };
+    const body = (await c.req.json().catch(() => ({}))) as { botIds?: string[]; poolId?: string };
     const filterIds = Array.isArray(body.botIds) && body.botIds.length > 0 ? new Set(body.botIds) : null;
+    const filterPoolId = typeof body.poolId === "string" && body.poolId.trim() ? body.poolId.trim() : null;
 
     const allBots = await db.select().from(schema.telegramBots);
-    const targetBots = allBots.filter((b: any) => (filterIds ? filterIds.has(b.id) : Boolean(b.enabled)));
+    const targetBots = allBots.filter((b: any) => {
+      if (filterIds) return filterIds.has(b.id);
+      if (filterPoolId) return b.poolId === filterPoolId && Boolean(b.enabled);
+      return Boolean(b.enabled);
+    });
     if (targetBots.length === 0) {
       return c.json({ ok: true, migratedCount: 0, results: [] });
     }
@@ -2462,16 +2476,52 @@ export function createManagementApi(deps: ManagementApiDeps) {
   api.patch("/telegram/bots/:id", async (c) => {
     const principal = await requireAuth(c.req.raw, true);
     if (!requireAdminPerm(principal, "telegram:manage")) return c.json({ error: "Forbidden" }, 403);
-    const body = (await c.req.json()) as { enabled?: boolean; weight?: number; maxConcurrency?: number };
+    const body = (await c.req.json().catch(() => ({}))) as {
+      label?: string;
+      enabled?: boolean;
+      weight?: number;
+      maxConcurrency?: number;
+    };
+    const botId = c.req.param("id");
+    const patch: Record<string, unknown> = {};
+    if (typeof body.label === "string" && body.label.trim().length > 0) {
+      patch.label = body.label.trim().slice(0, 100);
+    }
+    if (typeof body.enabled === "boolean") patch.enabled = body.enabled;
+    if (typeof body.weight === "number" && Number.isFinite(body.weight)) {
+      patch.weight = Math.max(1, Math.min(100, Math.floor(body.weight)));
+    }
+    if (typeof body.maxConcurrency === "number" && Number.isFinite(body.maxConcurrency)) {
+      patch.maxConcurrency = Math.max(1, Math.min(16, Math.floor(body.maxConcurrency)));
+    }
+    if (Object.keys(patch).length > 0) {
+      await db.update(schema.telegramBots).set(patch).where(eq(schema.telegramBots.id, botId));
+    }
+    await logAudit(principal, "telegram:update_bot", botId, "ok", patch);
+    return c.json({ ok: true });
+  });
+
+  api.post("/telegram/bots/:id/probe", async (c) => {
+    const principal = await requireAuth(c.req.raw);
+    if (!requireAdminPerm(principal, "telegram:manage")) return c.json({ error: "Forbidden" }, 403);
+    const botId = c.req.param("id");
+    const [botRow] = await db.select().from(schema.telegramBots).where(eq(schema.telegramBots.id, botId)).limit(1);
+    if (!botRow) return c.json({ error: "Telegram bot not found" }, 404);
+    const masterKey = await normalizeMasterKey(deps.masterEncryptionKey);
+    const rawToken = await decryptSecretString(masterKey, botRow.encToken);
+    const [pool] = await db.select().from(schema.storagePools).where(eq(schema.storagePools.id, botRow.poolId)).limit(1);
+    const { transport } = await deps.engine.resolveActiveTransport(pool?.transportMode, pool?.processorNodeId);
+    const probe = await transport.testBot(rawToken);
+    const now = Date.now();
     await db
       .update(schema.telegramBots)
       .set({
-        ...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
-        ...(typeof body.weight === "number" ? { weight: body.weight } : {}),
-        ...(typeof body.maxConcurrency === "number" ? { maxConcurrency: body.maxConcurrency } : {}),
+        lastHealthStatus: probe.ok ? "healthy" : "error",
+        lastHealthCheckAt: now,
+        ...(probe.username ? { username: probe.username } : {}),
       })
-      .where(eq(schema.telegramBots.id, c.req.param("id")));
-    return c.json({ ok: true });
+      .where(eq(schema.telegramBots.id, botId));
+    return c.json(probe);
   });
 
   api.delete("/telegram/bots/:id", async (c) => {
@@ -2499,6 +2549,30 @@ export function createManagementApi(deps: ManagementApiDeps) {
     });
     await logAudit(principal, "telegram:add_channel", `${d.title} (${d.chatId})`, "ok");
     return c.json({ id }, 201);
+  });
+
+  api.patch("/telegram/channels/:id", async (c) => {
+    const principal = await requireAuth(c.req.raw, true);
+    if (!requireAdminPerm(principal, "telegram:manage")) return c.json({ error: "Forbidden" }, 403);
+    const chId = c.req.param("id");
+    const [existing] = await db.select().from(schema.telegramChannels).where(eq(schema.telegramChannels.id, chId)).limit(1);
+    if (!existing) return c.json({ error: "Channel not found" }, 404);
+    const body = (await c.req.json().catch(() => ({}))) as {
+      title?: string;
+      role?: "primary" | "replica" | "manifest";
+    };
+    const patch: Record<string, unknown> = {};
+    if (typeof body.title === "string" && body.title.trim().length > 0) {
+      patch.title = body.title.trim().slice(0, 160);
+    }
+    if (body.role === "primary" || body.role === "replica" || body.role === "manifest") {
+      patch.role = body.role;
+    }
+    if (Object.keys(patch).length > 0) {
+      await db.update(schema.telegramChannels).set(patch).where(eq(schema.telegramChannels.id, chId));
+    }
+    await logAudit(principal, "telegram:update_channel", existing.title, "ok", { channelId: chId, ...patch });
+    return c.json({ ok: true });
   });
 
   api.post("/telegram/channels/:id/probe", async (c) => {
@@ -2542,7 +2616,30 @@ export function createManagementApi(deps: ManagementApiDeps) {
   api.delete("/telegram/channels/:id", async (c) => {
     const principal = await requireAuth(c.req.raw, true);
     if (!requireAdminPerm(principal, "telegram:manage")) return c.json({ error: "Forbidden" }, 403);
-    await db.delete(schema.telegramChannels).where(eq(schema.telegramChannels.id, c.req.param("id")));
+    const chId = c.req.param("id");
+    const force = c.req.query("force") === "true" || c.req.query("force") === "1";
+    const [existing] = await db.select().from(schema.telegramChannels).where(eq(schema.telegramChannels.id, chId)).limit(1);
+    if (!existing) return c.json({ error: "Channel not found" }, 404);
+    if (!force) {
+      const [repRow] = await db
+        .select({ total: sql<number>`COUNT(*)` })
+        .from(schema.chunkReplicas)
+        .where(eq(schema.chunkReplicas.channelId, chId));
+      const liveReplicas = Number(repRow?.total ?? 0);
+      if (liveReplicas > 0) {
+        return c.json(
+          {
+            error: `Cannot remove channel '${existing.title}': ${liveReplicas} live chunk replica(s) are stored here. Migrate objects to another pool or run GC cleanup first.`,
+          },
+          409,
+        );
+      }
+    }
+    await db.delete(schema.telegramChannels).where(eq(schema.telegramChannels.id, chId));
+    await logAudit(principal, "telegram:remove_channel", `${existing.title} (${existing.chatId})`, "warn", {
+      channelId: chId,
+      force,
+    });
     return c.json({ ok: true });
   });
 
