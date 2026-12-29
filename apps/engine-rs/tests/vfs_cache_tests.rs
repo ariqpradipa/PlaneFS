@@ -430,3 +430,164 @@ async fn rmdir_preserves_trailing_slash_folder_marker_over_http_and_memory_backe
         ]
     );
 }
+
+#[tokio::test]
+async fn concurrent_commit_rename_truncate_remove_and_rmdir_leave_zero_zombie_objects() {
+    use planefs_engine::vfs::backend::{ByteRangePatch, VfsBackend};
+    use planefs_engine::vfs::inode::SetAttrReq;
+    use planefs_engine::vfs::{DirEntry, ObjectStat, VfsResult};
+    use std::path::Path;
+    use std::time::Duration;
+
+    /// Wrapper backend that injects a brief upload latency on `put_object` to deterministically
+    /// exercise concurrent `commit()` vs `rename()` / `remove()` races (reproducing NFSv3 QA Bug #3).
+    struct SlowPutBackend {
+        inner: Arc<MemoryVfsBackend>,
+        put_delay: Duration,
+    }
+
+    #[async_trait::async_trait]
+    impl VfsBackend for SlowPutBackend {
+        async fn list_dir(&self, prefix: &str) -> VfsResult<Vec<DirEntry>> {
+            self.inner.list_dir(prefix).await
+        }
+        async fn stat(&self, path: &str) -> VfsResult<ObjectStat> {
+            self.inner.stat(path).await
+        }
+        async fn read_range(&self, path: &str, offset: u64, len: u64) -> VfsResult<Bytes> {
+            self.inner.read_range(path, offset, len).await
+        }
+        async fn put_object(
+            &self,
+            path: &str,
+            data: Bytes,
+            content_type: Option<&str>,
+        ) -> VfsResult<ObjectStat> {
+            tokio::time::sleep(self.put_delay).await;
+            self.inner.put_object(path, data, content_type).await
+        }
+        async fn put_object_from_file(
+            &self,
+            path: &str,
+            file_path: &Path,
+            size: u64,
+            content_type: Option<&str>,
+        ) -> VfsResult<ObjectStat> {
+            tokio::time::sleep(self.put_delay).await;
+            self.inner
+                .put_object_from_file(path, file_path, size, content_type)
+                .await
+        }
+        async fn patch_object(
+            &self,
+            path: &str,
+            new_size: u64,
+            patches: Vec<ByteRangePatch>,
+            content_type: Option<&str>,
+        ) -> VfsResult<ObjectStat> {
+            self.inner
+                .patch_object(path, new_size, patches, content_type)
+                .await
+        }
+        async fn delete_object(&self, path: &str) -> VfsResult<()> {
+            self.inner.delete_object(path).await
+        }
+        async fn copy_object(&self, src_path: &str, dst_path: &str) -> VfsResult<ObjectStat> {
+            self.inner.copy_object(src_path, dst_path).await
+        }
+        async fn rename_prefix(&self, old_prefix: &str, new_prefix: &str) -> VfsResult<u64> {
+            self.inner.rename_prefix(old_prefix, new_prefix).await
+        }
+        async fn mkdir(&self, path: &str) -> VfsResult<ObjectStat> {
+            self.inner.mkdir(path).await
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let mem = Arc::new(MemoryVfsBackend::new());
+    let slow = Arc::new(SlowPutBackend {
+        inner: Arc::clone(&mem),
+        put_delay: Duration::from_millis(80),
+    });
+    let vfs = Arc::new(
+        PlaneFsVfs::open(
+            slow,
+            VfsConfig::with_staging_dir("proto-qa-test", tmp.path().to_path_buf()),
+        )
+        .unwrap(),
+    );
+
+    // 1. Reproduce exact NFSv3 QA sequence while a background `commit()` is racing!
+    let dir_a = vfs.mkdir(ROOT_INO, "nfs_a", 0o755).await.unwrap();
+    let dir_b = vfs.mkdir(ROOT_INO, "nfs_b", 0o755).await.unwrap();
+    let f1 = vfs.create(dir_a.ino, "f1.bin", 0o644, true).await.unwrap();
+    let payload = vec![0x42u8; 2 * 1024 * 1024];
+    vfs.write(f1.ino, 0, &payload, SyncMode::Unstable)
+        .await
+        .unwrap();
+
+    // Launch background commit (simulating 1s flush_debounced or async COMMIT3) and immediately race rename!
+    let vfs_bg = Arc::clone(&vfs);
+    let bg_commit = tokio::spawn(async move { vfs_bg.commit(f1.ino).await });
+    tokio::time::sleep(Duration::from_millis(15)).await;
+
+    vfs.rename(dir_a.ino, "f1.bin", dir_a.ino, "f2.bin")
+        .await
+        .unwrap();
+    let _ = bg_commit.await.unwrap();
+
+    vfs.rename(dir_a.ino, "f2.bin", dir_b.ino, "f3.bin")
+        .await
+        .unwrap();
+    vfs.setattr(
+        f1.ino,
+        SetAttrReq {
+            size: Some(4096),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    vfs.remove(dir_b.ino, "f3.bin").await.unwrap();
+    vfs.rmdir(ROOT_INO, "nfs_a").await.unwrap();
+    vfs.rmdir(ROOT_INO, "nfs_b").await.unwrap();
+    vfs.flush_all().await.unwrap();
+
+    // ZERO zombies in S3!
+    assert!(mem.get_sync("nfs_a/f1.bin").is_none());
+    assert!(mem.get_sync("nfs_a/f2.bin").is_none());
+    assert!(mem.get_sync("nfs_b/f3.bin").is_none());
+    assert!(mem.get_sync("nfs_a/").is_none());
+    assert!(mem.get_sync("nfs_b/").is_none());
+    assert!(mem.list_dir("").await.unwrap().is_empty());
+
+    // 2. O_TRUNC (truncate to 0) on an existing remote object followed immediately by unlink MUST delete remote key!
+    mem.put_sync("existing.bin", b"REMOTE-DATA-12345".as_slice());
+    let ex = vfs.lookup(ROOT_INO, "existing.bin").await.unwrap();
+    vfs.setattr(
+        ex.ino,
+        SetAttrReq {
+            size: Some(0),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    vfs.remove(ROOT_INO, "existing.bin").await.unwrap();
+    assert!(mem.get_sync("existing.bin").is_none());
+
+    // 3. Partial patch on existing remote object followed immediately by rename preserves untouched bytes & deletes old key!
+    mem.put_sync("patch_src.bin", b"AAAAAAAAAA_BBBBBBBBBB".as_slice());
+    let ps = vfs.lookup(ROOT_INO, "patch_src.bin").await.unwrap();
+    vfs.write(ps.ino, 11, b"CCCCCCCCCC", SyncMode::Unstable)
+        .await
+        .unwrap();
+    vfs.rename(ROOT_INO, "patch_src.bin", ROOT_INO, "patch_dst.bin")
+        .await
+        .unwrap();
+    assert!(mem.get_sync("patch_src.bin").is_none());
+    assert_eq!(
+        mem.get_sync("patch_dst.bin").unwrap(),
+        Bytes::from_static(b"AAAAAAAAAA_CCCCCCCCCC")
+    );
+}

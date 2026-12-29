@@ -145,9 +145,23 @@ pub struct PlaneFsVfs {
     backend: Arc<dyn VfsBackend>,
     config: VfsConfig,
     state: Arc<Mutex<VfsState>>,
+    /// Per-inode async lock serializing remote mutations (`commit`, `rename`, `remove`) so
+    /// background debounced flushes can never race with `NFS3_RENAME` / `NFS3_REMOVE` / `COMMIT3`
+    /// and leave orphaned zombie objects in S3/Telegram.
+    inode_io_locks: std::sync::Mutex<std::collections::HashMap<u64, Arc<Mutex<()>>>>,
 }
 
 impl PlaneFsVfs {
+    fn inode_io_lock(&self, ino: u64) -> Arc<Mutex<()>> {
+        let mut map = self.inode_io_locks.lock().unwrap();
+        Arc::clone(map.entry(ino).or_insert_with(|| Arc::new(Mutex::new(()))))
+    }
+
+    fn cleanup_inode_io_lock(&self, ino: u64) {
+        let mut map = self.inode_io_locks.lock().unwrap();
+        map.remove(&ino);
+    }
+
     pub fn open(backend: Arc<dyn VfsBackend>, config: VfsConfig) -> VfsResult<Self> {
         let cache = SparseWriteBackCache::open(&config.staging_dir)?;
         let mut inodes = InodeTable::new();
@@ -174,6 +188,7 @@ impl PlaneFsVfs {
                 prefetcher,
                 dir_synced_at: std::collections::HashMap::new(),
             })),
+            inode_io_locks: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -546,10 +561,16 @@ impl PlaneFsVfs {
     }
 
     pub async fn commit(&self, ino: u64) -> VfsResult<InodeAttr> {
+        let io_lock = self.inode_io_lock(ino);
+        let _io_guard = io_lock.lock().await;
+        self.commit_locked(ino).await
+    }
+
+    async fn commit_locked(&self, ino: u64) -> VfsResult<InodeAttr> {
         if self.config.read_only {
             return Err(VfsError::ReadOnly);
         }
-        let (path, needs_base, is_dirty, ephemeral_only, logical_size, dirty_ranges, stage_path, remote_size) = {
+        let (path, needs_base, is_dirty, ephemeral_only, logical_size, dirty_ranges, stage_path, remote_size, edit_seq) = {
             let state = self.state.lock().await;
             let attr = state
                 .inodes
@@ -571,6 +592,7 @@ impl PlaneFsVfs {
                 staged.dirty_ranges.clone(),
                 state.cache.stage_file_path(ino),
                 attr.size,
+                staged.edit_seq,
             )
         };
 
@@ -666,11 +688,23 @@ impl PlaneFsVfs {
         };
 
         let mut state = self.state.lock().await;
-        state.cache.mark_committed(ino)?;
+        let fully_committed = state.cache.mark_committed_if_seq(ino, edit_seq)?;
         state.prefetcher.invalidate(ino);
-        state
-            .inodes
-            .update_size_and_mtime(ino, stat.size, stat.mtime, stat.etag)
+        if fully_committed {
+            state
+                .inodes
+                .update_size_and_mtime(ino, stat.size, stat.mtime, stat.etag)
+        } else {
+            // Newer uncommitted writes arrived while uploading; keep live staged size!
+            let mut attr = state
+                .inodes
+                .get(ino)
+                .ok_or_else(|| VfsError::NotFound(format!("inode {ino}")))?;
+            if let Some(staged) = state.cache.get_staged(ino) {
+                attr.size = staged.logical_size;
+            }
+            Ok(attr)
+        }
     }
 
     pub async fn create(
@@ -770,30 +804,40 @@ impl PlaneFsVfs {
             return Err(VfsError::ReadOnly);
         }
         // Ensure inode table knows about remote object if not yet cached
-        let _ = self.lookup(parent_ino, name).await?;
+        let target = self.lookup(parent_ino, name).await?;
 
+        // Serialize against any in-flight commit()/rename() on this inode so an older upload
+        // can never complete AFTER unlink and re-create a zombie object in S3/Telegram!
+        let io_lock = self.inode_io_lock(target.ino);
         let (ino, path, removed_now, was_local_only) = {
-            let mut state = self.state.lock().await;
-            let (ino, path, removed_now) = state.inodes.unlink(parent_ino, name)?;
-            let was_local_only = state
-                .cache
-                .get_staged(ino)
-                .map(|s| s.created_locally)
-                .unwrap_or(false);
-            if removed_now {
-                let _ = state.cache.discard(ino);
-                state.prefetcher.invalidate(ino);
+            let _io_guard = io_lock.lock().await;
+            let (ino, path, removed_now, was_local_only) = {
+                let mut state = self.state.lock().await;
+                let (ino, path, removed_now) = state.inodes.unlink(parent_ino, name)?;
+                let was_local_only = state
+                    .cache
+                    .get_staged(ino)
+                    .map(|s| s.created_locally)
+                    .unwrap_or(false);
+                if removed_now {
+                    let _ = state.cache.discard(ino);
+                    state.prefetcher.invalidate(ino);
+                }
+                (ino, path, removed_now, was_local_only)
+            };
+
+            if !was_local_only {
+                match self.backend.delete_object(&path).await {
+                    Ok(()) | Err(VfsError::NotFound(_)) => {}
+                    Err(e) => return Err(e),
+                }
             }
             (ino, path, removed_now, was_local_only)
         };
-
-        if !was_local_only {
-            match self.backend.delete_object(&path).await {
-                Ok(()) | Err(VfsError::NotFound(_)) => {}
-                Err(e) => return Err(e),
-            }
+        if removed_now {
+            self.cleanup_inode_io_lock(ino);
         }
-        let _ = (ino, removed_now);
+        let _ = (path, was_local_only);
         Ok(())
     }
 
@@ -808,12 +852,20 @@ impl PlaneFsVfs {
         // Refresh remote children to verify truly empty
         self.refresh_dir_if_needed(target.ino, true).await?;
 
-        let (_ino, path) = {
+        let (dir_ino, path) = {
             let mut state = self.state.lock().await;
             state.inodes.rmdir(parent_ino, name)?
         };
-        let _ = self.backend.delete_object(&format!("{path}/")).await;
-        let _ = self.backend.delete_object(&path).await;
+        // Delete trailing-slash 0-byte `application/x-directory` marker and surface real backend errors
+        match self.backend.delete_object(&format!("{path}/")).await {
+            Ok(()) | Err(VfsError::NotFound(_)) => {}
+            Err(e) => return Err(e),
+        }
+        match self.backend.delete_object(&path).await {
+            Ok(()) | Err(VfsError::NotFound(_)) => {}
+            Err(e) => return Err(e),
+        }
+        self.cleanup_inode_io_lock(dir_ino);
         Ok(())
     }
 
@@ -829,6 +881,11 @@ impl PlaneFsVfs {
             return Err(VfsError::ReadOnly);
         }
         let src_attr = self.lookup(old_parent, old_name).await?;
+
+        // Serialize against any in-flight commit()/remove() on this inode!
+        let io_lock = self.inode_io_lock(src_attr.ino);
+        let _io_guard = io_lock.lock().await;
+
         let old_path = {
             let state = self.state.lock().await;
             state
@@ -853,6 +910,23 @@ impl PlaneFsVfs {
 
         if old_path == new_path {
             return Ok(src_attr);
+        }
+
+        // If an existing remote file has uncommitted dirty changes (e.g., partial write or truncate),
+        // flush at `old_path` FIRST so `patch_object` splices the existing remote object before we
+        // perform the O(1) zero-copy rename (`copy_object(old -> new)` + `delete_object(old)`).
+        if src_attr.kind == EntryKind::RegularFile {
+            let needs_pre_commit = {
+                let state = self.state.lock().await;
+                state
+                    .cache
+                    .get_staged(src_attr.ino)
+                    .map(|s| s.is_dirty() && !s.created_locally && !s.ephemeral_only)
+                    .unwrap_or(false)
+            };
+            if needs_pre_commit {
+                self.commit_locked(src_attr.ino).await?;
+            }
         }
 
         // Update inode table & staged cache atomically first (preserving ino & generation!)
@@ -884,20 +958,26 @@ impl PlaneFsVfs {
             (moved, dirty, local_only)
         };
 
-        // Sync rename to backend
+        // Sync rename to backend (NEVER silently swallow non-NotFound delete errors!)
         if moved_attr.kind == EntryKind::RegularFile {
             if was_dirty {
-                // If an editor temp file (~WRL*.tmp) was renamed to a real file, commit now!
+                // If an editor temp file (~WRL*.tmp) or freshly-created file was renamed to a real file, commit now!
                 if !is_ephemeral_temp_name(&new_path) {
-                    let _ = self.commit(moved_attr.ino).await?;
+                    let _ = self.commit_locked(moved_attr.ino).await?;
                     if !was_local_only {
-                        let _ = self.backend.delete_object(&old_path).await;
+                        match self.backend.delete_object(&old_path).await {
+                            Ok(()) | Err(VfsError::NotFound(_)) => {}
+                            Err(e) => return Err(e),
+                        }
                     }
                 }
             } else {
                 // Pure O(1) server-side zero-copy rename!
                 self.backend.copy_object(&old_path, &new_path).await?;
-                let _ = self.backend.delete_object(&old_path).await;
+                match self.backend.delete_object(&old_path).await {
+                    Ok(()) | Err(VfsError::NotFound(_)) => {}
+                    Err(e) => return Err(e),
+                }
             }
         } else if moved_attr.kind == EntryKind::Directory {
             // Instant O(1) server-side metadata-only non-empty folder/prefix rename!

@@ -312,9 +312,17 @@ impl ScsiExecutor {
         }
         let alloc_len = u32::from_be_bytes([cdb[10], cdb[11], cdb[12], cdb[13]]) as usize;
         let last_lba = self.store.total_sectors().saturating_sub(1);
+        let sector_size = self.store.sector_size();
         let mut resp = vec![0u8; 32];
         resp[0..8].copy_from_slice(&last_lba.to_be_bytes());
-        resp[8..12].copy_from_slice(&self.store.sector_size().to_be_bytes());
+        resp[8..12].copy_from_slice(&sector_size.to_be_bytes());
+        // Byte 13 low nibble: LOGICAL BLOCKS PER PHYSICAL BLOCK EXPONENT (2^exp logical blocks per physical block).
+        // Expose 4 KiB physical alignment for 512e (exp=3) and native 4Kn (exp=0) for 4096-byte sectors.
+        resp[13] = if sector_size < 4096 {
+            (4096u32 / sector_size).trailing_zeros() as u8
+        } else {
+            0
+        };
         // Byte 14: LBPME=1 (bit 7), LBPRZ=1 (bit 6)
         resp[14] = 0xC0;
         if alloc_len < resp.len() {

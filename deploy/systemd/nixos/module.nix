@@ -362,12 +362,15 @@ in
 
       environment = {
         PLANEFS_API_URL = "http://127.0.0.1:${toString cfg.port}";
+        PLANEFS_URL = "http://127.0.0.1:${toString cfg.port}";
+        PLANEFS_SYNC_BUNDLE = "true";
         PLANEFS_GATEWAY_HOST = cfg.gatewayBindIp;
         PLANEFS_GATEWAY_HEALTH_PORT = "8090";
         PLANEFS_ENABLE_NFS = lib.boolToString enableNfs;
         PLANEFS_ENABLE_ISCSI = lib.boolToString enableIscsi;
         PLANEFS_ISCSI_WAL_DIR = "${cfg.dataDir}/wal";
         PLANEFS_GATEWAY_CACHE_DIR = "${cfg.dataDir}/cache/gateway";
+        PLANEFS_CACHE_DIR = "${cfg.dataDir}/cache/gateway";
       };
 
       serviceConfig = {

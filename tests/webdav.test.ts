@@ -1433,5 +1433,174 @@ describe("PlaneFS Native WebDAV (RFC 4918 Class 2 + RFC 4331 + OS/Media + Securi
       expect(afterBan.status).toBe(401);
       expect(afterBan.headers.get("www-authenticate")).toContain('Basic realm="PlaneFS WebDAV"');
     });
+
+    it("handles underscore (_), percent (%), bang (!), case-sensitivity, and Unicode prefixes identically across WebDAV, S3, Management API, and MCP", async () => {
+      const auth = basicHeader(aliceDavUser, aliceDavPass);
+
+      // 1. Create folders with `_`, case sibling `Dir_a/`, `%`/`!`, and emoji Unicode `📁_media/`
+      for (const dir of ["dir_a", "Dir_a", "dir_b", "100%_test!folder", "📁_media"]) {
+        const mk = await fetch(`${baseURL}/_planefs/dav/${BUCKET_A}/${encodeURIComponent(dir)}/`, {
+          method: "MKCOL",
+          headers: { authorization: auth },
+        });
+        expect(mk.status).toBe(201);
+      }
+
+      const files: Array<[string, string]> = [
+        ["dir_a/locktest.txt", "lower-dir-a"],
+        ["Dir_a/upper.txt", "upper-dir-a"],
+        ["dir_b/f1_moved.bin", "payload-dir-b"],
+        ["100%_test!folder/spec_file.txt", "percent-and-bang"],
+        ["📁_media/clip_01.txt", "emoji-underscore"],
+      ];
+      for (const [key, body] of files) {
+        const encoded = key.split("/").map(encodeURIComponent).join("/");
+        const put = await fetch(`${baseURL}/_planefs/dav/${BUCKET_A}/${encoded}`, {
+          method: "PUT",
+          headers: { authorization: auth, "content-type": "text/plain" },
+          body,
+        });
+        expect(put.status).toBe(201);
+      }
+
+      // 2. WebDAV PROPFIND Depth: 1 on `dir_a/` lists `locktest.txt` and MUST NOT leak `Dir_a/upper.txt`
+      const pfLower = await fetch(`${baseURL}/_planefs/dav/${BUCKET_A}/dir_a/`, {
+        method: "PROPFIND",
+        headers: { authorization: auth, depth: "1" },
+      });
+      expect(pfLower.status).toBe(207);
+      const pfLowerXml = await pfLower.text();
+      expect(pfLowerXml).toContain("locktest.txt");
+      expect(pfLowerXml).not.toContain("upper.txt");
+
+      // WebDAV PROPFIND on `%`/`!` and Unicode emoji+underscore folders
+      const pfSpecial = await fetch(
+        `${baseURL}/_planefs/dav/${BUCKET_A}/${encodeURIComponent("100%_test!folder")}/`,
+        { method: "PROPFIND", headers: { authorization: auth, depth: "1" } },
+      );
+      expect(pfSpecial.status).toBe(207);
+      expect(await pfSpecial.text()).toContain("spec_file.txt");
+
+      const pfEmoji = await fetch(
+        `${baseURL}/_planefs/dav/${BUCKET_A}/${encodeURIComponent("📁_media")}/`,
+        { method: "PROPFIND", headers: { authorization: auth, depth: "1" } },
+      );
+      expect(pfEmoji.status).toBe(207);
+      expect(await pfEmoji.text()).toContain("clip_01.txt");
+
+      // 3. WebDAV COPY & MOVE on underscore folder `dir_b/`
+      const copyRes = await fetch(`${baseURL}/_planefs/dav/${BUCKET_A}/dir_b/`, {
+        method: "COPY",
+        headers: {
+          authorization: auth,
+          destination: `${baseURL}/_planefs/dav/${BUCKET_A}/dir_b_copied/`,
+          depth: "infinity",
+        },
+      });
+      expect(copyRes.status).toBe(201);
+      const copiedGet = await fetch(`${baseURL}/_planefs/dav/${BUCKET_A}/dir_b_copied/f1_moved.bin`, {
+        headers: { authorization: auth },
+      });
+      expect(copiedGet.status).toBe(200);
+      expect(await copiedGet.text()).toBe("payload-dir-b");
+
+      const moveRes = await fetch(`${baseURL}/_planefs/dav/${BUCKET_A}/dir_b/`, {
+        method: "MOVE",
+        headers: {
+          authorization: auth,
+          destination: `${baseURL}/_planefs/dav/${BUCKET_A}/dir_b_renamed/`,
+        },
+      });
+      expect(moveRes.status).toBe(201);
+      expect(
+        (await fetch(`${baseURL}/_planefs/dav/${BUCKET_A}/dir_b_renamed/f1_moved.bin`, { headers: { authorization: auth } }))
+          .status,
+      ).toBe(200);
+      expect(
+        (await fetch(`${baseURL}/_planefs/dav/${BUCKET_A}/dir_b/f1_moved.bin`, { headers: { authorization: auth } })).status,
+      ).toBe(404);
+
+      // 4. WebDAV Depth: infinity LOCK + recursive DELETE on `dir_b_renamed/` leaves ZERO orphans
+      const lockRes = await fetch(`${baseURL}/_planefs/dav/${BUCKET_A}/dir_b_renamed/`, {
+        method: "LOCK",
+        headers: { authorization: auth, depth: "infinity", "content-type": "application/xml" },
+        body: `<?xml version="1.0"?><d:lockinfo xmlns:d="DAV:"><d:lockscope><d:exclusive/></d:lockscope><d:locktype><d:write/></d:locktype></d:lockinfo>`,
+      });
+      expect(lockRes.status).toBe(200);
+      const lockToken = lockRes.headers.get("lock-token")!;
+      expect(lockToken).toBeTruthy();
+
+      const delRenamed = await fetch(`${baseURL}/_planefs/dav/${BUCKET_A}/dir_b_renamed/`, {
+        method: "DELETE",
+        headers: { authorization: auth, if: `(${lockToken})` },
+      });
+      expect(delRenamed.status).toBe(204);
+      expect(
+        (await fetch(`${baseURL}/_planefs/dav/${BUCKET_A}/dir_b_renamed/f1_moved.bin`, { headers: { authorization: auth } }))
+          .status,
+      ).toBe(404);
+
+      // 5. Management API `GET /buckets/:name/objects` (used by Console, FUSE, NFS, SMB!)
+      const mgmtDirA = await fetch(
+        `${baseURL}/_planefs/api/v1/buckets/${BUCKET_A}/objects?prefix=${encodeURIComponent("dir_a/")}&delimiter=/`,
+        { headers: { authorization: `Bearer ${aliceMcpToken}` } },
+      );
+      expect(mgmtDirA.status).toBe(200);
+      const mgmtDirABody = (await mgmtDirA.json()) as { objects: Array<{ key: string }> };
+      expect(mgmtDirABody.objects.map((o) => o.key)).toContain("dir_a/locktest.txt");
+      expect(mgmtDirABody.objects.map((o) => o.key)).not.toContain("Dir_a/upper.txt");
+
+      const mgmtPrefix = await fetch(
+        `${baseURL}/_planefs/api/v1/buckets/${BUCKET_A}/objects?prefix=${encodeURIComponent("dir_")}&delimiter=/`,
+        { headers: { authorization: `Bearer ${aliceMcpToken}` } },
+      );
+      expect(mgmtPrefix.status).toBe(200);
+      const mgmtPrefixBody = (await mgmtPrefix.json()) as { folders: Array<{ prefix: string }> };
+      expect(mgmtPrefixBody.folders.map((f) => f.prefix)).toContain("dir_a/");
+      expect(mgmtPrefixBody.folders.map((f) => f.prefix)).toContain("dir_b_copied/");
+      expect(mgmtPrefixBody.folders.map((f) => f.prefix)).not.toContain("Dir_a/");
+
+      // 6. MCP `planefs_list_objects` with `prefix: "dir_a/"` and `prefix: "dir_"`
+      const mcpList = await fetch(`${baseURL}/_planefs/mcp`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${aliceMcpToken}`,
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 99,
+          method: "tools/call",
+          params: {
+            name: "planefs_list_objects",
+            arguments: { bucket: BUCKET_A, prefix: "dir_" },
+          },
+        }),
+      });
+      expect(mcpList.status).toBe(200);
+      const mcpJson = (await mcpList.json()) as any;
+      const mcpKeys: string[] = mcpJson.result.structuredContent.objects.map((o: any) => o.key);
+      expect(mcpKeys).toContain("dir_a/locktest.txt");
+      expect(mcpKeys).toContain("dir_b_copied/f1_moved.bin");
+      expect(mcpKeys).not.toContain("Dir_a/upper.txt");
+
+      // 7. S3 `ListObjectsV2` via `@aws-sdk/client-s3` with `Prefix: "dir_a/"` and `Prefix: "100%_"`
+      const { S3Client, ListObjectsV2Command } = await import("@aws-sdk/client-s3");
+      const s3 = new S3Client({
+        region: "us-east-1",
+        endpoint: baseURL,
+        forcePathStyle: true,
+        credentials: { accessKeyId: aliceS3AccessKey, secretAccessKey: aliceS3SecretKey },
+      });
+      const s3Lower = await s3.send(new ListObjectsV2Command({ Bucket: BUCKET_A, Prefix: "dir_a/" }));
+      const s3LowerKeys = (s3Lower.Contents ?? []).map((c) => c.Key);
+      expect(s3LowerKeys).toContain("dir_a/locktest.txt");
+      expect(s3LowerKeys).not.toContain("Dir_a/upper.txt");
+
+      const s3Pct = await s3.send(new ListObjectsV2Command({ Bucket: BUCKET_A, Prefix: "100%_" }));
+      const s3PctKeys = (s3Pct.Contents ?? []).map((c) => c.Key);
+      expect(s3PctKeys).toContain("100%_test!folder/spec_file.txt");
+    });
   });
 });

@@ -45,11 +45,13 @@ struct Args {
     #[arg(long, env = "PLANEFS_GATEWAY_CONFIG")]
     config: Option<PathBuf>,
 
-    /// PlaneFS control-plane URL (for HTTP backend & optional /_planefs/api/v1/gateways/sync-bundle)
-    #[arg(long, env = "PLANEFS_URL")]
+    /// PlaneFS control-plane URL (for HTTP backend & optional /_planefs/api/v1/gateways/sync-bundle).
+    /// Reads PLANEFS_URL or falls back to PLANEFS_API_URL.
+    #[arg(long, visible_alias = "api-url", env = "PLANEFS_URL")]
     url: Option<String>,
 
-    /// Scoped gateway Bearer token
+    /// Scoped gateway Bearer token.
+    /// Reads PLANEFS_TOKEN or falls back to PLANEFS_GATEWAY_TOKEN.
     #[arg(long, env = "PLANEFS_TOKEN", default_value = "")]
     token: String,
 
@@ -141,6 +143,10 @@ struct Args {
     #[arg(long, env = "PLANEFS_ISCSI_SIZE_MIB", default_value_t = 1024)]
     iscsi_size_mib: u64,
 
+    /// iSCSI LUN logical sector size in bytes (512 or 4096)
+    #[arg(long, env = "PLANEFS_ISCSI_SECTOR_SIZE", default_value_t = 512)]
+    iscsi_sector_size: u32,
+
     /// Mandatory local NVMe WAL file path for RW iSCSI LUN
     #[arg(long, env = "PLANEFS_ISCSI_WAL_PATH")]
     iscsi_wal_path: Option<PathBuf>,
@@ -161,15 +167,12 @@ struct Args {
     #[arg(long, env = "PLANEFS_ISCSI_MUTUAL_SECRET")]
     iscsi_mutual_secret: Option<String>,
 
-    /// Slab encryption key material (64 hex chars or passphrase; never logs)
-    #[arg(
-        long,
-        env = "PLANEFS_ISCSI_SLAB_KEY",
-        default_value = "planefs-gateway-dev-slab-key"
-    )]
-    iscsi_slab_key: String,
+    /// Slab encryption key material (64 hex chars or passphrase; never logs).
+    /// Falls back to MASTER_ENCRYPTION_KEY if unset; fails closed unless PLANEFS_ALLOW_INSECURE_DEV=1.
+    #[arg(long, env = "PLANEFS_ISCSI_SLAB_KEY")]
+    iscsi_slab_key: Option<String>,
 
-    /// Local cache/staging root directory
+    /// Local cache/staging root directory (falls back to PLANEFS_GATEWAY_CACHE_DIR)
     #[arg(long, env = "PLANEFS_CACHE_DIR")]
     cache_dir: Option<PathBuf>,
 
@@ -185,6 +188,8 @@ struct Args {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ControlPlaneSyncBundle {
+    #[serde(default)]
+    generated_at: Option<String>,
     #[serde(default)]
     nfs_exports: Vec<ControlPlaneNfsExport>,
     #[serde(default)]
@@ -213,6 +218,8 @@ struct ControlPlaneIscsiLun {
     iqn: String,
     bucket: String,
     size_bytes: u64,
+    #[serde(default)]
+    logical_block_size: Option<u32>,
     #[serde(default)]
     read_only: bool,
     #[serde(default)]
@@ -265,6 +272,10 @@ struct IscsiLunBundleConfig {
     lun_id: String,
     bucket: String,
     size_mib: u64,
+    #[serde(default)]
+    size_bytes: Option<u64>,
+    #[serde(default)]
+    sector_size: Option<u32>,
     #[serde(default)]
     read_only: bool,
     #[serde(default)]
@@ -349,9 +360,9 @@ async fn fetch_sync_bundle(
         .await
         .map_err(|e| format!("failed to read sync-bundle body: {e}"))?;
 
-    // Prefer Control Plane GatewaySyncBundleDTO (camelCase: nfsExports, iscsiLuns)
+    // Prefer Control Plane GatewaySyncBundleDTO (camelCase: generatedAt, nfsExports, iscsiLuns)
     if let Ok(cp) = serde_json::from_str::<ControlPlaneSyncBundle>(&raw) {
-        if !cp.nfs_exports.is_empty() || !cp.iscsi_luns.is_empty() {
+        if cp.generated_at.is_some() || !cp.nfs_exports.is_empty() || !cp.iscsi_luns.is_empty() {
             let mut out = GatewayBundleConfig::default();
             if let (Some(bind), Some(exp)) = (
                 default_nfs_bind,
@@ -382,6 +393,8 @@ async fn fetch_sync_bundle(
                     lun_id: lun.id,
                     bucket: lun.bucket,
                     size_mib: (lun.size_bytes / (1024 * 1024)).max(16),
+                    size_bytes: Some(lun.size_bytes),
+                    sector_size: lun.logical_block_size,
                     read_only: lun.read_only,
                     wal_path,
                     chap_user: first_chap.as_ref().map(|c| c.username.clone()),
@@ -398,6 +411,67 @@ async fn fetch_sync_bundle(
 
     serde_json::from_str::<GatewayBundleConfig>(&raw)
         .map_err(|e| format!("invalid sync-bundle JSON: {e}"))
+}
+
+async fn fetch_sync_bundle_with_retry(
+    url: &str,
+    token: &str,
+    default_nfs_bind: Option<SocketAddr>,
+    default_portmap_bind: Option<SocketAddr>,
+    wal_dir: Option<&PathBuf>,
+) -> Result<GatewayBundleConfig, String> {
+    let mut last_err = String::new();
+    for attempt in 1..=10 {
+        match fetch_sync_bundle(
+            url,
+            token,
+            default_nfs_bind,
+            default_portmap_bind,
+            wal_dir,
+        )
+        .await
+        {
+            Ok(bundle) => return Ok(bundle),
+            Err(e) => {
+                last_err = e;
+                // Don't retry on hard auth failures (401/403)
+                if last_err.contains("HTTP 401") || last_err.contains("HTTP 403") {
+                    break;
+                }
+                if attempt < 10 {
+                    let delay_ms = (500 * attempt).min(2_000) as u64;
+                    warn!(
+                        attempt,
+                        delay_ms,
+                        error = %last_err,
+                        "control-plane sync-bundle not ready yet; retrying"
+                    );
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
+fn resolve_iscsi_slab_key(cli_key: Option<&str>) -> Result<String, String> {
+    if let Some(k) = cli_key.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(k.to_string());
+    }
+    if let Ok(mk) = std::env::var("MASTER_ENCRYPTION_KEY") {
+        let trimmed = mk.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+    if std::env::var("PLANEFS_ALLOW_INSECURE_DEV").ok().as_deref() == Some("1") {
+        warn!("PLANEFS_ISCSI_SLAB_KEY unset; using insecure dev fallback because PLANEFS_ALLOW_INSECURE_DEV=1");
+        return Ok("planefs-gateway-dev-slab-key".to_string());
+    }
+    Err(
+        "PLANEFS_ISCSI_SLAB_KEY (or MASTER_ENCRYPTION_KEY) is required for iSCSI PFENC1 slab encryption. Refusing to start with a hardcoded dev key!"
+            .to_string(),
+    )
 }
 
 #[tokio::main]
@@ -462,63 +536,84 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::fs::create_dir_all(wd)?;
     }
 
-    let should_sync = args.sync_bundle || (args.config.is_none() && effective_url.is_some() && !effective_token.is_empty());
+    let should_sync = args.sync_bundle
+        || (args.config.is_none() && effective_url.is_some() && !effective_token.is_empty());
 
     let mut bundle = if let Some(ref cfg_path) = args.config {
         let raw = std::fs::read_to_string(cfg_path)?;
         serde_json::from_str::<GatewayBundleConfig>(&raw)?
     } else if should_sync {
-        let url = effective_url
-            .as_deref()
-            .ok_or("--url / PLANEFS_API_URL is required with --sync-bundle")?;
-        match fetch_sync_bundle(
-            url,
-            &effective_token,
-            effective_nfs_bind,
-            effective_portmap_bind,
-            args.iscsi_wal_dir.as_ref(),
-        )
-        .await
-        {
-            Ok(b) => b,
-            Err(e) => {
-                warn!(error = %e, "sync-bundle fetch failed at startup; falling back to CLI/env defaults");
-                GatewayBundleConfig::default()
+        if effective_token.trim().is_empty() {
+            warn!("PLANEFS_SYNC_BUNDLE is enabled, but PLANEFS_TOKEN / PLANEFS_GATEWAY_TOKEN is empty; skipping protocol listeners until a scoped instance_admin token is configured");
+            GatewayBundleConfig::default()
+        } else {
+            let url = effective_url
+                .as_deref()
+                .ok_or("--url / PLANEFS_API_URL is required with --sync-bundle")?;
+            match fetch_sync_bundle_with_retry(
+                url,
+                &effective_token,
+                effective_nfs_bind,
+                effective_portmap_bind,
+                args.iscsi_wal_dir.as_ref(),
+            )
+            .await
+            {
+                Ok(b) => b,
+                Err(e) => {
+                    warn!(error = %e, "sync-bundle fetch failed after retries; refusing to fabricate insecure default exports/LUNs");
+                    GatewayBundleConfig::default()
+                }
             }
         }
     } else {
         GatewayBundleConfig::default()
     };
 
-    // Merge CLI/env defaults if no synced export/LUN was populated
-    if bundle.nfs.is_none() {
-        if let Some(nfs_bind) = effective_nfs_bind {
-            bundle.nfs = Some(NfsBundleConfig {
-                bind: nfs_bind,
-                export_path: args.nfs_export.clone(),
+    // Merge static CLI/env defaults ONLY when NOT running in control-plane sync-bundle mode
+    // (prevents fabricating phantom bucket="default" NFS exports or unauthenticated iSCSI lun0!).
+    if !should_sync {
+        if bundle.nfs.is_none() {
+            if let Some(nfs_bind) = effective_nfs_bind {
+                bundle.nfs = Some(NfsBundleConfig {
+                    bind: nfs_bind,
+                    export_path: args.nfs_export.clone(),
+                    bucket: args.nfs_bucket.clone(),
+                    tenant_id: Some("gateway".to_string()),
+                    read_only: args.nfs_read_only,
+                    portmap_bind: effective_portmap_bind,
+                });
+            }
+        }
+
+        if effective_iscsi_bind.is_some()
+            && bundle.iscsi_luns.is_empty()
+            && effective_wal_path.is_some()
+        {
+            bundle.iscsi_luns.push(IscsiLunBundleConfig {
+                target_iqn: args.iscsi_iqn.clone(),
+                lun_id: args.iscsi_lun_id.clone(),
                 bucket: args.nfs_bucket.clone(),
-                tenant_id: Some("gateway".to_string()),
-                read_only: args.nfs_read_only,
-                portmap_bind: effective_portmap_bind,
+                size_mib: args.iscsi_size_mib,
+                size_bytes: None,
+                sector_size: Some(args.iscsi_sector_size),
+                read_only: false,
+                wal_path: effective_wal_path.clone(),
+                chap_user: args.iscsi_chap_user.clone(),
+                chap_secret: args.iscsi_chap_secret.clone(),
+                mutual_user: args.iscsi_mutual_user.clone(),
+                mutual_secret: args.iscsi_mutual_secret.clone(),
+                allowed_initiators: Vec::new(),
+                allowed_cidrs: Vec::new(),
             });
         }
-    }
-
-    if effective_iscsi_bind.is_some() && bundle.iscsi_luns.is_empty() && effective_wal_path.is_some() {
-        bundle.iscsi_luns.push(IscsiLunBundleConfig {
-            target_iqn: args.iscsi_iqn.clone(),
-            lun_id: args.iscsi_lun_id.clone(),
-            bucket: args.nfs_bucket.clone(),
-            size_mib: args.iscsi_size_mib,
-            read_only: false,
-            wal_path: effective_wal_path.clone(),
-            chap_user: args.iscsi_chap_user.clone(),
-            chap_secret: args.iscsi_chap_secret.clone(),
-            mutual_user: args.iscsi_mutual_user.clone(),
-            mutual_secret: args.iscsi_mutual_secret.clone(),
-            allowed_initiators: Vec::new(),
-            allowed_cidrs: Vec::new(),
-        });
+    } else {
+        if effective_nfs_bind.is_some() && bundle.nfs.is_none() {
+            info!("NFS enabled, but 0 enabled NFS exports in control-plane sync-bundle");
+        }
+        if effective_iscsi_bind.is_some() && bundle.iscsi_luns.is_empty() {
+            info!("iSCSI enabled, but 0 enabled iSCSI LUNs in control-plane sync-bundle");
+        }
     }
 
     let mut active_vfs: Option<Arc<PlaneFsVfs>> = None;
@@ -595,66 +690,84 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut iscsi_stores: Vec<Arc<CowPfencBlockStore>> = Vec::new();
     let mut iscsi_handle = None;
     if let Some(iscsi_bind) = effective_iscsi_bind {
-        let slab_dek = normalize_master_key(&args.iscsi_slab_key);
-        let mut target_luns = Vec::new();
+        if !bundle.iscsi_luns.is_empty() {
+            let raw_slab_key = resolve_iscsi_slab_key(args.iscsi_slab_key.as_deref())?;
+            let slab_dek = normalize_master_key(&raw_slab_key);
+            let mut target_luns = Vec::new();
 
-        for lun in bundle.iscsi_luns {
-            let slab_backend: Arc<dyn SlabBackend> = if let Some(ref base_url) = effective_url {
-                let http = Arc::new(PlaneFsHttpBackend::new(PlaneFsHttpBackendConfig {
-                    base_url: base_url.clone(),
-                    bearer_token: effective_token.clone(),
-                    bucket: lun.bucket.clone(),
-                    timeout: Duration::from_secs(60),
-                })?);
-                Arc::new(PlaneFsHttpSlabBackend::new(http))
-            } else {
-                Arc::new(MemorySlabBackend::new())
-            };
+            for lun in bundle.iscsi_luns {
+                let slab_backend: Arc<dyn SlabBackend> = if let Some(ref base_url) = effective_url {
+                    let http = Arc::new(PlaneFsHttpBackend::new(PlaneFsHttpBackendConfig {
+                        base_url: base_url.clone(),
+                        bearer_token: effective_token.clone(),
+                        bucket: lun.bucket.clone(),
+                        timeout: Duration::from_secs(60),
+                    })?);
+                    Arc::new(PlaneFsHttpSlabBackend::new(http))
+                } else {
+                    Arc::new(MemorySlabBackend::new())
+                };
 
-            let mut bcfg = BlockStoreConfig::new(
-                &lun.lun_id,
-                lun.size_mib * 1024 * 1024,
-                lun.wal_path.clone(),
-                slab_dek,
-            );
-            bcfg.read_only = lun.read_only;
-            bcfg.bucket_id = lun.bucket.clone();
+                let total_size_bytes = lun
+                    .size_bytes
+                    .filter(|&b| b > 0)
+                    .unwrap_or_else(|| lun.size_mib * 1024 * 1024);
+                let mut bcfg = BlockStoreConfig::new(
+                    &lun.lun_id,
+                    total_size_bytes,
+                    lun.wal_path.clone(),
+                    slab_dek,
+                );
+                if let Some(ss) = lun.sector_size {
+                    if ss >= 512 && (65_536u32).is_multiple_of(ss) {
+                        bcfg.sector_size = ss;
+                    } else {
+                        warn!(
+                            lun = %lun.lun_id,
+                            requested_sector_size = ss,
+                            "ignoring unsupported logicalBlockSize; falling back to 512"
+                        );
+                    }
+                }
+                bcfg.read_only = lun.read_only;
+                bcfg.bucket_id = lun.bucket.clone();
 
-            let store = Arc::new(CowPfencBlockStore::open(bcfg, slab_backend)?);
-            iscsi_stores.push(Arc::clone(&store));
+                let store = Arc::new(CowPfencBlockStore::open(bcfg, slab_backend)?);
+                iscsi_stores.push(Arc::clone(&store));
 
-            let chap = match (lun.chap_user, lun.chap_secret) {
-                (Some(u), Some(s)) => Some(ChapCredentials {
-                    initiator_username: u,
-                    initiator_secret: s,
-                    mutual_username: lun.mutual_user,
-                    mutual_secret: lun.mutual_secret,
-                }),
-                _ => None,
-            };
-            let allowed_cidrs: Vec<IpNet> = lun
-                .allowed_cidrs
-                .iter()
-                .filter_map(|c| c.parse::<IpNet>().ok())
-                .collect();
+                let chap = match (lun.chap_user, lun.chap_secret) {
+                    (Some(u), Some(s)) => Some(ChapCredentials {
+                        initiator_username: u,
+                        initiator_secret: s,
+                        mutual_username: lun.mutual_user,
+                        mutual_secret: lun.mutual_secret,
+                    }),
+                    _ => None,
+                };
+                let allowed_cidrs: Vec<IpNet> = lun
+                    .allowed_cidrs
+                    .iter()
+                    .filter_map(|c| c.parse::<IpNet>().ok())
+                    .collect();
 
-            target_luns.push(TargetLunConfig {
-                target_iqn: lun.target_iqn,
-                store,
-                chap,
-                allowed_initiators: lun.allowed_initiators,
-                allowed_cidrs,
-            });
+                target_luns.push(TargetLunConfig {
+                    target_iqn: lun.target_iqn,
+                    store,
+                    chap,
+                    allowed_initiators: lun.allowed_initiators,
+                    allowed_cidrs,
+                });
+            }
+
+            let handle = IscsiTargetServer::new(IscsiTargetConfig {
+                bind_addr: iscsi_bind,
+                advertise_addr: None,
+                targets: target_luns,
+            })
+            .spawn()
+            .await?;
+            iscsi_handle = Some(handle);
         }
-
-        let handle = IscsiTargetServer::new(IscsiTargetConfig {
-            bind_addr: iscsi_bind,
-            advertise_addr: None,
-            targets: target_luns,
-        })
-        .spawn()
-        .await?;
-        iscsi_handle = Some(handle);
     }
 
     // 3. Lightweight Admin HTTP `/health` & `/metrics`

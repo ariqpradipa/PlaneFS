@@ -16,6 +16,7 @@ export * from "./media/mime.js";
 export * from "./media/stream-router.js";
 export * from "./security/hardening.js";
 export * from "./db/init-sqlite.js";
+export * from "./db/prefix-match.js";
 export * as pgSchema from "./db/schema.pg.js";
 export * as sqliteSchema from "./db/schema.sqlite.js";
 export * from "./s3/aws-chunked.js";

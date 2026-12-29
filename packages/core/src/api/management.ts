@@ -18,7 +18,7 @@ import {
   updateStoragePoolSchema,
   updateSystemSettingsSchema,
 } from "@planefs/contracts";
-import { and, asc, desc, eq, gte, inArray, isNull, like, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNull, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import type { PlanefsAuth } from "../auth/create-auth.js";
 import {
@@ -44,6 +44,7 @@ import {
   unwrapKeyBytes,
   wrapKeyBytes,
 } from "../crypto/pfenc.js";
+import { sqlPrefixMatch } from "../db/prefix-match.js";
 import * as schema from "../db/schema.sqlite.js";
 import { generatePresignedUrl } from "../s3/sigv4.js";
 import {
@@ -1239,7 +1240,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
           eq(schema.objectVersions.bucketId, bucket.id),
           eq(schema.objectVersions.isLatest, true),
           eq(schema.objectVersions.isDeleteMarker, false),
-          ...(prefix ? [like(schema.objectVersions.key, `${prefix.replace(/[%_]/g, "\\$&")}%`)] : []),
+          ...(prefix ? [sqlPrefixMatch(schema.objectVersions.key, prefix)] : []),
         ),
       )
       .orderBy(asc(schema.objectVersions.key));

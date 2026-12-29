@@ -2,7 +2,8 @@
 // Implements O(1) Zero-Copy CompleteMultipartUpload, CopyObject, UploadPartCopy, 3-tier PFENC1 seekable encryption,
 // multi-bot rotation, replica failover, ref-counted delayed GC, tenant quotas, and encrypted manifest DR snapshots.
 
-import { and, asc, desc, eq, inArray, isNull, like, lte, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, lte, sql } from "drizzle-orm";
+import { sqlPrefixMatch } from "../db/prefix-match.js";
 
 // Cloudflare D1 enforces a strict 100-bound-parameter limit per SQL statement.
 // Batching chunk table inserts to <= 8 rows (8 * 10 cols = 80 params) ensures
@@ -2472,7 +2473,6 @@ export class PlanefsStorageEngine {
       throw new S3DomainError("InvalidArgument", "Cannot move a folder into a descendant of itself.", 400);
     }
 
-    const escapedLike = src.replace(/\\/g, "\\\\").replace(/%/g, "\\%").replace(/_/g, "\\_");
     const candidates = await this.db
       .select()
       .from(schema.objectVersions)
@@ -2481,7 +2481,7 @@ export class PlanefsStorageEngine {
           eq(schema.objectVersions.bucketId, params.bucket.id),
           eq(schema.objectVersions.isLatest, true),
           eq(schema.objectVersions.isDeleteMarker, false),
-          like(schema.objectVersions.key, `${escapedLike}%`),
+          sqlPrefixMatch(schema.objectVersions.key, src),
         ),
       );
 

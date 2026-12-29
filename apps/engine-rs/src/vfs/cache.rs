@@ -74,6 +74,7 @@ pub struct StagedObject {
     pub created_locally: bool,
     pub size_changed: bool,
     pub ephemeral_only: bool,
+    pub edit_seq: u64,
     pub last_modified: Instant,
 }
 
@@ -258,11 +259,13 @@ impl SparseWriteBackCache {
                     created_locally: true,
                     size_changed: false,
                     ephemeral_only: is_ephemeral_temp_name(path_str),
+                    edit_seq: 0,
                     last_modified: Instant::now(),
                 });
                 entry.path = path_str.to_string();
                 entry.created_locally = true;
                 entry.ephemeral_only = is_ephemeral_temp_name(path_str);
+                entry.edit_seq = entry.edit_seq.wrapping_add(1);
                 entry.last_modified = Instant::now();
             }
             WalOp::Write => {
@@ -288,6 +291,7 @@ impl SparseWriteBackCache {
                     created_locally: false,
                     size_changed: false,
                     ephemeral_only: is_ephemeral_temp_name(path_str),
+                    edit_seq: 0,
                     last_modified: Instant::now(),
                 });
                 if !path_str.is_empty() {
@@ -300,6 +304,7 @@ impl SparseWriteBackCache {
                 if !payload.is_empty() {
                     insert_and_coalesce_range(&mut entry.dirty_ranges, offset..end);
                 }
+                entry.edit_seq = entry.edit_seq.wrapping_add(1);
                 entry.last_modified = Instant::now();
             }
             WalOp::Truncate => {
@@ -325,6 +330,7 @@ impl SparseWriteBackCache {
                     created_locally: false,
                     size_changed: true,
                     ephemeral_only: is_ephemeral_temp_name(path_str),
+                    edit_seq: 0,
                     last_modified: Instant::now(),
                 });
                 let old_size = entry.logical_size;
@@ -346,16 +352,18 @@ impl SparseWriteBackCache {
                     insert_and_coalesce_range(&mut entry.dirty_ranges, old_size..new_size);
                 }
                 entry.size_changed = true;
-                if new_size == 0 {
-                    // Truncating completely to 0 bytes eliminates any need to read/patch remote base bytes
-                    entry.created_locally = true;
-                }
+                // NOTE: Do NOT flip `created_locally = true` when `new_size == 0`!
+                // If an existing remote object is truncated to 0 and then unlinked before commit,
+                // `remove()` MUST still delete the remote object (`needs_base_for_flush()` already
+                // handles `logical_size == 0` and full-file dirty range coverage cleanly).
+                entry.edit_seq = entry.edit_seq.wrapping_add(1);
                 entry.last_modified = Instant::now();
             }
             WalOp::Rename => {
                 if let Some(entry) = staged.get_mut(&ino) {
                     entry.path = path_str.to_string();
                     entry.ephemeral_only = is_ephemeral_temp_name(path_str);
+                    entry.edit_seq = entry.edit_seq.wrapping_add(1);
                     entry.last_modified = Instant::now();
                 }
             }
@@ -455,6 +463,7 @@ impl SparseWriteBackCache {
             created_locally: false,
             size_changed: false,
             ephemeral_only: is_ephemeral_temp_name(path),
+            edit_seq: 0,
             last_modified: Instant::now(),
         });
         self.append_wal(WalOp::Write, ino, offset, path, data, sync)?;
@@ -490,6 +499,7 @@ impl SparseWriteBackCache {
             created_locally: false,
             size_changed: false,
             ephemeral_only: is_ephemeral_temp_name(path),
+            edit_seq: 0,
             last_modified: Instant::now(),
         });
         self.append_wal(WalOp::Truncate, ino, new_size, path, &[], sync)?;
@@ -578,6 +588,24 @@ impl SparseWriteBackCache {
             }
         }
         Ok(Bytes::from(out))
+    }
+
+    pub fn mark_committed_if_seq(&mut self, ino: u64, expected_seq: u64) -> VfsResult<bool> {
+        let Some(current_seq) = self.staged.get(&ino).map(|s| s.edit_seq) else {
+            return Ok(true);
+        };
+        if current_seq == expected_seq {
+            self.mark_committed(ino)?;
+            Ok(true)
+        } else {
+            // Newer local writes/truncates arrived while the upload was in flight:
+            // preserve those newer edits, but record that the object now exists remotely
+            // so subsequent remove()/rename() never skip remote cleanup.
+            if let Some(entry) = self.staged.get_mut(&ino) {
+                entry.created_locally = false;
+            }
+            Ok(false)
+        }
     }
 
     pub fn mark_committed(&mut self, ino: u64) -> VfsResult<()> {

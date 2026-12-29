@@ -901,16 +901,33 @@ provision_env_file() {
       if [[ -n "$TG_API_ID" ]]; then upsert_env_var "TELEGRAM_API_ID" "${TG_API_ID}"; fi
       if [[ -n "$TG_API_HASH" ]]; then upsert_env_var "TELEGRAM_API_HASH" "${TG_API_HASH}"; fi
     fi
+    if [[ "$PROFILE" == "fullstack" && "$DRY_RUN" -eq 0 ]]; then
+      # Backfill missing gateway sync/slab-key env vars smoothly on upgrade without clobbering user edits
+      if ! grep -qE '^PLANEFS_SYNC_BUNDLE=' "$ENV_FILE"; then
+        upsert_env_var "PLANEFS_SYNC_BUNDLE" "true"
+      fi
+      if ! grep -qE '^PLANEFS_URL=' "$ENV_FILE"; then
+        upsert_env_var "PLANEFS_URL" "http://127.0.0.1:9000"
+      fi
+      if ! grep -qE '^PLANEFS_CACHE_DIR=' "$ENV_FILE"; then
+        upsert_env_var "PLANEFS_CACHE_DIR" "${DATA_DIR}/cache/gateway"
+      fi
+      if ! grep -qE '^PLANEFS_ISCSI_SLAB_KEY=' "$ENV_FILE"; then
+        upsert_env_var "PLANEFS_ISCSI_SLAB_KEY" "$(openssl rand -hex 32)"
+      fi
+    fi
     return 0
   fi
 
-  local auth_secret master_key auth_url s3_domains engine_line tg_base tg_chunk_line tg_dirs_line tg_id_line tg_hash_line
+  local auth_secret master_key iscsi_slab_key auth_url s3_domains engine_line tg_base tg_chunk_line tg_dirs_line tg_id_line tg_hash_line
   if [[ "$DRY_RUN" -eq 1 ]]; then
     auth_secret="<generated-256bit-hex>"
     master_key="<generated-256bit-hex>"
+    iscsi_slab_key="<generated-256bit-hex>"
   else
     auth_secret="$(openssl rand -hex 32)"
     master_key="$(openssl rand -hex 32)"
+    iscsi_slab_key="$(openssl rand -hex 32)"
   fi
   auth_url="${DOMAIN:+https://${DOMAIN}}"
   auth_url="${auth_url:-http://localhost:9000}"
@@ -974,17 +991,21 @@ PLANEFS_MAX_BODY_BYTES=536870912
 RUST_LOG=planefs_engine=info,planefs_gateway=info
 
 PLANEFS_API_URL=http://127.0.0.1:9000
+PLANEFS_URL=http://127.0.0.1:9000
 PLANEFS_GATEWAY_TOKEN=
+PLANEFS_SYNC_BUNDLE=true
 PLANEFS_GATEWAY_HOST=${GATEWAY_BIND_IP}
 PLANEFS_GATEWAY_HEALTH_PORT=8090
 PLANEFS_GATEWAY_CACHE_DIR=${DATA_DIR}/cache/gateway
+PLANEFS_CACHE_DIR=${DATA_DIR}/cache/gateway
 PLANEFS_ENABLE_NFS=$([[ "$PROFILE" == "fullstack" ]] && echo "true" || echo "false")
 PLANEFS_NFS_PORT=2049
 PLANEFS_ENABLE_PORTMAP=false
 PLANEFS_PORTMAP_PORT=111
-PLANEFS_ENABLE_ISCSI=false
+PLANEFS_ENABLE_ISCSI=$([[ "$PROFILE" == "fullstack" ]] && echo "true" || echo "false")
 PLANEFS_ISCSI_PORT=3260
 PLANEFS_ISCSI_WAL_DIR=${DATA_DIR}/wal
+PLANEFS_ISCSI_SLAB_KEY=${iscsi_slab_key}
 PLANEFS_SMB_WORKGROUP=PLANEFS
 PLANEFS_SMB_MIN_PROTOCOL=SMB3_00
 PLANEFS_SMB_ENCRYPT=required

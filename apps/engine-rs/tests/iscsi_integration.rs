@@ -640,3 +640,117 @@ async fn iscsi_target_discovery_mutual_chap_exclusive_lock_scsi_slabs_crash_and_
     let surviving = reopened.read_sectors(10 * 128, 128).await.unwrap();
     assert!(surviving.iter().all(|&b| b == (10u8 ^ 0x33)));
 }
+
+#[tokio::test]
+async fn iscsi_4kn_logical_block_size_4096_reports_exact_capacity_and_round_trips_io() {
+    let tmp = TempDir::new().unwrap();
+    let wal_path = tmp.path().join("lun4k.wal");
+    let dek = [0x5Au8; 32];
+    let slab_backend = Arc::new(MemorySlabBackend::new());
+    let size_bytes: u64 = 64 * 1024 * 1024; // 64 MiB
+
+    let mut cfg = BlockStoreConfig::new("lun4k", size_bytes, Some(wal_path), dek);
+    cfg.sector_size = 4096;
+    let store = Arc::new(CowPfencBlockStore::open(cfg, slab_backend.clone()).unwrap());
+    assert_eq!(store.sector_size(), 4096);
+    assert_eq!(store.total_sectors(), size_bytes / 4096);
+
+    let target_iqn = "iqn.2026-01.io.planefs:lun4k".to_string();
+    let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let handle = IscsiTargetServer::new(IscsiTargetConfig {
+        bind_addr: bind,
+        advertise_addr: None,
+        targets: vec![TargetLunConfig {
+            target_iqn: target_iqn.clone(),
+            store: Arc::clone(&store),
+            chap: None,
+            allowed_initiators: Vec::new(),
+            allowed_cidrs: Vec::new(),
+        }],
+    })
+    .spawn()
+    .await
+    .unwrap();
+
+    let mut client = TestInitiator::connect(handle.local_addr, 0x4B).await;
+    let (st, _, _) = client
+        .login_step(
+            0,
+            1,
+            true,
+            vec![
+                ("InitiatorName".into(), "iqn.2026-01.test:4kn".into()),
+                ("TargetName".into(), target_iqn.clone()),
+                ("SessionType".into(), "Normal".into()),
+                ("AuthMethod".into(), "None".into()),
+            ],
+        )
+        .await;
+    assert_eq!(st, LOGIN_SUCCESS);
+    let (st, _, _) = client
+        .login_step(
+            1,
+            3,
+            true,
+            vec![
+                ("HeaderDigest".into(), "None".into()),
+                ("DataDigest".into(), "None".into()),
+                ("ImmediateData".into(), "Yes".into()),
+                ("InitialR2T".into(), "No".into()),
+                ("MaxRecvDataSegmentLength".into(), "262144".into()),
+            ],
+        )
+        .await;
+    assert_eq!(st, LOGIN_SUCCESS);
+
+    // 1. READ CAPACITY (10): last_lba = 16383, logical block size = 4096
+    let mut rc10 = [0u8; 16];
+    rc10[0] = 0x25;
+    let (status, cap10) = client.scsi_read_cmd(rc10, 8).await;
+    assert_eq!(status, SCSI_STATUS_GOOD);
+    assert_eq!(
+        u32::from_be_bytes([cap10[0], cap10[1], cap10[2], cap10[3]]),
+        (size_bytes / 4096 - 1) as u32
+    );
+    assert_eq!(
+        u32::from_be_bytes([cap10[4], cap10[5], cap10[6], cap10[7]]),
+        4096
+    );
+
+    // 2. READ CAPACITY (16): last_lba = 16383, logical = 4096, phys exponent = 0 (native 4Kn!)
+    let mut rc16 = [0u8; 16];
+    rc16[0] = 0x9E;
+    rc16[1] = 0x10;
+    rc16[10..14].copy_from_slice(&32u32.to_be_bytes());
+    let (status, cap16) = client.scsi_read_cmd(rc16, 32).await;
+    assert_eq!(status, SCSI_STATUS_GOOD);
+    assert_eq!(
+        u64::from_be_bytes(cap16[0..8].try_into().unwrap()),
+        size_bytes / 4096 - 1
+    );
+    assert_eq!(
+        u32::from_be_bytes([cap16[8], cap16[9], cap16[10], cap16[11]]),
+        4096
+    );
+    assert_eq!(cap16[13], 0); // 2^0 * 4096 = 4096 physical block size!
+    assert_eq!(cap16[14] & 0xC0, 0xC0); // LBPME=1, LBPRZ=1
+
+    // 3. WRITE(10) + READ(10) 2x 4096-byte sectors (8 KiB) at LBA 17 (crosses inside block 1)
+    let payload: Vec<u8> = (0..8192).map(|i| ((i * 19 + 3) & 0xFF) as u8).collect();
+    let mut wr10 = [0u8; 16];
+    wr10[0] = 0x2A;
+    wr10[2..6].copy_from_slice(&17u32.to_be_bytes());
+    wr10[7..9].copy_from_slice(&2u16.to_be_bytes());
+    assert_eq!(client.scsi_write_cmd(wr10, &payload, 8192).await, SCSI_STATUS_GOOD);
+
+    let mut rd10 = [0u8; 16];
+    rd10[0] = 0x28;
+    rd10[2..6].copy_from_slice(&17u32.to_be_bytes());
+    rd10[7..9].copy_from_slice(&2u16.to_be_bytes());
+    let (rd_st, rd_data) = client.scsi_read_cmd(rd10, 8192).await;
+    assert_eq!(rd_st, SCSI_STATUS_GOOD);
+    assert_eq!(rd_data, payload);
+
+    client.logout().await;
+    handle.shutdown();
+}

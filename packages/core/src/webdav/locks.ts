@@ -2,7 +2,8 @@
 // Supports exclusive & shared write locks, Depth: 0 & Depth: infinity ancestor/descendant enforcement,
 // lazy expiry cleanup, lock refresh, and recursive subtree cleanup on DELETE / MOVE.
 
-import { and, eq, inArray, like, lte, or } from "drizzle-orm";
+import { and, eq, inArray, lte, or } from "drizzle-orm";
+import { sqlPrefixMatch } from "../db/prefix-match.js";
 import * as schema from "../db/schema.sqlite.js";
 
 export type WebDavLockScope = "exclusive" | "shared";
@@ -115,10 +116,6 @@ function mapLockRow(row: typeof schema.webdavLocks.$inferSelect): WebDavLockReco
   };
 }
 
-function escapeSqlLike(prefix: string): string {
-  return prefix.replace(/[%_\\]/g, "\\$&");
-}
-
 function isLockCoveringPath(lock: WebDavLockRecord, targetPath: string): boolean {
   if (lock.path === targetPath) return true;
   if (lock.depth !== "infinity") return false;
@@ -169,7 +166,7 @@ export async function listActiveLocksForPath(
             eq(schema.webdavLocks.bucketId, bucketId),
             or(
               inArray(schema.webdavLocks.path, directAndAncestors),
-              like(schema.webdavLocks.path, `${escapeSqlLike(path)}%`),
+              sqlPrefixMatch(schema.webdavLocks.path, path),
             ),
           ),
         );
@@ -390,7 +387,7 @@ export async function deleteLocksUnderPath(db: any, bucketId: string, path: stri
       .where(
         and(
           eq(schema.webdavLocks.bucketId, bucketId),
-          or(eq(schema.webdavLocks.path, path), like(schema.webdavLocks.path, `${escapeSqlLike(path)}%`)),
+          or(eq(schema.webdavLocks.path, path), sqlPrefixMatch(schema.webdavLocks.path, path)),
         ),
       );
     const matchingTokens = rows

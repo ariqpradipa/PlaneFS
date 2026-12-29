@@ -5,9 +5,10 @@
 // Infuse, VLC, Kodi, Zotero, Joplin, Obsidian, KeePassXC, rclone, and litmus test suite.
 
 import type { DeploymentProfile } from "@planefs/contracts";
-import { and, asc, eq, like } from "drizzle-orm";
+import { and, asc, eq } from "drizzle-orm";
 import { Hono } from "hono";
 import type { PlanefsAuth } from "../auth/create-auth.js";
+import { sqlPrefixMatch } from "../db/prefix-match.js";
 import * as schema from "../db/schema.sqlite.js";
 import { resolveStreamingContentType } from "../media/mime.js";
 import { resolvePublicRequestOrigin } from "../security/hardening.js";
@@ -142,10 +143,6 @@ type ResolvedBucketResource =
       createdAt: number;
     }
   | { kind: "missing" };
-
-function escapeSqlLike(prefix: string): string {
-  return prefix.replace(/[%_\\]/g, "\\$&");
-}
 
 function applyDavCorsHeaders(h: Headers, req: Request): void {
   const origin = req.headers.get("origin");
@@ -469,7 +466,7 @@ export function createWebDavRouter(deps: WebDavRouterDeps) {
           eq(schema.objectVersions.bucketId, bucket.id),
           eq(schema.objectVersions.isLatest, true),
           eq(schema.objectVersions.isDeleteMarker, false),
-          like(schema.objectVersions.key, `${escapeSqlLike(folderKey)}%`),
+          sqlPrefixMatch(schema.objectVersions.key, folderKey),
         ),
       )
       .limit(20);
@@ -534,7 +531,7 @@ export function createWebDavRouter(deps: WebDavRouterDeps) {
           eq(schema.objectVersions.bucketId, bucket.id),
           eq(schema.objectVersions.isLatest, true),
           eq(schema.objectVersions.isDeleteMarker, false),
-          ...(folderKey ? [like(schema.objectVersions.key, `${escapeSqlLike(folderKey)}%`)] : []),
+          ...(folderKey ? [sqlPrefixMatch(schema.objectVersions.key, folderKey)] : []),
         ),
       )
       .orderBy(asc(schema.objectVersions.key));
@@ -972,7 +969,7 @@ export function createWebDavRouter(deps: WebDavRouterDeps) {
           eq(schema.objectVersions.bucketId, bucket.id),
           eq(schema.objectVersions.isLatest, true),
           eq(schema.objectVersions.isDeleteMarker, false),
-          like(schema.objectVersions.key, `${escapeSqlLike(folderKey)}%`),
+          sqlPrefixMatch(schema.objectVersions.key, folderKey),
         ),
       );
 
@@ -2012,7 +2009,7 @@ export function createWebDavRouter(deps: WebDavRouterDeps) {
                     eq(schema.objectVersions.bucketId, srcBucket.id),
                     eq(schema.objectVersions.isLatest, true),
                     eq(schema.objectVersions.isDeleteMarker, false),
-                    like(schema.objectVersions.key, `${escapeSqlLike(srcResolved.folderKey)}%`),
+                    sqlPrefixMatch(schema.objectVersions.key, srcResolved.folderKey),
                   ),
                 );
 
@@ -2067,7 +2064,7 @@ export function createWebDavRouter(deps: WebDavRouterDeps) {
                       eq(schema.objectVersions.bucketId, srcBucket.id),
                       eq(schema.objectVersions.isLatest, true),
                       eq(schema.objectVersions.isDeleteMarker, false),
-                      like(schema.objectVersions.key, `${escapeSqlLike(srcResolved.folderKey)}%`),
+                      sqlPrefixMatch(schema.objectVersions.key, srcResolved.folderKey),
                     ),
                   );
 

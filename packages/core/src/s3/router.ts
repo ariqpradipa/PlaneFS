@@ -4,7 +4,7 @@
 // Tagging, Lifecycle, Bucket Policies, Object Lock WORM, SSE-S3/SSE-C, and Telegram FloodWait -> 503 SlowDown.
 
 import type { DeploymentProfile } from "@planefs/contracts";
-import { and, asc, desc, eq, gt, like, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, sql } from "drizzle-orm";
 import type { Context } from "hono";
 import {
   isS3ActionAllowedByScopes,
@@ -25,6 +25,7 @@ import {
   sha256Hex,
   timingSafeEqualString,
 } from "../crypto/hash.js";
+import { sqlPrefixMatch } from "../db/prefix-match.js";
 import * as schema from "../db/schema.sqlite.js";
 import { resolvePublicRequestOrigin } from "../security/hardening.js";
 import { S3DomainError, type PlanefsStorageEngine } from "../storage/engine.js";
@@ -1147,7 +1148,7 @@ export function createS3Handler(opts: S3GatewayOptions) {
                 eq(schema.objectVersions.bucketId, bucket.id),
                 eq(schema.objectVersions.isLatest, true),
                 eq(schema.objectVersions.isDeleteMarker, false),
-                ...(prefix ? [like(schema.objectVersions.key, `${prefix.replace(/[%_]/g, "\\$&")}%`)] : []),
+                ...(prefix ? [sqlPrefixMatch(schema.objectVersions.key, prefix)] : []),
                 ...(cursor ? [gt(schema.objectVersions.key, cursor)] : []),
               ),
             )
