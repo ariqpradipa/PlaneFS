@@ -4,6 +4,26 @@ All notable changes to **PlaneFS** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-29
+
+### Added
+- **First-Class Local Telegram Bot API Server (`--local`) Deployment Across All Modes:**
+  - Added full opt-in `telegram-bot-api` (`--local`) support across Docker Compose (`deploy/docker` `--profile local-bot-api`), Cloudflare Free + External VPS Processor (`deploy/vps-processor`), Bare-Metal `systemd` (`planefs-local-bot-api.service`, `planefs-local-bot-api-container.service`, hourly disk-cache GC `planefs-local-bot-api-gc.timer`, `install.sh --local-bot-api --tg-api-id ... --tg-api-hash ... --chunk-size-mb 64`), Alpine OpenRC (`planefs-local-bot-api.initd`), declarative NixOS (`enableLocalBotApi = true`), and Console VPS compose snippets.
+  - Added native `--local` absolute `file_path` O(1) range-seeking disk reads (strictly canonicalized & confined to `TELEGRAM_LOCAL_FILES_DIR`) in both TypeScript (`BotApiTransport`) and Rust (`apps/engine-rs/src/telegram.rs`).
+  - Added 1-click Telegram Cloud Bot API `logOut` zero-migration tooling (`POST /_planefs/api/v1/telegram/bots/logout-cloud`, Console UI button + `AlertDialog`, CLI `planefs telegram logout-cloud`, and MCP `planefs_manage_telegram_pool(action='logout_cloud')`) that clears stale `chunk_replicas.cachedFilePath` rows automatically.
+  - Added live storage pool chunk-size tuning (`PATCH /_planefs/api/v1/telegram/pools/:id`, Console shadcn `Select`, and MCP `planefs_manage_telegram_pool(action='update_pool')`) supporting `0` (Auto) or `1 MiB–512 MiB` with zero data migration when switching chunk sizes.
+  - Added complete deployment & migration guide in [`docs/local-bot-api.md`](docs/local-bot-api.md).
+- **Dynamic >156 GiB Multipart Part-Size Scaling:** `POST /_planefs/api/v1/uploads/initiate` automatically scales part sizes above 156 GiB (up to 960 GiB on Cloudflare Workers / 5 TiB on self-hosted) to stay cleanly within S3's 10,000-part limit.
+- **Full Management API, OpenAPI 3.1 & MCP Parity:**
+  - Updated `planefs_list_telegram_pools`, `planefs_manage_telegram_pool` (`update_pool`, `logout_cloud`, active-transport probes, leading-`bot` sanitization), `planefs_manage_processor_nodes` (`local-bot-api` health probes, `planefs-engine` JWT auth, `pfk2`-encrypted CF Access headers), and `planefs_run_maintenance` (`rotate_kek` parity across all `pfk2` secrets).
+  - Updated `/_planefs/api/v1/openapi.json` to document every Telegram, multipart upload, processor node, and admin endpoint.
+
+### Fixed
+- **Reverse-Proxy Resilient AWS SigV4 (Nginx / Caddy / Cloudflare):** Tolerates reverse proxies stripping `Expect: 100-continue` on `aws-sdk-go` / `rclone` retries (fixes `403 SignatureDoesNotMatch`), stripped `Content-Length: 0` / `x-amz-decoded-content-length`, normalized `Host` default `:443`/`:80` ports & `X-Forwarded-Host`, literal `+` -> `%2B` query encoding (Base64 `continuation-token`), and RFC 7231 `Date` header fallback. Added `merge_slashes off;` & `chunked_transfer_encoding on;` to `deploy/systemd/proxy/nginx.conf.example`.
+- **Cross-Protocol Reverse-Proxy `https://` Origin Resolution:** Added `isRequestHttps()` and `resolvePublicRequestOrigin()` honoring `X-Forwarded-Proto`, RFC 7239 `Forwarded`, Cloudflare `CF-Visitor`, and `X-Forwarded-Host` across S3 `CompleteMultipartUpload` `<Location>`, WebDAV `Destination` & `426` HTTPS enforcement, Media Streaming URLs, Management API presign/upload/JWKS/OpenAPI endpoints, CORS, and MCP.
+- **Atomic Chunk Persistence, Bot Failover & Convergent Encrypted Dedup:** Uploads chunks to Telegram before upserting `chunks` rows (eliminating zero-replica orphan chunks and post-GC `UNIQUE` collisions on failed uploads), rolls back quota/refs cleanly on error, and derives deterministic tenant+bucket-scoped convergent DEKs (`HKDF-SHA-512`) so deduplication + `PFENC1` encryption work safely together without cross-tenant leakage.
+- **Telegram Public API Chunk Safety & Real End-to-End Channel Probes:** Hardened `RustEngineTransport` default `maxChunkBytes` to fail-safe `16 MiB` (preventing silent `400 file is too big` on public `api.telegram.org`), added 20 MiB pre-flight upload guards, aligned `Bun.serve.maxRequestBodySize`, and upgraded `RustEngineTransport.probeChannel()` to a full 5-step upload/download/SHA-256/delete round-trip probe.
+
 ## [0.3.1] - 2026-12-29
 
 ### Fixed
