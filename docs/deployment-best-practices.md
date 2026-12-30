@@ -259,7 +259,7 @@ Also enable a **Manifest Channel** in your Telegram Storage Pool so PlaneFS peri
 curl -fsSL https://raw.githubusercontent.com/ariqpradipa/PlaneFS/main/deploy/systemd/install.sh | sudo bash -s -- --profile fullstack
 
 # Roll back or pin a specific release tag:
-curl -fsSL https://raw.githubusercontent.com/ariqpradipa/PlaneFS/main/deploy/systemd/install.sh | sudo bash -s -- --version v0.6.2 --profile fullstack
+curl -fsSL https://raw.githubusercontent.com/ariqpradipa/PlaneFS/main/deploy/systemd/install.sh | sudo bash -s -- --version v0.6.3 --profile fullstack
 ```
 
 ### Health & Telemetry Endpoints

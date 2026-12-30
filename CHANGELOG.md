@@ -4,6 +4,18 @@ All notable changes to **PlaneFS** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.3] - 2026-12-30
+
+### Fixed
+- **Cloudflare Workers Paid (`AUTH_KV`) Better Auth Rate Limiting (`HTTP 500`):** Added atomic SQLite Durable Object `/rate-limit/increment` to `BotCoordinatorDO` and implemented `.increment()` + `.getAndDelete()` on `createKvSecondaryStorage` (with KV fallback and defense-in-depth memory fallback in `createPlanefsAuth`), unblocking Console login, sign-up, and `/_planefs/api/auth/jwks`.
+- **Cloudflare D1 50-Byte `LIKE` Pattern Cap (SMB `mkdir` & Long Prefixes/Searches):** Eliminated `LIKE` across `packages/core`, replacing `sqlPrefixMatch` with B-tree lexicographical range bounds (`col >= prefix AND col < nextLexPrefix(prefix)`) and `sqlContainsInsensitive` with `instr(LOWER(COALESCE(...)), lowerTerm) > 0` — fixing Samba 4.23 `.::TMPNAME:...` `mkdir` and arbitrary-length S3/Console/WebDAV/FUSE/MCP prefixes and searches.
+- **Cloudflare Workers Static Assets (`/_planefs/*`):** Cloned `env.ASSETS.fetch()` responses into mutable `Response` objects (fixing `workerd` immutable header `HTTP 500`), normalized `/index.html` fallback, and set `"html_handling": "none"` + `"run_worker_first": true` across all 4 Wrangler configs.
+- **Cloudflare D1 100-Parameter `IN(...)` Cap:** Added `chunkForD1In(..., 50)` batching across every dynamic `inArray(...)` site in Management API, Control Plane, Gateways, MCP, WebDAV Locks, and Storage Engine.
+- **Out-of-the-Box `deploy/cloudflare-*` Deploy Kits:** Removed unexported `PlanefsBackgroundWorkflow` and `PlanefsEngineContainer` bindings from `deploy/cloudflare-{free,free-r2,paid}/wrangler.jsonc` and added CI `wrangler deploy --dry-run` validation for all 3 kits.
+- **DR Manifest Snapshots (`pin_snapshot`) on Public Bot API:** Added gzip compression (`CompressionStream("gzip")`) and automatic multi-part PFENC1 sharding + tiny pinned `planefs-manifest-bundle-v2` index messages for databases exceeding 16–20 MiB.
+- **True O(1) Streaming SHA-256 & MD5 ETag Integrity Verification on Workers:** Switched `verifyObjectIntegrity` and `StreamingHasher` to native `node:crypto` `createHash` (`nodejs_compat` C++ in `workerd`, Bun & Node), eliminating synthetic chunk digests and skipped MD5 ETag checks on `> 32 MiB` objects.
+- **API 404 Fallback, S3 Bulk Delete Speed & Capability Flags:** Added terminal JSON `404` catch-all on `/_planefs/api/*`, D1-batched S3 `deleteObjectsBatch()` + `decrementChunkRefs()` (~30–50× faster bulk deletes), fixed `capabilities.hasWorkflows` detection, and tightened the Console Migration Parallelism dropdown labels/width.
+
 ## [0.6.2] - 2026-12-29
 
 ### Fixed

@@ -1,6 +1,6 @@
 {
   "name": "@planefs/deploy-cloudflare-free-r2",
-  "version": "0.6.2",
+  "version": "0.6.3",
   "private": true,
   "description": "Cloudflare Workers Free + bounded opt-in R2 micro-cache (<8 GiB cap, 24h staging lifecycle) deployment kit for PlaneFS",
   "scripts": {

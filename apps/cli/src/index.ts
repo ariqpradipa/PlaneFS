@@ -34,7 +34,7 @@ import {
   type SystemStatusDTO,
 } from "@planefs/contracts";
 
-const CLI_VERSION = "0.6.2";
+const CLI_VERSION = "0.6.3";
 const DEFAULT_CLIENT_ID = "planefs-cli";
 const MOUNT_BUILD_HINT = "cargo build --release --manifest-path apps/engine-rs/Cargo.toml --bin planefs-mount";
 const CLI_REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
