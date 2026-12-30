@@ -332,6 +332,11 @@ export function createPlanefsApp(opts: PlanefsAppOptions) {
   // 2. PlaneFS Management REST API (/_planefs/api/v1/*)
   app.route("/_planefs/api/v1", mgmtApi);
 
+  // 2.1 Terminal JSON 404 for unknown /_planefs/api/* routes (prevents fallthrough to SPA HTML 200 or S3 XML!)
+  app.all("/_planefs/api/*", (c) =>
+    c.json({ error: "API endpoint not found", path: new URL(c.req.url).pathname }, 404),
+  );
+
   // 2.5 High-Speed Media Streaming Gateway (/_planefs/stream/:bucket/* — Video, Audio, HLS, DASH, VLC/MPV)
   app.route("/_planefs/stream", mediaStreamRouter);
 

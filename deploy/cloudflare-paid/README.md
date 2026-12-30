@@ -2,11 +2,11 @@
 
 Enterprise-grade Cloudflare Workers Paid deployment combining **zero-egress Telegram multi-TB storage** with every Cloudflare Paid superpower:
 
-- **Pre-Built Rust `planefs-engine` Container (`ghcr.io/ariqpradipa/planefs-engine:latest`):** Deployed directly via Cloudflare Containers without needing a Docker daemon during Cloudflare Workers Builds. Enables 512 MiB chunks, 1 KiB exact HTTP `206` byte-range seek, Reed-Solomon `RS(k, m)` cross-channel erasure coding, and `ffmpeg` media thumbnails.
-- **`AUTH_KV` Namespace:** Sub-5ms Better Auth session cache & distributed rate limiting.
+- **`AUTH_KV` Namespace + `BotCoordinatorDO`:** Sub-5ms Better Auth session cache & strongly consistent SQLite Durable Object rate limiting.
 - **`R2_MICRO` Bounded Micro-Cache:** Hot chunks and 24-hour ephemeral multipart staging capped below 8 GiB.
 - **Elevated Runtime Limits:** `cpu_ms: 300000` (5 min) and `subrequests: 10000` for massive S3 multipart streams and multi-chunk assemblies.
-- **14-Day Queue Retention:** Durable background GC, cross-channel replication, and manifest DR snapshots (`1,209,600` seconds).
+- **14-Day Queue Retention:** Durable background GC, self-chaining storage migrations, and gzip/sharded DR manifest snapshots (`1,209,600` seconds).
+- **Optional External VPS `planefs-engine` (`PLANEFS_ENGINE_URL`):** Attach [`deploy/vps-processor`](../vps-processor/README.md) over a free Cloudflare Tunnel if you also want 64–512 MiB chunks, FFmpeg video thumbnails, or private LAN/VPN SMB/NFS/iSCSI gateways.
 
 ## Supported Protocols on Cloudflare Paid Pro
 

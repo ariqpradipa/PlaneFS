@@ -1,5 +1,38 @@
-// Hardware-accelerated WebCrypto + native hashing & S3 checksums (MD5, SHA-1, SHA-256, CRC32, CRC32C, CRC64NVME)
+// Hardware-accelerated WebCrypto + native node:crypto streaming hashing & S3 checksums
+// (MD5, SHA-1, SHA-256, CRC32, CRC32C, CRC64NVME) — works natively in C++ on BOTH
+// Cloudflare Workers (`nodejs_compat`) AND Bun/Node with true O(1) constant RAM!
 // Includes algebraic GF(2) CRC combine for S3 FULL_OBJECT multipart checksums.
+
+import { createHash, type Hash } from "node:crypto";
+
+/**
+ * True O(1)-RAM streaming SHA-256 + optional MD5 hasher powered by native `node:crypto` `createHash`
+ * (implemented natively in C++ in Cloudflare `workerd` with `nodejs_compat`, Bun, and Node.js).
+ * Guarantees bit-exact standard SHA-256 and MD5 ETag verification on arbitrarily large (100 GB+) objects
+ * without ever buffering the payload in isolate memory or fabricating synthetic chunk digests!
+ */
+export class StreamingHasher {
+  private readonly sha: Hash;
+  private readonly md5: Hash | null;
+
+  constructor(computeMd5 = false) {
+    this.sha = createHash("sha256");
+    this.md5 = computeMd5 ? createHash("md5") : null;
+  }
+
+  update(chunk: Uint8Array): void {
+    if (chunk.length === 0) return;
+    this.sha.update(chunk);
+    if (this.md5) this.md5.update(chunk);
+  }
+
+  finalize(): { sha256: string; md5: string | null } {
+    return {
+      sha256: this.sha.digest("hex"),
+      md5: this.md5 ? this.md5.digest("hex") : null,
+    };
+  }
+}
 
 export function bytesToHex(bytes: Uint8Array): string {
   let out = "";

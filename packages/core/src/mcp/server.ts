@@ -48,7 +48,7 @@ import {
   unwrapKeyBytes,
   wrapKeyBytes,
 } from "../crypto/pfenc.js";
-import { sqlPrefixMatch } from "../db/prefix-match.js";
+import { chunkForD1In, sqlPrefixMatch } from "../db/prefix-match.js";
 import * as schema from "../db/schema.sqlite.js";
 import { resolvePublicRequestOrigin } from "../security/hardening.js";
 import {
@@ -1868,12 +1868,15 @@ export function createPlanefsMcpRouter(deps: McpServerDeps) {
             .from(schema.telegramChannels)
             .where(eq(schema.telegramChannels.poolId, poolId));
           if (poolChannels.length > 0) {
-            const chanIds = poolChannels.map((ch: any) => ch.id as string);
-            const [repCountRow] = await db
-              .select({ total: sql<number>`COUNT(*)` })
-              .from(schema.chunkReplicas)
-              .where(inArray(schema.chunkReplicas.channelId, chanIds));
-            const liveReplicas = Number(repCountRow?.total ?? 0);
+            const chanIds: string[] = poolChannels.map((ch: any) => String(ch.id));
+            let liveReplicas = 0;
+            for (const chanBatch of chunkForD1In<string>(chanIds)) {
+              const [repCountRow] = await db
+                .select({ total: sql<number>`COUNT(*)` })
+                .from(schema.chunkReplicas)
+                .where(inArray(schema.chunkReplicas.channelId, chanBatch));
+              liveReplicas += Number(repCountRow?.total ?? 0);
+            }
             if (liveReplicas > 0) {
               throw new ControlPlaneError(
                 `Cannot delete storage pool '${existing.name}': ${liveReplicas} chunk replica(s) are still stored in its channels. Migrate objects and run GC cleanup first.`,
@@ -1958,11 +1961,11 @@ export function createPlanefsMcpRouter(deps: McpServerDeps) {
             results.push({ botId: bot.id, username: bot.username, ok: res.ok, detail: res.detail });
             if (res.ok) loggedOutBotIds.push(bot.id);
           }
-          if (loggedOutBotIds.length > 0) {
+          for (const botBatch of chunkForD1In(loggedOutBotIds)) {
             await db
               .update(schema.chunkReplicas)
               .set({ cachedFilePath: null, filePathExpiresAt: null })
-              .where(inArray(schema.chunkReplicas.uploaderBotId, loggedOutBotIds));
+              .where(inArray(schema.chunkReplicas.uploaderBotId, botBatch));
           }
           const allOk = results.every((r) => r.ok);
           await writeMcpAudit(principal, "telegram:bots_logout_cloud", `${loggedOutBotIds.length}/${results.length} bot(s)`, allOk ? "ok" : "warn", {

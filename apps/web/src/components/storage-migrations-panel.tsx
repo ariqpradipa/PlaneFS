@@ -150,10 +150,10 @@ const GC_MODE_ITEMS = [
 ];
 
 const CONCURRENCY_ITEMS = [
-  { value: "1", label: "1 object at a time (Lowest RAM & disk — recommended for 20–30 GB VPS)" },
-  { value: "2", label: "2 objects in parallel (Balanced)" },
-  { value: "3", label: "3 objects in parallel (Fast)" },
-  { value: "4", label: "4 objects in parallel (Max throughput, 4+ GB RAM)" },
+  { value: "1", label: "1 at a time — Lowest RAM & disk (Recommended)" },
+  { value: "2", label: "2 in parallel — Balanced (3–5 bots)" },
+  { value: "3", label: "3 in parallel — Fast (4+ GB RAM)" },
+  { value: "4", label: "4 in parallel — Max throughput (4+ GB RAM)" },
 ];
 
 const ITEM_STATUS_ITEMS = [
@@ -1131,7 +1131,7 @@ export function StorageMigrationsPanel({ isAdmin, pools }: StorageMigrationsPane
                 <SelectTrigger className="w-full">
                   <SelectValue />
                 </SelectTrigger>
-                <SelectContent>
+                <SelectContent className="max-w-[calc(100vw-2rem)]">
                   {CONCURRENCY_ITEMS.map((c) => (
                     <SelectItem key={c.value} value={c.value}>
                       {c.label}

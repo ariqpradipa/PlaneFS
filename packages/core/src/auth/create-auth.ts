@@ -268,7 +268,12 @@ export function createPlanefsAuth(deps: PlanefsAuthDeps) {
       enabled: true,
       window: 60,
       max: 60,
-      storage: deps.secondaryStorage ? "secondary-storage" : "memory",
+      // Better Auth secondary-storage rate limiting strictly requires `secondaryStorage.increment`;
+      // fall back cleanly to in-memory rate limiting if an adapter omits `.increment()`.
+      storage:
+        deps.secondaryStorage && typeof deps.secondaryStorage.increment === "function"
+          ? "secondary-storage"
+          : "memory",
       customRules: {
         "/get-session": false,
         "/sign-in/email": { window: 60, max: 15 },

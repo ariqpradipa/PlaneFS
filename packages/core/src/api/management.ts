@@ -49,7 +49,7 @@ import {
   unwrapKeyBytes,
   wrapKeyBytes,
 } from "../crypto/pfenc.js";
-import { sqlContainsInsensitive, sqlPrefixMatch } from "../db/prefix-match.js";
+import { chunkForD1In, sqlContainsInsensitive, sqlPrefixMatch } from "../db/prefix-match.js";
 import * as schema from "../db/schema.sqlite.js";
 import { generatePresignedUrl } from "../s3/sigv4.js";
 import {
@@ -919,23 +919,27 @@ export function createManagementApi(deps: ManagementApiDeps) {
     const settings = await deps.engine.getSystemSettings();
     const visibleBuckets = await listAuthorizedBuckets(db, principal);
 
-    const bucketIds = visibleBuckets.map((b: any) => b.id);
-    const objStats =
-      bucketIds.length > 0
-        ? await db
-            .select({
-              totalObjects: sql<number>`COUNT(*)`,
-              totalLogicalBytes: sql<number>`COALESCE(SUM(${schema.objectVersions.size}), 0)`,
-            })
-            .from(schema.objectVersions)
-            .where(
-              and(
-                inArray(schema.objectVersions.bucketId, bucketIds),
-                eq(schema.objectVersions.isLatest, true),
-                eq(schema.objectVersions.isDeleteMarker, false),
-              ),
-            )
-        : [{ totalObjects: 0, totalLogicalBytes: 0 }];
+    const bucketIds: string[] = visibleBuckets.map((b: any) => b.id);
+    let accTotalObjects = 0;
+    let accTotalLogicalBytes = 0;
+    for (const batch of chunkForD1In(bucketIds)) {
+      const [row] = await db
+        .select({
+          totalObjects: sql<number>`COUNT(*)`,
+          totalLogicalBytes: sql<number>`COALESCE(SUM(${schema.objectVersions.size}), 0)`,
+        })
+        .from(schema.objectVersions)
+        .where(
+          and(
+            inArray(schema.objectVersions.bucketId, batch),
+            eq(schema.objectVersions.isLatest, true),
+            eq(schema.objectVersions.isDeleteMarker, false),
+          ),
+        );
+      accTotalObjects += Number(row?.totalObjects ?? 0);
+      accTotalLogicalBytes += Number(row?.totalLogicalBytes ?? 0);
+    }
+    const objStats = [{ totalObjects: accTotalObjects, totalLogicalBytes: accTotalLogicalBytes }];
 
     const [chunkStats] = await db
       .select({
@@ -1023,7 +1027,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
       return Math.max(0, Math.min(5, Math.floor((ts - windowStart) / FOUR_HOURS_MS)));
     };
 
-    if (bucketIds.length > 0) {
+    for (const batch of chunkForD1In(bucketIds)) {
       const recentObjects = await db
         .select({
           size: schema.objectVersions.size,
@@ -1032,7 +1036,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
         .from(schema.objectVersions)
         .where(
           and(
-            inArray(schema.objectVersions.bucketId, bucketIds),
+            inArray(schema.objectVersions.bucketId, batch),
             eq(schema.objectVersions.isDeleteMarker, false),
             gte(schema.objectVersions.createdAt, windowStart),
           ),
@@ -1186,7 +1190,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
     const objStatsMap = new Map<string, { objectCount: number; totalBytes: number }>();
     const r2StatsMap = new Map<string, number>();
 
-    if (pageBucketIds.length > 0) {
+    for (const batch of chunkForD1In(pageBucketIds)) {
       const [objRows, r2Rows] = await Promise.all([
         db
           .select({
@@ -1197,7 +1201,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
           .from(schema.objectVersions)
           .where(
             and(
-              inArray(schema.objectVersions.bucketId, pageBucketIds),
+              inArray(schema.objectVersions.bucketId, batch),
               eq(schema.objectVersions.isLatest, true),
               eq(schema.objectVersions.isDeleteMarker, false),
             ),
@@ -1209,7 +1213,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
             cachedBytes: sql<number>`COALESCE(SUM(${schema.r2CacheEntries.sizeBytes}), 0)`,
           })
           .from(schema.r2CacheEntries)
-          .where(inArray(schema.r2CacheEntries.bucketId, pageBucketIds))
+          .where(inArray(schema.r2CacheEntries.bucketId, batch))
           .groupBy(schema.r2CacheEntries.bucketId),
       ]);
       for (const s of objRows) {
@@ -1459,36 +1463,36 @@ export function createManagementApi(deps: ManagementApiDeps) {
     const objEnd = Math.max(0, endIdx - sortedFolders.length);
     const pageRows = matchedRows.slice(objStart, objEnd);
 
-    // Batch-fetch chunk counts and hot-cache hashes ONLY for non-inline objects on the current page (O(2) SQL queries total!)
-    const nonInlineIds = pageRows.filter((r: any) => !r.isInline).map((r: any) => r.versionId);
+    // Batch-fetch chunk counts and hot-cache hashes ONLY for non-inline objects on the current page,
+    // strictly chunked to <= 50 bound parameters per query to stay beneath Cloudflare D1's 100-param cap!
+    const nonInlineIds: string[] = pageRows.filter((r: any) => !r.isInline).map((r: any) => r.versionId);
     const chunkLinksByVersion = new Map<string, string[]>();
     const hotHashes = new Set<string>();
 
     if (nonInlineIds.length > 0) {
-      const chunkLinks = await db
-        .select({
-          versionId: schema.objectChunks.versionId,
-          chunkHash: schema.objectChunks.chunkHash,
-        })
-        .from(schema.objectChunks)
-        .where(inArray(schema.objectChunks.versionId, nonInlineIds));
-
       const uniqueHashes = new Set<string>();
-      for (const cl of chunkLinks) {
-        let arr = chunkLinksByVersion.get(cl.versionId);
-        if (!arr) {
-          arr = [];
-          chunkLinksByVersion.set(cl.versionId, arr);
+      for (const versionBatch of chunkForD1In(nonInlineIds)) {
+        const chunkLinks = await db
+          .select({
+            versionId: schema.objectChunks.versionId,
+            chunkHash: schema.objectChunks.chunkHash,
+          })
+          .from(schema.objectChunks)
+          .where(inArray(schema.objectChunks.versionId, versionBatch));
+
+        for (const cl of chunkLinks) {
+          let arr = chunkLinksByVersion.get(cl.versionId);
+          if (!arr) {
+            arr = [];
+            chunkLinksByVersion.set(cl.versionId, arr);
+          }
+          arr.push(cl.chunkHash);
+          uniqueHashes.add(cl.chunkHash);
         }
-        arr.push(cl.chunkHash);
-        uniqueHashes.add(cl.chunkHash);
       }
 
       if (uniqueHashes.size > 0) {
-        const hashList = Array.from(uniqueHashes);
-        // Chunk IN(...) batches to stay well within SQLite/D1 999-parameter bind limit
-        for (let i = 0; i < hashList.length; i += 400) {
-          const slice = hashList.slice(i, i + 400);
+        for (const slice of chunkForD1In(Array.from(uniqueHashes))) {
           const r2Rows = await db
             .select({ chunkHash: schema.r2CacheEntries.chunkHash })
             .from(schema.r2CacheEntries)
@@ -2308,12 +2312,15 @@ export function createManagementApi(deps: ManagementApiDeps) {
       .from(schema.telegramChannels)
       .where(eq(schema.telegramChannels.poolId, poolId));
     if (poolChannels.length > 0) {
-      const chanIds = poolChannels.map((ch: any) => ch.id as string);
-      const [repCountRow] = await db
-        .select({ total: sql<number>`COUNT(*)` })
-        .from(schema.chunkReplicas)
-        .where(inArray(schema.chunkReplicas.channelId, chanIds));
-      const liveReplicas = Number(repCountRow?.total ?? 0);
+      const chanIds: string[] = poolChannels.map((ch: any) => String(ch.id));
+      let liveReplicas = 0;
+      for (const chanBatch of chunkForD1In<string>(chanIds)) {
+        const [repCountRow] = await db
+          .select({ total: sql<number>`COUNT(*)` })
+          .from(schema.chunkReplicas)
+          .where(inArray(schema.chunkReplicas.channelId, chanBatch));
+        liveReplicas += Number(repCountRow?.total ?? 0);
+      }
       if (liveReplicas > 0) {
         return c.json(
           {
@@ -2398,11 +2405,11 @@ export function createManagementApi(deps: ManagementApiDeps) {
     }
 
     // Clear stale Telegram Cloud file_path cache entries so downloads resolve fresh paths on the Local Bot API Server
-    if (loggedOutBotIds.length > 0) {
+    for (const botBatch of chunkForD1In(loggedOutBotIds)) {
       await db
         .update(schema.chunkReplicas)
         .set({ cachedFilePath: null, filePathExpiresAt: null })
-        .where(inArray(schema.chunkReplicas.uploaderBotId, loggedOutBotIds));
+        .where(inArray(schema.chunkReplicas.uploaderBotId, botBatch));
     }
 
     const allOk = results.every((r) => r.ok);
@@ -2679,7 +2686,7 @@ export function createManagementApi(deps: ManagementApiDeps) {
 
     const conds: SQL[] = [
       isNull(schema.s3AccessKeys.revokedAt),
-      sql`COALESCE(${schema.s3AccessKeys.label}, '') NOT LIKE '!_!_planefs!_%' ESCAPE '!'`,
+      sql`substr(COALESCE(${schema.s3AccessKeys.label}, ''), 1, 10) != '__planefs_'`,
     ];
     if (principal.activeOrganizationId) {
       conds.push(eq(schema.s3AccessKeys.organizationId, principal.activeOrganizationId));

@@ -901,6 +901,7 @@ export function createS3Handler(opts: S3GatewayOptions) {
           const errors: Array<{ key: string; code: string; message: string }> = [];
           const bypassGov = req.headers.get("x-amz-bypass-governance-retention")?.toLowerCase() === "true";
 
+          const authorizedItems: Array<{ key: string; versionId?: string | null }> = [];
           for (const item of items) {
             const objKey = String(item?.Key ?? "");
             const verId = item?.VersionId ? String(item.VersionId) : null;
@@ -909,25 +910,17 @@ export function createS3Handler(opts: S3GatewayOptions) {
               errors.push({ key: objKey, code: "AccessDenied", message: "Access Denied" });
               continue;
             }
-            try {
-              const res = await opts.engine.deleteObject({
-                bucket,
-                key: objKey,
-                versionId: verId,
-                bypassGovernanceRetention: bypassGov,
-              });
-              deleted.push({
-                key: objKey,
-                ...(verId ? { versionId: verId } : {}),
-                ...(res.deleteMarker ? { deleteMarker: true, deleteMarkerVersionId: res.versionId } : {}),
-              });
-            } catch (err) {
-              if (err instanceof S3DomainError) {
-                errors.push({ key: objKey, code: err.code, message: err.message });
-              } else {
-                errors.push({ key: objKey, code: "InternalError", message: "Failed to delete object" });
-              }
-            }
+            authorizedItems.push({ key: objKey, versionId: verId });
+          }
+
+          if (authorizedItems.length > 0) {
+            const batchRes = await opts.engine.deleteObjectsBatch({
+              bucket,
+              items: authorizedItems,
+              bypassGovernanceRetention: bypassGov,
+            });
+            deleted.push(...batchRes.deleted);
+            errors.push(...batchRes.errors);
           }
           return xmlResp(buildDeleteResultXml({ deleted, errors, quiet }));
         }

@@ -28,7 +28,7 @@ import {
 import { createS3AccessKeyRecord, resolveS3Credential } from "../auth/s3-keys.js";
 import { base64ToBytes, bytesToBase64, randomHex } from "../crypto/hash.js";
 import { generateRandomKeyBytes, normalizeMasterKey, wrapKeyBytes } from "../crypto/pfenc.js";
-import { sqlContainsInsensitive } from "../db/prefix-match.js";
+import { chunkForD1In, sqlContainsInsensitive } from "../db/prefix-match.js";
 import * as schema from "../db/schema.sqlite.js";
 import { resolveStreamingContentType } from "../media/mime.js";
 import { appendSignedAuditLog } from "../security/hardening.js";
@@ -443,22 +443,22 @@ export async function listAdminUsersPaginated(
   const bucketCounts = new Map<string, number>();
   const quotaByUser = new Map<string, number>();
 
-  if (userIds.length > 0) {
+  for (const batch of chunkForD1In(userIds)) {
     const [mRows, bRows, qRows] = await Promise.all([
       deps.db
         .select({ userId: schema.member.userId, cnt: sql<number>`COUNT(*)` })
         .from(schema.member)
-        .where(inArray(schema.member.userId, userIds))
+        .where(inArray(schema.member.userId, batch))
         .groupBy(schema.member.userId),
       deps.db
         .select({ ownerUserId: schema.buckets.ownerUserId, cnt: sql<number>`COUNT(*)` })
         .from(schema.buckets)
-        .where(and(eq(schema.buckets.ownerType, "user"), inArray(schema.buckets.ownerUserId, userIds)))
+        .where(and(eq(schema.buckets.ownerType, "user"), inArray(schema.buckets.ownerUserId, batch)))
         .groupBy(schema.buckets.ownerUserId),
       deps.db
         .select({ ownerId: schema.tenantQuotas.ownerId, used: schema.tenantQuotas.usedTelegramBytes })
         .from(schema.tenantQuotas)
-        .where(and(eq(schema.tenantQuotas.ownerType, "user"), inArray(schema.tenantQuotas.ownerId, userIds))),
+        .where(and(eq(schema.tenantQuotas.ownerType, "user"), inArray(schema.tenantQuotas.ownerId, batch))),
     ]);
     for (const r of mRows) memberCounts.set(r.userId, Number(r.cnt ?? 0));
     for (const r of bRows) bucketCounts.set(r.ownerUserId, Number(r.cnt ?? 0));
@@ -602,6 +602,7 @@ export async function listWorkspacesPaginated(
   const offset = (page - 1) * pageSize;
 
   const conds: SQL[] = [];
+  let membershipFilterSet: Set<string> | null = null;
   if (principal.tokenPolicy?.organizationId) {
     conds.push(eq(schema.organization.id, principal.tokenPolicy.organizationId));
   } else if (!isInstanceAdmin(principal)) {
@@ -609,54 +610,70 @@ export async function listWorkspacesPaginated(
     if (ids.length === 0) {
       return { workspaces: [], pagination: buildPaginationMeta(0, page, pageSize) };
     }
-    conds.push(inArray(schema.organization.id, ids));
+    if (ids.length <= 50) {
+      conds.push(inArray(schema.organization.id, ids));
+    } else {
+      // Strictly stay beneath D1's 100-parameter IN(...) cap when a user belongs to > 50 orgs
+      membershipFilterSet = new Set(ids);
+    }
   }
   if (q) {
     conds.push(or(sqlContainsInsensitive(schema.organization.name, q), sqlContainsInsensitive(schema.organization.slug, q))!);
   }
 
   const whereClause = conds.length > 0 ? and(...conds) : undefined;
-  const [countRow] = whereClause
-    ? await deps.db.select({ total: sql<number>`COUNT(*)` }).from(schema.organization).where(whereClause)
-    : await deps.db.select({ total: sql<number>`COUNT(*)` }).from(schema.organization);
-  const total = Number(countRow?.total ?? 0);
+  let total: number;
+  let orgs: any[];
+  if (membershipFilterSet) {
+    const allMatching = whereClause
+      ? await deps.db.select().from(schema.organization).where(whereClause).orderBy(asc(schema.organization.name))
+      : await deps.db.select().from(schema.organization).orderBy(asc(schema.organization.name));
+    const filtered = allMatching.filter((o: any) => membershipFilterSet!.has(o.id));
+    total = filtered.length;
+    orgs = filtered.slice(offset, offset + pageSize);
+  } else {
+    const [countRow] = whereClause
+      ? await deps.db.select({ total: sql<number>`COUNT(*)` }).from(schema.organization).where(whereClause)
+      : await deps.db.select({ total: sql<number>`COUNT(*)` }).from(schema.organization);
+    total = Number(countRow?.total ?? 0);
 
-  const orgs = whereClause
-    ? await deps.db
-        .select()
-        .from(schema.organization)
-        .where(whereClause)
-        .orderBy(asc(schema.organization.name))
-        .limit(pageSize)
-        .offset(offset)
-    : await deps.db
-        .select()
-        .from(schema.organization)
-        .orderBy(asc(schema.organization.name))
-        .limit(pageSize)
-        .offset(offset);
+    orgs = whereClause
+      ? await deps.db
+          .select()
+          .from(schema.organization)
+          .where(whereClause)
+          .orderBy(asc(schema.organization.name))
+          .limit(pageSize)
+          .offset(offset)
+      : await deps.db
+          .select()
+          .from(schema.organization)
+          .orderBy(asc(schema.organization.name))
+          .limit(pageSize)
+          .offset(offset);
+  }
 
   const orgIds: string[] = orgs.map((o: any) => o.id);
   const memberCounts = new Map<string, number>();
   const bucketCounts = new Map<string, number>();
   const quotaMap = new Map<string, any>();
 
-  if (orgIds.length > 0) {
+  for (const batch of chunkForD1In(orgIds)) {
     const [mRows, bRows, qRows] = await Promise.all([
       deps.db
         .select({ organizationId: schema.member.organizationId, cnt: sql<number>`COUNT(*)` })
         .from(schema.member)
-        .where(inArray(schema.member.organizationId, orgIds))
+        .where(inArray(schema.member.organizationId, batch))
         .groupBy(schema.member.organizationId),
       deps.db
         .select({ ownerOrgId: schema.buckets.ownerOrgId, cnt: sql<number>`COUNT(*)` })
         .from(schema.buckets)
-        .where(and(eq(schema.buckets.ownerType, "organization"), inArray(schema.buckets.ownerOrgId, orgIds)))
+        .where(and(eq(schema.buckets.ownerType, "organization"), inArray(schema.buckets.ownerOrgId, batch)))
         .groupBy(schema.buckets.ownerOrgId),
       deps.db
         .select()
         .from(schema.tenantQuotas)
-        .where(and(eq(schema.tenantQuotas.ownerType, "organization"), inArray(schema.tenantQuotas.ownerId, orgIds))),
+        .where(and(eq(schema.tenantQuotas.ownerType, "organization"), inArray(schema.tenantQuotas.ownerId, batch))),
     ]);
     for (const r of mRows) memberCounts.set(r.organizationId, Number(r.cnt ?? 0));
     for (const r of bRows) if (r.ownerOrgId) bucketCounts.set(r.ownerOrgId, Number(r.cnt ?? 0));

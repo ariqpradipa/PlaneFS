@@ -3,7 +3,7 @@
 // lazy expiry cleanup, lock refresh, and recursive subtree cleanup on DELETE / MOVE.
 
 import { and, eq, inArray, lte, or } from "drizzle-orm";
-import { sqlPrefixMatch } from "../db/prefix-match.js";
+import { chunkForD1In, sqlPrefixMatch } from "../db/prefix-match.js";
 import * as schema from "../db/schema.sqlite.js";
 
 export type WebDavLockScope = "exclusive" | "shared";
@@ -150,38 +150,30 @@ export async function listActiveLocksForPath(
   const ancestors = getAncestorCollectionPaths(path);
   const directAndAncestors = [path, ...ancestors];
 
-  let rows: Array<typeof schema.webdavLocks.$inferSelect>;
-  if (opts?.includeDescendants && (path === "" || path.endsWith("/"))) {
-    if (path === "") {
-      rows = await db
-        .select()
-        .from(schema.webdavLocks)
-        .where(eq(schema.webdavLocks.bucketId, bucketId));
-    } else {
-      rows = await db
-        .select()
-        .from(schema.webdavLocks)
-        .where(
-          and(
-            eq(schema.webdavLocks.bucketId, bucketId),
-            or(
-              inArray(schema.webdavLocks.path, directAndAncestors),
-              sqlPrefixMatch(schema.webdavLocks.path, path),
-            ),
-          ),
-        );
-    }
-  } else {
-    rows = await db
+  const rowsByToken = new Map<string, typeof schema.webdavLocks.$inferSelect>();
+  if (opts?.includeDescendants && path === "") {
+    const allRows = await db
       .select()
       .from(schema.webdavLocks)
-      .where(
-        and(
-          eq(schema.webdavLocks.bucketId, bucketId),
-          inArray(schema.webdavLocks.path, directAndAncestors),
-        ),
-      );
+      .where(eq(schema.webdavLocks.bucketId, bucketId));
+    for (const r of allRows) rowsByToken.set(r.token, r);
+  } else {
+    for (const pathBatch of chunkForD1In(directAndAncestors)) {
+      const batchRows = await db
+        .select()
+        .from(schema.webdavLocks)
+        .where(and(eq(schema.webdavLocks.bucketId, bucketId), inArray(schema.webdavLocks.path, pathBatch)));
+      for (const r of batchRows) rowsByToken.set(r.token, r);
+    }
+    if (opts?.includeDescendants && path.endsWith("/")) {
+      const descRows = await db
+        .select()
+        .from(schema.webdavLocks)
+        .where(and(eq(schema.webdavLocks.bucketId, bucketId), sqlPrefixMatch(schema.webdavLocks.path, path)));
+      for (const r of descRows) rowsByToken.set(r.token, r);
+    }
   }
+  const rows = Array.from(rowsByToken.values());
 
   let foundExpired = false;
   const active: WebDavLockRecord[] = [];
@@ -390,11 +382,11 @@ export async function deleteLocksUnderPath(db: any, bucketId: string, path: stri
           or(eq(schema.webdavLocks.path, path), sqlPrefixMatch(schema.webdavLocks.path, path)),
         ),
       );
-    const matchingTokens = rows
+    const matchingTokens: string[] = rows
       .filter((r: any) => r.path === path || String(r.path).startsWith(path))
-      .map((r: any) => r.token as string);
-    if (matchingTokens.length > 0) {
-      await db.delete(schema.webdavLocks).where(inArray(schema.webdavLocks.token, matchingTokens));
+      .map((r: any) => String(r.token));
+    for (const tokenBatch of chunkForD1In<string>(matchingTokens)) {
+      await db.delete(schema.webdavLocks).where(inArray(schema.webdavLocks.token, tokenBatch));
     }
     return;
   }

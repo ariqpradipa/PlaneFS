@@ -1,7 +1,8 @@
 {
   // PlaneFS — Cloudflare Workers Paid Pro ($5/mo base)
-  // Full-power edge stack: D1 + AUTH_KV + Bounded Micro-R2 + Pre-built GHCR Rust Container
-  // (zero Docker daemon needed in Workers Builds!) + High CPU/Subrequest Limits + 14-day Queue retention.
+  // Full-power edge stack: D1 + AUTH_KV + Bounded Micro-R2 + High CPU/Subrequest Limits
+  // + 14-day Queue retention. Attach an optional external VPS `planefs-engine` via `PLANEFS_ENGINE_URL`
+  // (over Cloudflare Tunnel) for 64-512 MiB chunks, FFmpeg thumbnails, and native SMB/NFS/iSCSI gateways!
   "$schema": "../../apps/worker/node_modules/wrangler/config-schema.json",
   "name": "planefs",
   "main": "../../apps/worker/src/index.ts",
@@ -18,8 +19,9 @@
   "assets": {
     "directory": "../../apps/web/dist",
     "binding": "ASSETS",
+    "html_handling": "none",
     "not_found_handling": "none",
-    "run_worker_first": ["/*", "!/_planefs/assets/*"]
+    "run_worker_first": true
   },
   "d1_databases": [
     {
@@ -48,26 +50,13 @@
       {
         "name": "BOT_COORDINATOR",
         "class_name": "BotCoordinatorDO"
-      },
-      {
-        "name": "PLANEFS_ENGINE_CONTAINER",
-        "class_name": "PlanefsEngineContainer"
       }
     ]
   },
   "migrations": [
     {
       "tag": "v1",
-      "new_sqlite_classes": ["BotCoordinatorDO", "PlanefsEngineContainer"]
-    }
-  ],
-  // Pre-built Rust planefs-engine image from GHCR — deploys natively in Cloudflare Workers Builds with ZERO Docker daemon!
-  "containers": [
-    {
-      "class_name": "PlanefsEngineContainer",
-      "image": "ghcr.io/ariqpradipa/planefs-engine:latest",
-      "max_instances": 4,
-      "instance_type": "basic"
+      "new_sqlite_classes": ["BotCoordinatorDO"]
     }
   ],
   // Run `pnpm queues:retention` after creation to configure 14-day (1,209,600s) message retention on Workers Paid
@@ -87,13 +76,6 @@
       }
     ]
   },
-  "workflows": [
-    {
-      "name": "planefs-background-workflow",
-      "binding": "PLANEFS_WORKFLOW",
-      "class_name": "PlanefsBackgroundWorkflow"
-    }
-  ],
   "triggers": {
     "crons": ["*/15 * * * *"]
   },

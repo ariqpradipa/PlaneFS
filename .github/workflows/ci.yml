@@ -51,8 +51,12 @@ jobs:
       - name: Build Web Console SPA
         run: pnpm build:web
 
-      - name: Dry-run bundle Cloudflare Worker
-        run: pnpm build:worker
+      - name: Dry-run bundle Cloudflare Worker and all Cloudflare deploy kits
+        run: |
+          pnpm build:worker
+          pnpm --filter @planefs/worker exec wrangler deploy --config ../../deploy/cloudflare-free/wrangler.jsonc --dry-run --outdir /tmp/planefs-cf-free
+          pnpm --filter @planefs/worker exec wrangler deploy --config ../../deploy/cloudflare-free-r2/wrangler.jsonc --dry-run --outdir /tmp/planefs-cf-free-r2
+          pnpm --filter @planefs/worker exec wrangler deploy --config ../../deploy/cloudflare-paid/wrangler.jsonc --dry-run --outdir /tmp/planefs-cf-paid
 
       - name: Run Bun test suites (S3, Auth, Crypto, PQC, Streaming, MCP, Gateways, WebDAV)
         run: pnpm test

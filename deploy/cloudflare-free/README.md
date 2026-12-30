@@ -4,8 +4,8 @@ Deploy PlaneFS globally on Cloudflare's edge with **$0/month** and **no credit c
 
 - **Authoritative Data Plane:** Telegram Private Channels (multi-TB capacity, encrypted with `PFENC1` AES-256-GCM 64 KiB seekable frames)
 - **Control & Metadata Plane:** Cloudflare D1 (SQLite) + SQLite-backed Durable Object (`BotCoordinatorDO` via `new_sqlite_classes`)
-- **Background Jobs & DR:** Cloudflare Queues (`planefs-gc`, 24h default retention) + Cloudflare Workflows + Cron
-- **Admin Console & File Explorer:** Served directly from Workers Static Assets (`run_worker_first: ["/*", "!/_planefs/assets/*"]`)
+- **Background Jobs & DR:** Cloudflare Queues (`planefs-gc`, 24h default retention) + Cron Triggers
+- **Admin Console & File Explorer:** Served directly from Workers Static Assets (`html_handling: "none"`, `run_worker_first: true`)
 - **Zero Paid Bindings:** Strictly no `r2_buckets`, no `containers`, and no paid `limits` overrides.
 
 ## Supported Protocols on Cloudflare Free ($0/mo)
@@ -25,7 +25,7 @@ See [`docs/protocols.md`](../../docs/protocols.md) for the complete compatibilit
 2. Set the **Root directory** to `deploy/cloudflare-free`.
 3. Set the **Build command** to `pnpm install --frozen-lockfile && pnpm --filter @planefs/web build`.
 4. Set the **Deploy command** to `pnpm --dir deploy/cloudflare-free deploy`.
-5. Cloudflare will automatically provision the D1 database (`planefs-db`), SQLite Durable Object (`BotCoordinatorDO`), Queue (`planefs-gc`), and Workflow (`planefs-background-workflow`), and prompt you for the three required secrets defined in `package.json`:
+5. Cloudflare will automatically provision the D1 database (`planefs-db`), SQLite Durable Object (`BotCoordinatorDO`), and Queue (`planefs-gc`), and prompt you for the three required secrets defined in `package.json`:
    - `BETTER_AUTH_SECRET` (`openssl rand -hex 32`)
    - `BETTER_AUTH_URL` (e.g. `https://planefs.<account>.workers.dev`)
    - `MASTER_ENCRYPTION_KEY` (`openssl rand -hex 32`)

@@ -29,6 +29,7 @@ export interface CloudflareWorkerEnv {
   AUTH_KV?: KVNamespace;
   R2_MICRO?: R2Bucket;
   GC_QUEUE?: Queue;
+  PLANEFS_WORKFLOW?: unknown;
   PLANEFS_ENGINE_CONTAINER?: DurableObjectNamespace;
   ANALYTICS?: AnalyticsEngineDataset;
 
@@ -77,6 +78,11 @@ export class BotCoordinatorDO implements DurableObject {
         req_count_window INTEGER NOT NULL DEFAULT 0,
         window_start INTEGER NOT NULL DEFAULT 0,
         last_used_at INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE IF NOT EXISTS rate_limits (
+        key TEXT PRIMARY KEY,
+        count INTEGER NOT NULL DEFAULT 0,
+        expires_at INTEGER NOT NULL DEFAULT 0
       );
     `);
     try {
@@ -202,6 +208,36 @@ export class BotCoordinatorDO implements DurableObject {
       return Response.json({ ok: true });
     }
 
+    // Strongly-consistent atomic rate-limit counter for Better Auth secondaryStorage.increment()
+    if (url.pathname === "/rate-limit/increment" && request.method === "POST") {
+      const { key, ttl } = (await request.json()) as { key: string; ttl?: number };
+      const now = Date.now();
+      const ttlMs = Math.max(1, Number(ttl || 60)) * 1000;
+      const existing = this.sql
+        .exec("SELECT count, expires_at FROM rate_limits WHERE key = ?", key)
+        .toArray() as Array<{ count: number; expires_at: number }>;
+      const row = existing[0];
+      let nextCount: number;
+      if (!row || Number(row.expires_at) <= now) {
+        nextCount = 1;
+        this.sql.exec(
+          `INSERT INTO rate_limits (key, count, expires_at) VALUES (?, 1, ?)
+           ON CONFLICT(key) DO UPDATE SET count = 1, expires_at = ?`,
+          key,
+          now + ttlMs,
+          now + ttlMs,
+        );
+      } else {
+        nextCount = Number(row.count) + 1;
+        this.sql.exec(`UPDATE rate_limits SET count = ? WHERE key = ?`, nextCount, key);
+      }
+      // Best-effort opportunistic sweep of expired rate-limit keys (keeps DO SQLite tiny)
+      if (nextCount === 1) {
+        this.sql.exec(`DELETE FROM rate_limits WHERE expires_at <= ?`, now);
+      }
+      return Response.json({ count: nextCount });
+    }
+
     return new Response("Not Found", { status: 404 });
   }
 
@@ -324,16 +360,46 @@ function createEdgeCacheAdapter(origin: string): EdgeCacheAdapter {
   };
 }
 
-function createKvSecondaryStorage(kv: KVNamespace): BetterAuthSecondaryStorage {
+function createKvSecondaryStorage(kv: KVNamespace, coordinatorStub?: DurableObjectStub): BetterAuthSecondaryStorage {
   return {
     async get(key) {
       return await kv.get(key);
     },
     async set(key, value, ttl) {
-      await kv.put(key, value, ttl ? { expirationTtl: Math.max(60, ttl) } : undefined);
+      await kv.put(key, value, ttl ? { expirationTtl: Math.max(60, Math.ceil(ttl)) } : undefined);
     },
     async delete(key) {
       await kv.delete(key);
+    },
+    async getAndDelete(key) {
+      const existing = await kv.get(key);
+      if (existing !== null) {
+        await kv.delete(key);
+      }
+      return existing;
+    },
+    async increment(key, ttl) {
+      // Prefer SQLite-backed BotCoordinatorDO for strongly consistent atomic increments (zero KV race)
+      if (coordinatorStub) {
+        try {
+          const resp = await coordinatorStub.fetch("https://do/rate-limit/increment", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ key, ttl: ttl ?? 60 }),
+          });
+          if (resp.ok) {
+            const data = (await resp.json()) as { count?: number };
+            if (typeof data.count === "number") return data.count;
+          }
+        } catch {
+          // Fall through cleanly to KV counter below if DO is temporarily unavailable
+        }
+      }
+      const raw = await kv.get(key);
+      const current = raw ? Number.parseInt(raw, 10) : 0;
+      const next = Number.isFinite(current) && current > 0 ? current + 1 : 1;
+      await kv.put(key, String(next), { expirationTtl: Math.max(60, Math.ceil(ttl ?? 60)) });
+      return next;
     },
   };
 }
@@ -382,12 +448,14 @@ function buildWorkerPlanefs(env: CloudflareWorkerEnv, reqOrigin: string, waitUnt
     });
   }
 
-  const coordinator = env.BOT_COORDINATOR
-    ? new DurableObjectBotCoordinator(env.BOT_COORDINATOR.get(env.BOT_COORDINATOR.idFromName("global")))
+  const coordinatorStub = env.BOT_COORDINATOR
+    ? env.BOT_COORDINATOR.get(env.BOT_COORDINATOR.idFromName("global"))
     : undefined;
+  const coordinator = coordinatorStub ? new DurableObjectBotCoordinator(coordinatorStub) : undefined;
 
   // CRITICAL: Only attach KV secondaryStorage on Workers Paid (CF Free KV caps at 1,000 writes/day!)
-  const secondaryStorage = isPaid && env.AUTH_KV ? createKvSecondaryStorage(env.AUTH_KV) : undefined;
+  const secondaryStorage =
+    isPaid && env.AUTH_KV ? createKvSecondaryStorage(env.AUTH_KV, coordinatorStub) : undefined;
 
   // Fail closed in production if BETTER_AUTH_SECRET or MASTER_ENCRYPTION_KEY is missing or weak!
   assertStrongRuntimeSecrets({
@@ -412,7 +480,7 @@ function buildWorkerPlanefs(env: CloudflareWorkerEnv, reqOrigin: string, waitUnt
       hasKv: Boolean(env.AUTH_KV),
       hasR2,
       hasQueues: Boolean(env.GC_QUEUE),
-      hasWorkflows: true,
+      hasWorkflows: Boolean(env.PLANEFS_WORKFLOW),
       hasContainers: Boolean(env.PLANEFS_ENGINE_CONTAINER),
       hasExternalProcessor,
       hasTurnstile: Boolean(env.TURNSTILE_SECRET_KEY),
@@ -458,12 +526,35 @@ function buildWorkerPlanefs(env: CloudflareWorkerEnv, reqOrigin: string, waitUnt
       }
       const url = new URL(req.url);
       // Assets are built with Vite `base: "/_planefs/"` -> strip /_planefs prefix to match dist/ root
-      const assetPath = url.pathname.replace(/^\/_planefs\/?/, "/");
-      const assetReq = new Request(new URL(assetPath || "/index.html", url.origin), req);
-      const res = await env.ASSETS.fetch(assetReq);
-      if (res.status !== 404) return res;
-      // SPA client-side route fallback to /index.html
-      return await env.ASSETS.fetch(new Request(new URL("/index.html", url.origin), req));
+      let assetPath = url.pathname.replace(/^\/_planefs\/?/, "/");
+      if (!assetPath || assetPath === "/") assetPath = "/index.html";
+      const fetchAsset = async (pathName: string): Promise<Response> => {
+        const targetReq = new Request(new URL(pathName, url.origin), {
+          method: req.method === "HEAD" ? "HEAD" : "GET",
+          headers: req.headers,
+        });
+        return await env.ASSETS!.fetch(targetReq);
+      };
+
+      let res = await fetchAsset(assetPath);
+      if (res.status === 404 || res.status === 307 || res.status === 308) {
+        // SPA client-side route fallback to /index.html (never leak 307 Location: / redirects to S3 root!)
+        res = await fetchAsset("/index.html");
+      }
+
+      // Clone into a mutable Response so outer Hono security-header middleware never throws on workerd immutable Headers!
+      const headers = new Headers(res.headers);
+      if (!headers.has("cache-control")) {
+        headers.set(
+          "cache-control",
+          assetPath.startsWith("/assets/") ? "public, max-age=31536000, immutable" : "no-cache",
+        );
+      }
+      return new Response(res.body, {
+        status: res.status,
+        statusText: res.statusText,
+        headers,
+      });
     },
   });
 

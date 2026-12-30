@@ -13,8 +13,9 @@
   "assets": {
     "directory": "../../apps/web/dist",
     "binding": "ASSETS",
+    "html_handling": "none",
     "not_found_handling": "none",
-    "run_worker_first": ["/*", "!/_planefs/assets/*"]
+    "run_worker_first": true
   },
   "d1_databases": [
     {
@@ -62,13 +63,6 @@
       }
     ]
   },
-  "workflows": [
-    {
-      "name": "planefs-background-workflow",
-      "binding": "PLANEFS_WORKFLOW",
-      "class_name": "PlanefsBackgroundWorkflow"
-    }
-  ],
   "triggers": {
     "crons": ["*/15 * * * *"]
   },

@@ -50,7 +50,7 @@ import {
 import { randomBytes, randomHex, sha256Hex } from "../crypto/hash.js";
 import { computeNtHashHex } from "../crypto/ntlm.js";
 import { decryptSecretString, encryptSecretString, normalizeMasterKey } from "../crypto/pfenc.js";
-import { sqlContainsInsensitive } from "../db/prefix-match.js";
+import { chunkForD1In, sqlContainsInsensitive } from "../db/prefix-match.js";
 import * as schema from "../db/schema.sqlite.js";
 import { appendSignedAuditLog } from "../security/hardening.js";
 import type { PlanefsStorageEngine } from "../storage/engine.js";
@@ -619,12 +619,12 @@ export async function getGatewaySummary(
   const activeCredCount = credRows.filter((r) => !r.revokedAt).length;
   const lunIds = lunRows.map((l) => l.id);
   let snapshotCount = 0;
-  if (lunIds.length > 0) {
+  for (const lunBatch of chunkForD1In(lunIds)) {
     const [snapAgg] = await deps.db
       .select({ total: sql<number>`COUNT(*)` })
       .from(schema.iscsiSnapshots)
-      .where(inArray(schema.iscsiSnapshots.lunId, lunIds));
-    snapshotCount = Number(snapAgg?.total ?? 0);
+      .where(inArray(schema.iscsiSnapshots.lunId, lunBatch));
+    snapshotCount += Number(snapAgg?.total ?? 0);
   }
 
   return {

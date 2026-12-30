@@ -18,7 +18,7 @@ import type {
   StorageMigrationWarningDTO,
 } from "@planefs/contracts";
 import { and, asc, desc, eq, inArray, or, sql, type SQL } from "drizzle-orm";
-import { bytesToHex, md5Hex, randomHex, sha256Hex } from "../crypto/hash.js";
+import { randomHex, sha256Hex, StreamingHasher } from "../crypto/hash.js";
 import {
   decryptChunkRangePfenc1,
   generateRandomKeyBytes,
@@ -37,72 +37,6 @@ const PUBLIC_BOT_API_DOWNLOAD_HARD_LIMIT = 20 * 1024 * 1024; // 20 MiB Telegram 
 async function insertInBatches(db: any, table: any, rows: any[], batchSize = D1_SAFE_INSERT_BATCH_ROWS): Promise<void> {
   for (let i = 0; i < rows.length; i += batchSize) {
     await db.insert(table).values(rows.slice(i, i + batchSize));
-  }
-}
-
-/** Portable streaming SHA-256 + optional MD5 accumulator (uses native Bun.CryptoHasher when available, O(1) RAM). */
-class StreamingHasher {
-  private readonly bunSha: any;
-  private readonly bunMd5: any;
-  private readonly fallbackParts: Uint8Array[] = [];
-  private readonly fallbackChunkHashes: string[] = [];
-  private fallbackBytes = 0;
-  private readonly computeMd5: boolean;
-
-  constructor(computeMd5 = false) {
-    this.computeMd5 = computeMd5;
-    const hasBun = typeof (globalThis as any).Bun !== "undefined";
-    this.bunSha = hasBun ? new (globalThis as any).Bun.CryptoHasher("sha256") : null;
-    this.bunMd5 = hasBun && computeMd5 ? new (globalThis as any).Bun.CryptoHasher("md5") : null;
-  }
-
-  async update(chunk: Uint8Array): Promise<void> {
-    if (chunk.length === 0) return;
-    if (this.bunSha) {
-      this.bunSha.update(chunk);
-      if (this.bunMd5) this.bunMd5.update(chunk);
-      return;
-    }
-    this.fallbackBytes += chunk.length;
-    if (this.fallbackBytes <= 32 * 1024 * 1024) {
-      const copy = new Uint8Array(chunk.length);
-      copy.set(chunk);
-      this.fallbackParts.push(copy);
-    } else {
-      // Flush small buffer into chunked digest mode so CF Workers stay O(1) in RAM even on > 32 MiB objects
-      if (this.fallbackParts.length > 0) {
-        for (const p of this.fallbackParts) {
-          this.fallbackChunkHashes.push(await sha256Hex(p));
-        }
-        this.fallbackParts.length = 0;
-      }
-      this.fallbackChunkHashes.push(await sha256Hex(chunk));
-    }
-  }
-
-  async finalize(): Promise<{ sha256: string; md5: string | null }> {
-    if (this.bunSha) {
-      return {
-        sha256: bytesToHex(new Uint8Array(this.bunSha.digest())),
-        md5: this.bunMd5 ? bytesToHex(new Uint8Array(this.bunMd5.digest())) : null,
-      };
-    }
-    if (this.fallbackChunkHashes.length === 0) {
-      const merged = new Uint8Array(this.fallbackBytes);
-      let off = 0;
-      for (const p of this.fallbackParts) {
-        merged.set(p, off);
-        off += p.length;
-      }
-      return {
-        sha256: await sha256Hex(merged),
-        md5: this.computeMd5 ? await md5Hex(merged) : null,
-      };
-    }
-    return {
-      sha256: await sha256Hex(this.fallbackChunkHashes.join(":")),
-      md5: null,
-    };
   }
 }
 
